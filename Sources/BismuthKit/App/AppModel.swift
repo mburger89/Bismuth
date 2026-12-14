@@ -48,6 +48,7 @@ public func makeMemoryBudget() -> MemoryBudget {
 /// column reads the streaming log (through `ChatSession`), so a streaming reply redraws the transcript and nothing else.
 @MainActor @Observable
 public final class AppModel {
+    public static let noMLXEngineReason = "Needs Bismuth's MLX engine, which this build doesn't include."
     public static let offlineReason = "Offline \u{2014} the drive holding this model isn't connected."
     public static let tooBigReason = "Too big for this Mac's memory at this context length."
     private static let log = BismuthLog.logger(.ui)
@@ -91,6 +92,8 @@ public final class AppModel {
     public var limitPrompt: LimitPrompt?
 
     @ObservationIgnored let engine: EngineClient
+    /// The MLX helper, nil when this build doesn't include it.
+    @ObservationIgnored let mlxEngine: URL?
     /// The terminal client's socket; nil until `start()` opens it.
     @ObservationIgnored private var controlServer: ControlServer?
     /// Tests turn it off so a started model leaves no socket behind.
@@ -145,7 +148,7 @@ public final class AppModel {
     /// How long after the last settings edit the file is written (sliders and fields change many times a second).
     @ObservationIgnored var settingsDebounceDelay: Duration = .milliseconds(500)
     /// The params the loaded model was loaded with; a settings change that alters them makes choosing the model reload it.
-    @ObservationIgnored private var loadedParams: LoadParams?
+    @ObservationIgnored private(set) var loadedParams: LoadParams?
     @ObservationIgnored private var queuedLoad: LoadRequest?
     @ObservationIgnored private var inFlightLoad: LoadRequest?
     @ObservationIgnored private var draining = false
@@ -294,11 +297,11 @@ public final class AppModel {
                             permissions: PermissionsStore? = nil, tools: ToolRegistry? = nil,
                             dataDirectory: URL? = nil, toolHome: URL? = nil, projectorsDirectory: URL? = nil,
                             secrets: (any SecretStore)? = nil, serveStore: ServeStore? = nil,
-                            serveSecrets: (any SecretStore)? = nil) {
+                            serveSecrets: (any SecretStore)? = nil, mlxEngine: URL? = nil) {
         self.init(engine: engine, catalog: catalog, chatsLoader: { chats }, settings: settings, budget: budget,
                   budgetProvider: budgetProvider, permissions: permissions, tools: tools, dataDirectory: dataDirectory,
                   toolHome: toolHome, projectorsDirectory: projectorsDirectory, secrets: secrets, serveStore: serveStore,
-                  serveSecrets: serveSecrets)
+                  serveSecrets: serveSecrets, mlxEngine: mlxEngine)
         chatStore = chats
     }
 
@@ -308,8 +311,9 @@ public final class AppModel {
                 permissions: PermissionsStore? = nil, tools: ToolRegistry? = nil,
                 dataDirectory: URL? = nil, toolHome: URL? = nil, projectorsDirectory: URL? = nil,
                 secrets: (any SecretStore)? = nil, serveStore: ServeStore? = nil,
-                serveSecrets: (any SecretStore)? = nil) {
+                serveSecrets: (any SecretStore)? = nil, mlxEngine: URL? = nil) {
         self.engine = engine
+        self.mlxEngine = mlxEngine
         let projectors = projectorsDirectory ?? (dataDirectory.map { $0.appendingPathComponent("Projectors", isDirectory: true) }
             ?? BismuthPaths.projectorsDirectory())
         self.projectorsDirectory = projectors
@@ -591,19 +595,30 @@ public final class AppModel {
     public func verdict(for model: ModelEntry) -> FitVerdict? {
         guard let info = model.info, model.unavailableReason == nil else { return nil }
         let s = modelSettings(for: model)
-        return FitEstimator.verdict(FitEstimator.estimate(info, contextLength: s.contextLength, kvCache: s.kvCache), budget: budget)
+        return FitEstimator.verdict(fitEstimate(info, model, s), budget: budget)
+    }
+
+    private func fitEstimate(_ info: GGUFInfo, _ model: ModelEntry, _ s: ModelSettings) -> MemoryEstimate {
+        model.format == .mlx ? FitEstimator.estimateMLX(info, contextLength: s.contextLength)
+            : FitEstimator.estimate(info, contextLength: s.contextLength, kvCache: s.kvCache)
+    }
+
+    /// The helper that runs this model: the GGUF engine, or the MLX one (nil when this build has none).
+    func engineExecutable(for model: ModelEntry) -> URL? {
+        model.format == .mlx ? mlxEngine : engine.defaultExecutable
     }
 
     /// The memory this model needs at its settings, nil with no GGUF info.
     public func estimate(for model: ModelEntry) -> MemoryEstimate? {
         guard let info = model.info else { return nil }
         let s = modelSettings(for: model)
-        return FitEstimator.estimate(info, contextLength: s.contextLength, kvCache: s.kvCache)
+        return fitEstimate(info, model, s)
     }
 
     /// Why a model cannot be chosen or used right now, nil when it can: offline, or a part of a split model is missing.
     func unavailableReason(_ model: ModelEntry) -> String? {
         if model.isOffline { return Self.offlineReason }
+        if model.format == .mlx, mlxEngine == nil { return Self.noMLXEngineReason }
         return model.unavailableReason
     }
 
@@ -848,6 +863,12 @@ public final class AppModel {
         FrameMarkers.shared.mark(FrameMarker.loadStart)
         defer { FrameMarkers.shared.mark(FrameMarker.loadEnd) }
         do {
+            guard let helper = engineExecutable(for: model) else { throw EngineError.launchFailed(Self.noMLXEngineReason) }
+            if await engine.currentExecutable != helper {
+                await engine.setExecutable(helper)   // the other helper and its model are gone
+                loadedModelID = nil
+                loadedParams = nil
+            }
             let wasReady = await engine.state == .ready
             _ = try await engine.start()
             if wasReady, loadedModelID != nil { try await engine.unload() }

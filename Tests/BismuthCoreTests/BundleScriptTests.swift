@@ -58,6 +58,20 @@ struct BundleScriptTests {
 
         #expect(fm.fileExists(atPath: app.appendingPathComponent("Contents/Resources/MetalUI_MetalUIRender.bundle").path))
 
+        // The MLX helper: runs its self-test from the bundle (proves it finds default.metallib), is signed, and nothing else links MLX.
+        let mlxHelper = app.appendingPathComponent("Contents/Helpers/bismuth-engine-mlx")
+        #expect(fm.isExecutableFile(atPath: mlxHelper.path))
+        let selfTest = try Self.run(mlxHelper.path, ["--self-test"], in: root)
+        #expect(selfTest.status == 0, "self-test: \(selfTest.output)")
+        // swift-transformers' Bundle.module looks beside the executable (Contents/Helpers); without it the helper fatalErrors.
+        #expect(fm.fileExists(atPath: app.appendingPathComponent("Contents/Helpers/swift-transformers_Hub.bundle").path))
+        let mlxVerify = try Self.run("/usr/bin/codesign", ["--verify", "--strict", mlxHelper.path], in: root)
+        #expect(mlxVerify.status == 0, "codesign: \(mlxVerify.output)")
+        for other in [app.appendingPathComponent("Contents/MacOS/Bismuth"), helper] {
+            let symbols = try Self.run("/usr/bin/nm", ["-j", other.path], in: root)
+            #expect(!symbols.output.contains("3mlx4core") && !symbols.output.contains("MLXLMCommon"), "\(other.lastPathComponent) links MLX")
+        }
+
         let helperRpaths = try Self.rpaths(of: helper, in: root)
         #expect(helperRpaths.contains("@executable_path/../Frameworks"), "rpaths: \(helperRpaths)")
         let ui = app.appendingPathComponent("Contents/MacOS/Bismuth")

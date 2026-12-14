@@ -7,6 +7,7 @@ let package = Package(
     products: [
         .executable(name: "Bismuth", targets: ["Bismuth"]),
         .executable(name: "bismuth-engine", targets: ["bismuth-engine"]),
+        .executable(name: "bismuth-engine-mlx", targets: ["bismuth-engine-mlx"]),
         .executable(name: "BismuthFakeEngine", targets: ["BismuthFakeEngine"]),
         .executable(name: "BismuthFakeMCP", targets: ["BismuthFakeMCP"]),
         .executable(name: "bismuth-bench", targets: ["bismuth-bench"]),
@@ -15,12 +16,17 @@ let package = Package(
     dependencies: [
         .package(name: "MetalUI", path: "../MetalUI"),
         .package(url: "https://github.com/huggingface/swift-jinja", from: "3.3.0"),
+        // MLX engine: only BismuthEngineMLX and bismuth-engine-mlx link these.
+        .package(url: "https://github.com/ml-explore/mlx-swift", .upToNextMinor(from: "0.33.0")),
+        .package(url: "https://github.com/ml-explore/mlx-swift-lm", .upToNextMinor(from: "3.33.0")),
+        .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.0"),
     ],
     targets: [
         // llama.cpp prebuilt XCFramework. Only BismuthEngine (and so bismuth-engine) links it.
         .binaryTarget(name: "llama", url: "https://github.com/ggml-org/llama.cpp/releases/download/b13046/llama-b13046-xcframework.zip", checksum: "a97905460981c8dabbccda748a7d121e72bbea1d42517f687e5129e5db7fcc5d"),
         .target(name: "BismuthCore", linkerSettings: [.linkedFramework("Vision")]),
-        .target(name: "BismuthEngine", dependencies: ["BismuthCore", "llama", .product(name: "Jinja", package: "swift-jinja")]),
+        .target(name: "BismuthEngineCommon", dependencies: ["BismuthCore", .product(name: "Jinja", package: "swift-jinja")]),
+        .target(name: "BismuthEngine", dependencies: ["BismuthCore", "BismuthEngineCommon", "llama"]),
         // The hidden WebKit browser. Nothing in it is created until the first browse call.
         .target(
             name: "BismuthBrowse",
@@ -29,6 +35,19 @@ let package = Package(
             linkerSettings: [.linkedFramework("WebKit")]
         ),
         .executableTarget(name: "bismuth-engine", dependencies: ["BismuthEngine"]),
+        // The MLX helper: loads MLX model folders. Never linked with llama.cpp.
+        .target(
+            name: "BismuthEngineMLX",
+            dependencies: [
+                "BismuthCore", "BismuthEngineCommon",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXLLM", package: "mlx-swift-lm"),
+                .product(name: "MLXVLM", package: "mlx-swift-lm"),
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+            ]
+        ),
+        .executableTarget(name: "bismuth-engine-mlx", dependencies: ["BismuthEngineMLX"]),
         .executableTarget(name: "BismuthFakeEngine", dependencies: ["BismuthCore"]),
         .executableTarget(name: "BismuthFakeMCP", dependencies: ["BismuthCore"]),
         .target(
@@ -47,7 +66,9 @@ let package = Package(
         .executableTarget(name: "bismuth-bench", dependencies: ["BismuthCore", "BismuthBrowse"]),
         .testTarget(name: "BismuthCoreTests", dependencies: ["BismuthCore"], exclude: ["Serve/Fixtures"]),
         .testTarget(name: "BismuthTerminalTests", dependencies: ["BismuthTerminal"]),
-        .testTarget(name: "BismuthEngineTests", dependencies: ["BismuthEngine"], exclude: ["Fixtures"]),
+        .testTarget(name: "BismuthEngineCommonTests", dependencies: ["BismuthEngineCommon"]),
+        .testTarget(name: "BismuthEngineMLXTests", dependencies: ["BismuthEngineMLX"]),
+        .testTarget(name: "BismuthEngineTests", dependencies: ["BismuthEngine", "BismuthEngineCommon"], exclude: ["Fixtures"]),
         .testTarget(
             name: "BismuthBrowseTests",
             dependencies: ["BismuthBrowse"],

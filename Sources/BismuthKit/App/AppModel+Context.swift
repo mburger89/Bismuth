@@ -8,7 +8,14 @@ extension AppModel {
         let settings = modelSettings(for: model)
         let longer = min(settings.contextLength * 2, info.contextLength)
         guard longer > settings.contextLength else { return false }
-        let estimate = FitEstimator.estimate(info, contextLength: longer, kvCache: settings.kvCache)
+        return Self.fits(info, format: model.format, contextLength: longer, kvCache: settings.kvCache, budget: budget)
+    }
+
+    /// The fit check behind `longerContextFits`: MLX entries use the MLX estimate, as the picker's verdict does.
+    static func fits(_ info: GGUFInfo, format: ModelFormat, contextLength: Int, kvCache: KVCacheType,
+                     budget: MemoryBudget) -> Bool {
+        let estimate = format == .mlx ? FitEstimator.estimateMLX(info, contextLength: contextLength)
+            : FitEstimator.estimate(info, contextLength: contextLength, kvCache: kvCache)
         return FitEstimator.verdict(estimate, budget: budget) == .fits
     }
 }

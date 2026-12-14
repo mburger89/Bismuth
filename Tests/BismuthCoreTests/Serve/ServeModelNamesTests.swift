@@ -7,6 +7,12 @@ import Testing
         (id, name, source)
     }
 
+    @Test func huggingFaceClashGetsHFSuffix() {
+        let slugs = ServeModelNames.slugs([entry("a", "Same", .lmStudio), entry("b", "Same", .huggingFace)])
+        #expect(slugs["a"] == "same-lmstudio")
+        #expect(slugs["b"] == "same-hf")
+    }
+
     @Test func slugsAreReadableAndUnique() {
         let plain = ServeModelNames.slugs([entry("a", "Qwen3.6 35B A3B", .folder), entry("b", "  Llama (3.1) 8B_Instruct!! ", .lmStudio)])
         #expect(plain["a"] == "qwen3.6-35b-a3b")

@@ -207,7 +207,7 @@ import Testing
             let standard = ModelCatalog(roots: .standard(home: home), cacheFile: f.root.appendingPathComponent("c.json"))
             let app = AppModel(engine: f.engine, catalog: standard, chats: f.chats, settings: f.settings, budget: AppFixture.budget,
                                permissions: f.permissions, dataDirectory: f.scratchData(), secrets: f.secrets)
-            #expect(app.scannedFolderLabels == ["~/.lmstudio/models", "~/.hermes/models", "~/.ollama/models"])
+            #expect(app.scannedFolderLabels == ["~/.lmstudio/models", "~/.hermes/models", "~/.ollama/models", "~/.cache/huggingface/hub"])
         }
     }
 

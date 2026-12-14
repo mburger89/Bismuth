@@ -56,6 +56,23 @@ enum GGUFWriter {
     }
 }
 
+/// Writes a minimal MLX model folder (config, tokenizer files, a sparse weights file).
+enum MLXFolderWriter {
+    static func write(to folder: URL, weightsBytes: UInt64 = 500 << 20) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let config: [String: Any] = ["model_type": "qwen3", "num_hidden_layers": 4, "num_key_value_heads": 2, "head_dim": 64,
+                                     "hidden_size": 256, "num_attention_heads": 4, "max_position_embeddings": 32768]
+        try JSONSerialization.data(withJSONObject: config).write(to: folder.appendingPathComponent("config.json"))
+        try Data("{}".utf8).write(to: folder.appendingPathComponent("tokenizer.json"))
+        try Data(#"{"eos_token":"<|im_end|>"}"#.utf8).write(to: folder.appendingPathComponent("tokenizer_config.json"))
+        let weights = folder.appendingPathComponent("model.safetensors")
+        try Data().write(to: weights)
+        let handle = try FileHandle(forWritingTo: weights)
+        try handle.truncate(atOffset: weightsBytes)   // sparse
+        try handle.close()
+    }
+}
+
 struct FakeEngineMissing: Error, CustomStringConvertible {
     var description: String { "BismuthFakeEngine not built: run `swift build --product BismuthFakeEngine`" }
 }
@@ -121,6 +138,7 @@ final class AppFixture {
     static let small = "Small Model"
     static let medium = "Medium Model"
     static let huge = "Huge Model"
+    static let tinyMLX = "Tiny-MLX-4bit"
 
     let root: URL
     let modelsDirectory: URL
@@ -131,6 +149,8 @@ final class AppFixture {
     let app: AppModel
     let permissions: PermissionsStore
     let tools: ToolRegistry?
+    /// The MLX helper (a symlink to the fake engine) when the fixture was built with `mlxEngine: true`.
+    let mlxEngineURL: URL?
     /// The MCP secrets of the app under test; never the real Keychain.
     let secrets = TestSecretStore()
     /// The Serve key of the app under test; never the real Keychain.
@@ -141,12 +161,13 @@ final class AppFixture {
 
     init(script: [String: Any] = ["tokens": ["Hello", " world"], "delayMs": 1],
          budget: MemoryBudget = AppFixture.budget, withModels: Bool = true,
-         tools: ToolRegistry? = nil) throws {
+         tools: ToolRegistry? = nil, mlxModels: Bool = false, mlxEngine: Bool = false) throws {
         Self.sweepStaleFolders()
         let root = URL(fileURLWithPath: "/private" + NSTemporaryDirectory(), isDirectory: true).appendingPathComponent("bismuth-app-\(UUID().uuidString)", isDirectory: true)
         let modelsDirectory = root.appendingPathComponent("models", isDirectory: true)
         let engineURL: URL
         let scriptText: String
+        let mlxURL: URL?
         do {
             try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
             if withModels {
@@ -154,13 +175,24 @@ final class AppFixture {
                 try GGUFWriter.write(to: modelsDirectory.appendingPathComponent("medium.gguf"), name: Self.medium, fileSize: 4 << 30)
                 try GGUFWriter.write(to: modelsDirectory.appendingPathComponent("huge.gguf"), name: Self.huge, fileSize: 20 << 30)
             }
+            if mlxModels { try MLXFolderWriter.write(to: modelsDirectory.appendingPathComponent(Self.tinyMLX, isDirectory: true)) }
             scriptText = String(decoding: try JSONSerialization.data(withJSONObject: script), as: UTF8.self)
             engineURL = try fakeEngineURL()
+            if mlxEngine {
+                let bin = root.appendingPathComponent("bin", isDirectory: true)
+                try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+                let link = bin.appendingPathComponent("bismuth-engine-mlx")
+                try FileManager.default.createSymbolicLink(at: link, withDestinationURL: engineURL)
+                mlxURL = link
+            } else {
+                mlxURL = nil
+            }
         } catch {
             try? FileManager.default.removeItem(at: root)
             throw error
         }
         self.root = root
+        mlxEngineURL = mlxURL
         self.modelsDirectory = modelsDirectory
         engine = EngineClient(executable: engineURL, environment: ["BISMUTH_FAKE_SCRIPT": scriptText])
         catalog = ModelCatalog(roots: ModelRoots(extraFolders: [modelsDirectory]),
@@ -174,7 +206,7 @@ final class AppFixture {
         app = AppModel(engine: engine, catalog: catalog, chats: chats, settings: settings, budget: budget,
                        permissions: permissions, tools: tools, dataDirectory: root.appendingPathComponent("data", isDirectory: true),
                        toolHome: root, projectorsDirectory: root.appendingPathComponent("projectors", isDirectory: true),
-                       secrets: secrets, serveSecrets: serveSecrets)
+                       secrets: secrets, serveSecrets: serveSecrets, mlxEngine: mlxURL)
         app.controlServerEnabled = false
         app.servePortOverride = 0
         app.sleepGuard = SleepGuard(backend: FakeSleepBackend())
@@ -209,7 +241,7 @@ final class AppFixture {
         let model = AppModel(engine: engine, catalog: catalog, chats: chats, settings: settings, budget: Self.budget,
                  permissions: permissions, tools: tools, dataDirectory: root.appendingPathComponent("data", isDirectory: true),
                  toolHome: root, projectorsDirectory: root.appendingPathComponent("projectors", isDirectory: true),
-                       secrets: secrets, serveSecrets: MemorySecretStore())
+                       secrets: secrets, serveSecrets: MemorySecretStore(), mlxEngine: mlxEngineURL)
         model.controlServerEnabled = false
         model.servePortOverride = 0
         model.sleepGuard = SleepGuard(backend: FakeSleepBackend())
@@ -241,8 +273,10 @@ final class AppFixture {
 @MainActor
 func withFixture<T>(script: [String: Any] = ["tokens": ["Hello", " world"], "delayMs": 1],
                     budget: MemoryBudget = AppFixture.budget, withModels: Bool = true, tools: ToolRegistry? = nil,
+                    mlxModels: Bool = false, mlxEngine: Bool = false,
                     _ body: (AppFixture) async throws -> T) async throws -> T {
-    let f = try AppFixture(script: script, budget: budget, withModels: withModels, tools: tools)
+    let f = try AppFixture(script: script, budget: budget, withModels: withModels, tools: tools,
+                         mlxModels: mlxModels, mlxEngine: mlxEngine)
     do {
         let result = try await body(f)
         await f.tearDown()

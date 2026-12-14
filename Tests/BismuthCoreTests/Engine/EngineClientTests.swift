@@ -179,6 +179,35 @@ import Testing
         }
     }
 
+    @Test func setExecutableToAnotherHelperStopsTheRunningOne() async throws {
+        let dir = URL(fileURLWithPath: "/private" + NSTemporaryDirectory()).appendingPathComponent("engine-swap-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let link = dir.appendingPathComponent("bismuth-engine-mlx")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: try Self.fakeEngineURL())
+        try await Self.withClient { client in
+            _ = try await client.start()
+            let pid1 = try #require(await client.processID)
+            await client.setExecutable(link)
+            #expect(await client.state == .stopped)
+            #expect(Self.processIsGone(pid1))
+            _ = try await client.start()
+            let pid2 = try #require(await client.processID)
+            #expect(pid2 != pid1)
+            #expect(await client.currentExecutable == link)
+        }
+    }
+
+    @Test func setExecutableToSameURLKeepsTheHelper() async throws {
+        try await Self.withClient { client in
+            _ = try await client.start()
+            let pid = try #require(await client.processID)
+            await client.setExecutable(client.defaultExecutable)
+            #expect(await client.processID == pid)
+            #expect(await client.state == .ready)
+        }
+    }
+
     @Test func helloTimeoutKillsProcessAndMarksCrashed() async throws {
         let client = EngineClient(executable: try Self.fakeEngineURL(),
                                   environment: ["BISMUTH_FAKE_SCRIPT": #"{"helloDelayMs":5000}"#],
@@ -304,4 +333,20 @@ import Testing
             Sampling(temperature: 0, topP: 1, topK: 1, minP: 0, ignoreEOS: true)))
         #expect(round.ignoreEOS == true)
     }
+}
+
+@Suite struct EngineLocatorMLXTests {
+    @Test func mlxEngineURLHonoursEnvironment() throws {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath()
+            .appendingPathComponent("locator-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("bismuth-engine-mlx")
+        try Data("#!/bin/sh\n".utf8).write(to: file)
+        #expect(EngineLocator.mlxEngineURL(bundle: Bundle(for: Anchor.self), environment: ["BISMUTH_MLX_ENGINE_PATH": file.path]) == nil)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        #expect(EngineLocator.mlxEngineURL(bundle: Bundle(for: Anchor.self), environment: ["BISMUTH_MLX_ENGINE_PATH": file.path])?.path == file.path)
+    }
+
+    private final class Anchor {}
 }

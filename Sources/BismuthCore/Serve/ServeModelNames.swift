@@ -3,7 +3,7 @@ import Foundation
 /// The readable names the local server uses for models: lowercase, `[a-z0-9.]` with `-` between, unique across the catalogue.
 public enum ServeModelNames {
     /// Maps each model id to its slug. A clash gives every member of the clash group its source's name as a suffix
-    /// (`-lmstudio`, `-ollama`, `-hermes`, `-folder`); members that still clash get `-2`, `-3` in the given (catalogue) order.
+    /// (`-lmstudio`, `-ollama`, `-hermes`, `-folder`, `-hf`); members that still clash get `-2`, `-3` in the given (catalogue) order.
     public static func slugs(_ models: [(id: String, displayName: String, source: ModelSource)]) -> [String: String] {
         let bases = models.map { slug($0.displayName) }
         var counts: [String: Int] = [:]
@@ -43,6 +43,7 @@ public enum ServeModelNames {
         case .ollama: "ollama"
         case .hermes: "hermes"
         case .folder: "folder"
+        case .huggingFace: "hf"
         }
     }
 }

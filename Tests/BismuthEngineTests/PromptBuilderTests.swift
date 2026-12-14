@@ -1,5 +1,6 @@
 import BismuthCore
 @testable import BismuthEngine
+import BismuthEngineCommon
 import Testing
 
 @Suite struct PromptBuilderTests {

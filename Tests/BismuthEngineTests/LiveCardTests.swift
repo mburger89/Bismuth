@@ -1,4 +1,5 @@
 import BismuthCore
+import BismuthEngineCommon
 import Darwin
 import Foundation
 import Testing

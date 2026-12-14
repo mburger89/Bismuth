@@ -70,12 +70,16 @@ struct ModelSettingsView: Component {
                 }
                 .pickerStyle(.segmented)
                 .accessibilityIdentifier("context-length")
-                Picker("KV cache", selection: kv) {
-                    ForEach(KVCacheType.allCases, id: \.self) { type in Text(verbatim: type.rawValue).tag(type) }
+                if model.format != .mlx {
+                    Picker("KV cache", selection: kv) {
+                        ForEach(KVCacheType.allCases, id: \.self) { type in Text(verbatim: type.rawValue).tag(type) }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("kv-cache")
                 }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("kv-cache")
-                Text(verbatim: "Context length and KV cache apply the next time the model loads. Choose the model again to reload it.")
+                Text(verbatim: model.format == .mlx
+                     ? "Context length applies the next time the model loads. Choose the model again to reload it."
+                     : "Context length and KV cache apply the next time the model loads. Choose the model again to reload it.")
                     .font(size: 11).foregroundColor(.mutedInk)
                 sliderRow("Temperature", value: temperature, range: 0...2, step: 0.05, id: "temperature")
                 sliderRow("Top P", value: topP, range: 0...1, step: 0.01, id: "top-p")

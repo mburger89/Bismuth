@@ -1,4 +1,5 @@
 import BismuthCore
+import BismuthEngineCommon
 import Darwin
 import Foundation
 
@@ -7,96 +8,11 @@ import Foundation
 public enum EngineServer {
     /// Serves stdin/stdout until stdin closes, then exits.
     public static func run() async -> Never {
-        // Keep stdout for RPC: anything a library prints to fd 1 goes to stderr instead.
-        let rpcOut = FileHandle(fileDescriptor: dup(STDOUT_FILENO), closeOnDealloc: false)
-        dup2(STDERR_FILENO, STDOUT_FILENO)
-        let state = EngineState()
-        // Parked here until stdin closes; resumed exactly once by the EOF handler (never dropped unresumed).
-        let eof = OneShotGate()
-        let channel = StdioChannel(output: rpcOut, onEOF: {
-            Task {
-                await state.shutdown()
-                eof.open()
-            }
-        })
-        let connection = JSONRPCConnection(channel: channel, requestTimeout: .seconds(10))
-        await connection.onNotification { method, params in
-            if method == EngineMethod.cancel, let id = params?["requestID"]?.stringValue { state.requestCancel(id) }
-        }
-        await connection.onRequest { method, params in
-            if method == EngineMethod.generate, let id = params?["requestID"]?.stringValue { state.registerPending(id) }
-            return await state.handle(method, params, connection: connection)
-        }
-        await connection.start()
-        await eof.wait()
-        _exit(0)
+        await EngineHost.run(EngineState())
     }
 }
 
-/// A gate one task waits on and another opens; safe whichever happens first, and resumes the waiter exactly once.
-final class OneShotGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var isOpen = false
-    private var waiter: CheckedContinuation<Void, Never>?
-
-    func wait() async {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if isOpen {
-                lock.unlock()
-                continuation.resume()
-            } else {
-                waiter = continuation
-                lock.unlock()
-            }
-        }
-    }
-
-    func open() {
-        lock.lock()
-        isOpen = true
-        let pending = waiter
-        waiter = nil
-        lock.unlock()
-        pending?.resume()
-    }
-}
-
-/// Cancel requests, readable from the generation thread without an await. Ids of generations that are pending or
-/// running are tracked. The RPC layer runs a request in a Task but handles the notification behind it inline, so a
-/// `chat.cancel` can arrive before its generate registers; cancels for unknown ids are therefore remembered in a small
-/// bounded window (the last 16) and applied when the id registers. Request ids are unique, so a remembered cancel never
-/// hits a later, unrelated generation.
-final class CancelFlags: @unchecked Sendable {
-    private static let earlyWindow = 16
-    private let lock = NSLock()
-    private var active: Set<String> = []
-    private var cancelled: Set<String> = []
-    private var early: [String] = []
-    func register(_ id: String) {
-        lock.lock()
-        active.insert(id)
-        if let index = early.firstIndex(of: id) {
-            early.remove(at: index)
-            cancelled.insert(id)
-        }
-        lock.unlock()
-    }
-    func cancel(_ id: String) {
-        lock.lock()
-        if active.contains(id) {
-            cancelled.insert(id)
-        } else if !early.contains(id) {
-            early.append(id)
-            if early.count > Self.earlyWindow { early.removeFirst() }
-        }
-        lock.unlock()
-    }
-    func finish(_ id: String) { lock.lock(); active.remove(id); cancelled.remove(id); lock.unlock() }
-    func isCancelled(_ id: String) -> Bool { lock.lock(); defer { lock.unlock() }; return cancelled.contains(id) }
-}
-
-actor EngineState {
+actor EngineState: EngineBackend {
     private struct Loaded {
         var model: LlamaModel
         var generation: LlamaGeneration
@@ -122,20 +38,20 @@ actor EngineState {
     func handle(_ method: String, _ params: JSONValue?, connection: JSONRPCConnection) async -> Result<JSONValue, JSONRPCError> {
         switch method {
         case EngineMethod.hello:
-            return .success(Self.encode(HelloResult(protocolVersion: 1, llamaBuild: LlamaRuntime.buildInfo)))
+            return .success(EngineReply.encode(HelloResult(protocolVersion: 1, llamaBuild: LlamaRuntime.buildInfo)))
         case EngineMethod.load:
-            guard let p: LoadParams = Self.decode(params) else { return .failure(Self.badParams) }
+            guard let p: LoadParams = EngineReply.decode(params) else { return .failure(EngineReply.badParams) }
             return await load(p)
         case EngineMethod.unload:
             await shutdown()
             return .success(.null)
         case EngineMethod.status:
-            return .success(Self.encode(StatusResult(residentBytes: Self.residentBytes(), loadedModelPath: loaded?.path)))
+            return .success(EngineReply.encode(StatusResult(residentBytes: EngineReply.residentBytes(), loadedModelPath: loaded?.path)))
         case EngineMethod.generate:
-            guard let p: GenerateParams = Self.decode(params) else {
+            guard let p: GenerateParams = EngineReply.decode(params) else {
                 // The id was registered at dispatch; without a decodable request nothing else will clear it.
                 if let id = params?["requestID"]?.stringValue { cancels.finish(id) }
-                return .failure(Self.badParams)
+                return .failure(EngineReply.badParams)
             }
             return await generate(p, connection: connection)
         default:
@@ -190,7 +106,7 @@ actor EngineState {
             loaded = new
             let ms = started.duration(to: .now).seconds * 1000
             Self.diagnostic("loaded in \(Int(ms)) ms, context \(new.generation.contextLength), template fallback \(fallback)")
-            return .success(Self.encode(LoadResult(loadMilliseconds: ms, contextLength: new.generation.contextLength,
+            return .success(EngineReply.encode(LoadResult(loadMilliseconds: ms, contextLength: new.generation.contextLength,
                                                    chatTemplateFallback: fallback,
                                                    toolFormat: format.appFormat, canSeeImages: new.projector != nil,
                                                    opensThinking: opensThinking)))
@@ -208,11 +124,11 @@ actor EngineState {
             cancels.finish(p.requestID)
             return .failure(JSONRPCError(code: -32002, message: "a generation is already running"))
         }
-        if let message = Self.imageError(for: p.messages, canSeeImages: loaded.projector != nil) {
+        if let message = EngineReply.imageError(for: p.messages, canSeeImages: loaded.projector != nil) {
             cancels.finish(p.requestID)
             return .failure(JSONRPCError(code: -32003, message: message))
         }
-        let imagePaths = Self.imagePaths(in: p.messages)
+        let imagePaths = EngineReply.imagePaths(in: p.messages)
         if !imagePaths.isEmpty, loaded.projector?.hasFailed == true {
             cancels.finish(p.requestID)
             return .failure(Self.projectorFailure)
@@ -245,18 +161,7 @@ actor EngineState {
         }
         let inkling = loaded.toolFormat == .inklingJSON
         let trigger: LlamaGeneration.GrammarTrigger = inkling ? .token(ToolGrammar.inklingTriggerToken) : .pattern(ToolGrammar.triggerPattern)
-        // Pieces go through a stream so the decode thread never waits on the connection.
-        let (pieces, sink) = AsyncStream<String>.makeStream(bufferingPolicy: .unbounded)
-        let forwarder = Task {
-            let encoder = JSONEncoder()
-            for await text in pieces {
-                guard let params = try? encoder.encode(TokenNote(requestID: p.requestID, text: text)) else { continue }
-                var body = Data("{\"jsonrpc\":\"2.0\",\"method\":\"\(EngineMethod.token)\",\"params\":".utf8)
-                body.append(params)
-                body.append(UInt8(ascii: "}"))
-                try? await connection.notify(encodedBody: body)
-            }
-        }
+        let (sink, forwarder) = TokenForwarder.start(requestID: p.requestID, connection: connection)
         let cancels = cancels
         let id = p.requestID
         let generation = loaded.generation
@@ -281,7 +186,7 @@ actor EngineState {
         sink.finish()
         await forwarder.value  // every piece is queued before the result is
         switch outcome {
-        case .success(let result): return .success(Self.encode(result))
+        case .success(let result): return .success(EngineReply.encode(result))
         case .failure(let error) where error is ProjectorUnavailable:
             return .failure(Self.projectorFailure)
         case .failure(let error):
@@ -290,15 +195,11 @@ actor EngineState {
         }
     }
 
-    /// The error for a request that carries images when no projector is loaded; nil when the request can go ahead.
     static func imageError(for messages: [WireMessage], canSeeImages: Bool) -> String? {
-        !canSeeImages && !imagePaths(in: messages).isEmpty ? "This model can't see images." : nil
+        EngineReply.imageError(for: messages, canSeeImages: canSeeImages)
     }
 
-    /// Every image path in the messages, in prompt order.
-    static func imagePaths(in messages: [WireMessage]) -> [String] {
-        messages.flatMap { $0.imagePaths ?? [] }
-    }
+    static func imagePaths(in messages: [WireMessage]) -> [String] { EngineReply.imagePaths(in: messages) }
 
     private func waitUntilIdle() async {
         if running == nil { return }
@@ -310,30 +211,8 @@ actor EngineState {
     private struct ProjectorUnavailable: Error {}
     private static let projectorFailure = JSONRPCError(code: EngineErrorCode.projectorLoadFailed,
                                                        message: "The model's image support couldn't be loaded.")
-    private static let badParams = JSONRPCError(code: -32602, message: "bad params")
 
     static func diagnostic(_ line: String) {
-        FileHandle.standardError.write(Data("bismuth-engine: \(line)\n".utf8))
-    }
-
-    private static func encode(_ value: some Encodable) -> JSONValue {
-        guard let data = try? JSONEncoder().encode(value), let json = JSONValue.parse(data) else { return .null }
-        return json
-    }
-
-    private static func decode<T: Decodable>(_ value: JSONValue?) -> T? {
-        guard let value, let data = try? JSONEncoder().encode(value) else { return nil }
-        return try? JSONDecoder().decode(T.self, from: data)
-    }
-
-    private static func residentBytes() -> UInt64 {
-        var info = mach_task_basic_info()
-        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
-        let status = withUnsafeMutablePointer(to: &info) { pointer in
-            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
-            }
-        }
-        return status == KERN_SUCCESS ? UInt64(info.resident_size) : 0
+        EngineReply.diagnostic(line, prefix: "bismuth-engine")
     }
 }

@@ -62,7 +62,8 @@ public actor EngineClient {
         var connection: JSONRPCConnection
     }
 
-    private let executable: URL
+    public nonisolated let defaultExecutable: URL
+    public private(set) var currentExecutable: URL
     private let environment: [String: String]
     public private(set) var state: EngineState = .stopped
     private var session: Session?
@@ -81,7 +82,8 @@ public actor EngineClient {
 
     /// `helloTimeout` is shortened by tests that need a hello that never answers.
     init(executable: URL, environment: [String: String], helloTimeout: Duration) {
-        self.executable = executable
+        self.defaultExecutable = executable
+        self.currentExecutable = executable
         self.environment = environment
         self.helloTimeout = helloTimeout
     }
@@ -123,6 +125,13 @@ public actor EngineClient {
         }
     }
 
+    /// Same URL: nothing. Another URL: `stop()`, then later starts launch `url`. Restart bookkeeping is untouched.
+    public func setExecutable(_ url: URL) async {
+        guard url != currentExecutable else { return }
+        currentExecutable = url
+        await stop()
+    }
+
     public func stateChanges() -> AsyncStream<EngineState> {
         let (stream, continuation) = AsyncStream<EngineState>.makeStream(bufferingPolicy: .unbounded)
         let id = UUID()
@@ -150,7 +159,7 @@ public actor EngineClient {
         env.merge(environment) { _, new in new }
         let process: ServerProcess
         do {
-            process = try ServerProcess(executable: executable.path, arguments: [], environment: env,
+            process = try ServerProcess(executable: currentExecutable.path, arguments: [], environment: env,
                                         currentDirectory: URL(fileURLWithPath: "/"), processGroup: true)
         } catch {
             Self.log.error("engine launch failed")

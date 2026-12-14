@@ -4,12 +4,15 @@ public struct ModelRoots: Sendable {
     public var lmStudio: URL?
     public var hermes: URL?
     public var ollama: URL?
+    public var huggingFace: URL?
     public var extraFolders: [URL]
 
-    public init(lmStudio: URL? = nil, hermes: URL? = nil, ollama: URL? = nil, extraFolders: [URL] = []) {
+    public init(lmStudio: URL? = nil, hermes: URL? = nil, ollama: URL? = nil, huggingFace: URL? = nil,
+                extraFolders: [URL] = []) {
         self.lmStudio = lmStudio
         self.hermes = hermes
         self.ollama = ollama
+        self.huggingFace = huggingFace
         self.extraFolders = extraFolders
     }
 
@@ -18,6 +21,7 @@ public struct ModelRoots: Sendable {
             lmStudio: home.appendingPathComponent(".lmstudio/models", isDirectory: true),
             hermes: home.appendingPathComponent(".hermes/models", isDirectory: true),
             ollama: home.appendingPathComponent(".ollama/models", isDirectory: true),
+            huggingFace: home.appendingPathComponent(".cache/huggingface/hub", isDirectory: true),
             extraFolders: []
         )
     }
@@ -39,7 +43,7 @@ public struct ModelCatalog: Sendable {
 
     /// The folders a scan looks in, in order.
     public var searchedFolders: [URL] {
-        [roots.lmStudio, roots.hermes, roots.ollama].compactMap { $0 } + roots.extraFolders
+        [roots.lmStudio, roots.hermes, roots.ollama, roots.huggingFace].compactMap { $0 } + roots.extraFolders
     }
 
     public func scan() -> [ModelEntry] {
@@ -65,6 +69,9 @@ public struct ModelCatalog: Sendable {
         }
         if let root = roots.ollama, isDirectory(root, fm) {
             collect("ollama", scanOllama(root: root, cache: cachedByID, fm: fm))
+        }
+        if let root = roots.huggingFace, isDirectory(root, fm) {
+            collect("huggingFace", scanHuggingFace(root: root, fm: fm))
         }
 
         var byID: [String: ModelEntry] = [:]
@@ -111,6 +118,17 @@ public struct ModelCatalog: Sendable {
                 walker.skipDescendants()
                 continue
             }
+            if name == "config.json" {
+                let folder = url.deletingLastPathComponent()
+                if let mlx = MLXFolder.read(folder) {
+                    let relative = folder.path.hasPrefix(prefix) ? String(folder.path.dropFirst(prefix.count)) : folder.lastPathComponent
+                    result.entries.append(ModelEntry(
+                        id: id(Location(relative: relative, absolute: folder.path)), displayName: folder.lastPathComponent,
+                        source: source, fileURL: folder, info: mlx.info, modifiedAt: Self.stat(url)?.modified,
+                        unavailableReason: mlx.missingWeights, format: .mlx))
+                }
+                continue
+            }
             guard Self.isListableGGUF(name) else { continue }
             guard let stat = Self.stat(url), !stat.isDirectory else {
                 result.failed = true
@@ -129,6 +147,53 @@ public struct ModelCatalog: Sendable {
         }
         result.failed = result.failed || enumerationFailed
         return result
+    }
+
+    /// `models--<org>--<repo>` directories of a Hugging Face hub cache; only MLX repos are listed.
+    private func scanHuggingFace(root: URL, fm: FileManager) -> ScanResult {
+        let resolved = Self.realURL(root)
+        var result = ScanResult()
+        guard let names = try? fm.contentsOfDirectory(atPath: resolved.path) else { result.failed = true; return result }
+        for name in names.sorted() where name.hasPrefix("models--") {
+            let repoDir = resolved.appendingPathComponent(name, isDirectory: true)
+            let snapshots = repoDir.appendingPathComponent("snapshots", isDirectory: true)
+            guard let snapshot = Self.currentSnapshot(repoDir: repoDir, snapshots: snapshots, fm: fm),
+                  let mlx = MLXFolder.read(snapshot) else { continue }
+            let rest = String(name.dropFirst("models--".count))
+            let label: String, repo: String
+            if let split = rest.range(of: "--") {
+                repo = String(rest[split.upperBound...])
+                label = "\(rest[..<split.lowerBound])/\(repo)"
+            } else {
+                repo = rest
+                label = rest
+            }
+            result.entries.append(ModelEntry(
+                id: "hf:" + label, displayName: repo, source: .huggingFace, fileURL: snapshot, info: mlx.info,
+                modifiedAt: Self.stat(snapshot.appendingPathComponent("config.json"))?.modified,
+                unavailableReason: mlx.missingWeights, format: .mlx))
+        }
+        return result
+    }
+
+    /// `snapshots/<refs/main>` when it exists, else the newest snapshot folder.
+    private static func currentSnapshot(repoDir: URL, snapshots: URL, fm: FileManager) -> URL? {
+        if let ref = try? String(contentsOf: repoDir.appendingPathComponent("refs/main"), encoding: .utf8) {
+            let hash = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidate = snapshots.appendingPathComponent(hash, isDirectory: true)
+            var isDir: ObjCBool = false
+            if !hash.isEmpty, !hash.contains("/"), fm.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue {
+                return candidate
+            }
+        }
+        guard let names = try? fm.contentsOfDirectory(atPath: snapshots.path) else { return nil }
+        let dated = names.compactMap { name -> (URL, Date)? in
+            let url = snapshots.appendingPathComponent(name, isDirectory: true)
+            guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey]),
+                  values.isDirectory == true else { return nil }
+            return (url, values.contentModificationDate ?? .distantPast)
+        }
+        return dated.max { $0.1 != $1.1 ? $0.1 < $1.1 : $0.0.lastPathComponent < $1.0.lastPathComponent }?.0
     }
 
     private struct FileStat { var size: Int64; var modified: Date; var isDirectory: Bool }
@@ -319,6 +384,7 @@ public struct ModelCatalog: Sendable {
         case .lmStudio: return roots.lmStudio.map { !isDirectory($0, fm) } ?? false
         case .hermes: return roots.hermes.map { !isDirectory($0, fm) } ?? false
         case .ollama: return roots.ollama.map { !isDirectory($0, fm) } ?? false
+        case .huggingFace: return roots.huggingFace.map { !isDirectory($0, fm) } ?? false
         case .folder:
             return roots.extraFolders.contains { folder in
                 let base = Self.realURL(folder).path + "/"
@@ -334,6 +400,7 @@ public struct ModelCatalog: Sendable {
         case .lmStudio: return failed.contains("lmStudio")
         case .hermes: return failed.contains("hermes")
         case .ollama: return failed.contains("ollama")
+        case .huggingFace: return failed.contains("huggingFace")
         case .folder:
             return roots.extraFolders.contains { folder in
                 failed.contains(Self.folderKey(folder))

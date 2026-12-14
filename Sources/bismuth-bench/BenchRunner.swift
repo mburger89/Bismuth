@@ -18,11 +18,13 @@ struct BenchOptions {
     var tools = false
     /// Measure a two-message chat: a cold first message, then a second one with the cache warm. Every rep starts a fresh engine.
     var followUp = false
+    /// Which helper runs the model: `gguf` (bismuth-engine) or `mlx` (bismuth-engine-mlx).
+    var engine = "gguf"
 
     static let usage = """
     usage: bismuth-bench run --model <path> [--ctx 4096] [--prompt-tokens 512] [--gen-tokens 128] [--reps 5] [--lmstudio]
                              [--run <label>] [--note <text>] [--name <short name>] [--lmstudio-model <key>] [--out <history file>]
-                             [--tools] [--followup]
+                             [--tools] [--followup] [--engine gguf|mlx]
            bismuth-bench steps --model <path> [--context 8192] [--steps 6] [--card <tokens>] [--reps 3] [--gen-tokens 16]
                              [--run compaction] [--note <text>] [--out <history file>]
            bismuth-bench launch --app <label>,<path to Bismuth.app>,<git sha> [--app ...] --model <path> [--reps 5] [--settle 15]
@@ -62,17 +64,22 @@ struct BenchOptions {
             case "--out": options.out = try value(flag)
             case "--tools": options.tools = true
             case "--followup": options.followUp = true
+            case "--engine":
+                let engine = try value(flag)
+                guard engine == "gguf" || engine == "mlx" else { throw ParseError(description: "--engine must be gguf or mlx") }
+                options.engine = engine
             default: throw ParseError(description: "unknown argument \(flag)")
             }
             index += 1
         }
         guard !options.model.isEmpty else { throw ParseError(description: "--model is required") }
+        guard !(options.engine == "mlx" && options.followUp) else { throw ParseError(description: "--followup runs on the GGUF engine only") }
         return options
     }
 
     var scenarioName: String {
         let short = name ?? URL(fileURLWithPath: model).deletingPathExtension().lastPathComponent
-        let base = "gguf-chat-" + short.lowercased().replacingOccurrences(of: " ", with: "-")
+        let base = (engine == "mlx" ? "mlx-chat-" : "gguf-chat-") + short.lowercased().replacingOccurrences(of: " ", with: "-")
         return followUp ? base + (tools ? "-turns-tools" : "-turns-chatonly") : base
     }
 }
@@ -135,8 +142,17 @@ enum BenchRunner {
     }
 
     static func runBismuth(_ options: BenchOptions, prompts: [String]) async throws -> (load: Double, reps: [BismuthRep], peakMB: Double, residentMB: Double) {
-        guard let engine = EngineLocator.engineURL() else {
-            throw BenchRunError("bismuth-engine not found; set BISMUTH_ENGINE_PATH")
+        let engine: URL
+        if options.engine == "mlx" {
+            guard let url = EngineLocator.mlxEngineURL() else {
+                throw BenchRunError("bismuth-engine-mlx not found; set BISMUTH_MLX_ENGINE_PATH")
+            }
+            engine = url
+        } else {
+            guard let url = EngineLocator.engineURL() else {
+                throw BenchRunError("bismuth-engine not found; set BISMUTH_ENGINE_PATH")
+            }
+            engine = url
         }
         let client = EngineClient(executable: engine)
         Cleanup.shared.add { await client.stop() }

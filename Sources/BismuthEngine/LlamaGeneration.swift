@@ -1,4 +1,5 @@
 import BismuthCore
+import BismuthEngineCommon
 import Foundation
 import llama
 
@@ -588,8 +589,4 @@ final class LlamaGeneration: @unchecked Sendable {
         llama_sampler_chain_add(chain, llama_sampler_init_dist(s.seed ?? UInt32(LLAMA_DEFAULT_SEED)))
         return chain
     }
-}
-
-extension Duration {
-    var seconds: Double { Double(components.seconds) + Double(components.attoseconds) / 1e18 }
 }

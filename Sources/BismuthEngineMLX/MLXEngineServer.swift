@@ -1,0 +1,129 @@
+import BismuthCore
+import BismuthEngineCommon
+import Foundation
+
+/// The MLX helper process's JSON-RPC server. stdout carries only RPC frames; diagnostics go to stderr and never include
+/// prompts or replies.
+public enum MLXEngineServer {
+    /// Serves stdin/stdout until stdin closes, then exits.
+    public static func run() async -> Never {
+        await EngineHost.run(MLXEngineState())
+    }
+}
+
+actor MLXEngineState: EngineBackend {
+    private static let prefix = "bismuth-engine-mlx"
+    private nonisolated let cancels = CancelFlags()
+    private var loaded: MLXLoadedModel?
+    private var running: String?
+
+    private nonisolated let tasks = GenerateTasks()
+
+    /// Cancels the flag (checked between tokens) and the generating task (checked between prefill chunks).
+    nonisolated func requestCancel(_ id: String) { cancels.cancel(id); tasks.cancel(id) }
+    nonisolated func registerPending(_ id: String) { cancels.register(id) }
+
+    func handle(_ method: String, _ params: JSONValue?, connection: JSONRPCConnection) async -> Result<JSONValue, JSONRPCError> {
+        switch method {
+        case EngineMethod.hello:
+            return .success(EngineReply.encode(HelloResult(protocolVersion: 1, llamaBuild: "mlx-swift-lm 3.33")))
+        case EngineMethod.load:
+            guard let p: LoadParams = EngineReply.decode(params) else { return .failure(EngineReply.badParams) }
+            return await load(p)
+        case EngineMethod.unload:
+            await shutdown()
+            MLXMemory.release()
+            return .success(.null)
+        case EngineMethod.status:
+            return .success(EngineReply.encode(StatusResult(residentBytes: EngineReply.residentBytes(), loadedModelPath: loaded?.path)))
+        case EngineMethod.generate:
+            guard let p: GenerateParams = EngineReply.decode(params) else {
+                if let id = params?["requestID"]?.stringValue { cancels.finish(id) }
+                return .failure(EngineReply.badParams)
+            }
+            return await generate(p, connection: connection)
+        default:
+            return .failure(JSONRPCError(code: JSONRPCError.methodNotFoundCode, message: "Method not found: \(method)"))
+        }
+    }
+
+    func shutdown() async {
+        loaded = nil
+    }
+
+    private func generate(_ p: GenerateParams, connection: JSONRPCConnection) async -> Result<JSONValue, JSONRPCError> {
+        guard let loaded else {
+            cancels.finish(p.requestID)
+            return .failure(JSONRPCError(code: -32001, message: "no model loaded"))
+        }
+        guard running == nil else {
+            cancels.finish(p.requestID)
+            return .failure(JSONRPCError(code: -32002, message: "a generation is already running"))
+        }
+        if let message = EngineReply.imageError(for: p.messages, canSeeImages: false) {
+            cancels.finish(p.requestID)
+            return .failure(JSONRPCError(code: -32003, message: message))
+        }
+        running = p.requestID
+        defer {
+            running = nil
+            cancels.finish(p.requestID)
+        }
+        let rendered = loaded.renderer.render(p.messages, tools: p.tools, thinking: p.thinking, card: p.taskCard)
+        let (sink, forwarder) = TokenForwarder.start(requestID: p.requestID, connection: connection)
+        let cancels = cancels
+        let id = p.requestID
+        let sampling = p.sampling
+        let prompt = rendered.prompt
+        let inkling = loaded.toolFormat == .inklingJSON
+        let work = Task.detached {
+            try await MLXGeneration.generate(
+                loaded, prompt: prompt, sampling: sampling, inkling: inkling,
+                isCancelled: { cancels.isCancelled(id) }, emit: { sink.yield($0) })
+        }
+        tasks.set(id, work)
+        if cancels.isCancelled(id) { work.cancel() }
+        let outcome: Result<GenerateResult, Error> = await work.result
+        tasks.remove(id)
+        sink.finish()
+        await forwarder.value
+        switch outcome {
+        case .success(let result): return .success(EngineReply.encode(result))
+        case .failure(let error):
+            EngineReply.diagnostic("generate failed: \(error)", prefix: Self.prefix)
+            return .failure(JSONRPCError(code: -32003, message: "\(error)"))
+        }
+    }
+
+    private func load(_ p: LoadParams) async -> Result<JSONValue, JSONRPCError> {
+        await shutdown()
+        MLXMemory.configure()
+        let started = ContinuousClock.now
+        do {
+            let model = try await MLXModelLoader.load(path: p.path, requestedContext: p.contextLength)
+            let probe = model.renderer.probe()
+            loaded = model
+            let ms = started.duration(to: .now).seconds * 1000
+            EngineReply.diagnostic("loaded in \(Int(ms)) ms, context \(model.contextLength), template fallback \(probe.usedFallback)", prefix: Self.prefix)
+            return .success(EngineReply.encode(LoadResult(loadMilliseconds: ms, contextLength: model.contextLength,
+                                                          chatTemplateFallback: probe.usedFallback,
+                                                          toolFormat: probe.toolFormat.appFormat, canSeeImages: false,
+                                                          opensThinking: probe.opensThinking)))
+        } catch {
+            EngineReply.diagnostic("load failed: \(error)", prefix: Self.prefix)
+            return .failure(JSONRPCError(code: -32000, message: "\(error)"))
+        }
+    }
+}
+
+/// The running generate tasks by request id, so a cancel can stop a prefill between chunks.
+final class GenerateTasks: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tasks: [String: Task<GenerateResult, Error>] = [:]
+    func set(_ id: String, _ task: Task<GenerateResult, Error>) { lock.lock(); tasks[id] = task; lock.unlock() }
+    func remove(_ id: String) { lock.lock(); tasks[id] = nil; lock.unlock() }
+    func cancel(_ id: String) { lock.lock(); let t = tasks[id]; lock.unlock(); t?.cancel() }
+}
+
+/// MLXLMCommon has a GenerateResult of its own; files that import it use this name.
+typealias EngineGenerateResult = GenerateResult

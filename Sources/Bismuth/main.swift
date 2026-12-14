@@ -19,7 +19,8 @@ let model = AppModel(
     chatsLoader: { ChatStore(directory: BismuthPaths.chatsDirectory()) },
     settings: SettingsStore(file: BismuthPaths.settingsFile()),
     budget: makeMemoryBudget(),
-    budgetProvider: { makeMemoryBudget() })
+    budgetProvider: { makeMemoryBudget() },
+    mlxEngine: EngineLocator.mlxEngineURL())
 
 // The saved Glass setting applies before the first frame (`start()` reads settings.json later, off the main thread).
 model.adoptSavedGlass(SettingsStore.savedGlass(in: BismuthPaths.settingsFile()))

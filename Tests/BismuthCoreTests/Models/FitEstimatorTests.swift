@@ -33,6 +33,16 @@ private func info(layers: Int = 32, kv: [Int] = [8], fileSize: Int64 = 4 * gib,
         #expect(Double(q8.kvBytes) == Double(f16.kvBytes) * 0.53125)
     }
 
+    @Test func mlxEstimateAddsTenPercentHeadroom() {
+        let i = GGUFInfo(architecture: "qwen3_5", blockCount: 32, contextLength: 262_144, embeddingLength: 2560, headCount: 16,
+                         headCountKV: (0..<32).map { ($0 + 1) % 4 == 0 ? 4 : 0 }, keyLength: 256, valueLength: 256,
+                         fileSize: 3 * gib)
+        let e = FitEstimator.estimateMLX(i, contextLength: 8192)
+        let base = FitEstimator.estimate(i, contextLength: 8192, kvCache: .f16)
+        #expect(e.slackBytes == base.slackBytes + (e.weightsBytes + e.kvBytes) / 10)
+        #expect(e.kvBytes == UInt64(8 * 4 * (256 + 256) * 8192 * 2))
+    }
+
     @Test func moeAddsComputeHeadroom() {
         let dense = FitEstimator.estimate(info(), contextLength: 4096, kvCache: .f16)
         let moe = FitEstimator.estimate(info(experts: 8), contextLength: 4096, kvCache: .f16)

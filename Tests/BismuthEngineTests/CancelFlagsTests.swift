@@ -1,4 +1,5 @@
 @testable import BismuthEngine
+import BismuthEngineCommon
 import Testing
 
 @Suite struct CancelFlagsTests {

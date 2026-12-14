@@ -53,6 +53,13 @@ public enum FitEstimator {
                               computeBytes: compute, slackBytes: 512 * mebibyte)
     }
 
+    /// The estimate for an MLX folder: f16 KV cache, plus 10 % of weights and KV for the recurrent state and allocator headroom.
+    public static func estimateMLX(_ info: GGUFInfo, contextLength: Int) -> MemoryEstimate {
+        var e = estimate(info, contextLength: contextLength, kvCache: .f16)
+        e.slackBytes += (e.weightsBytes + e.kvBytes) / 10
+        return e
+    }
+
     public static func verdict(_ estimate: MemoryEstimate, budget: MemoryBudget) -> FitVerdict {
         let total = estimate.totalBytes
         if total <= budget.gpuWorkingSetBytes { return .fits }

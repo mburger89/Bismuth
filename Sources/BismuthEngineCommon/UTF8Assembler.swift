@@ -3,11 +3,13 @@ import Foundation
 /// Turns a stream of token byte pieces into text. A token can end in the middle of a multi-byte character; the bytes
 /// of that character are held back until the rest arrives. Bytes that can never become valid UTF-8 are dropped, so the
 /// output never contains U+FFFD.
-struct UTF8Assembler {
+package struct UTF8Assembler {
     private var pending: [UInt8] = []
 
+    package init() {}
+
     /// The text that is complete after adding `bytes`; an unfinished trailing character stays buffered.
-    mutating func append(_ bytes: some Sequence<UInt8>) -> String {
+    package mutating func append(_ bytes: some Sequence<UInt8>) -> String {
         // Fast path: nothing held back and plain ASCII, the usual token.
         if pending.isEmpty, let text = bytes.withContiguousStorageIfAvailable({ buffer -> String? in
             buffer.allSatisfy { $0 < 0x80 } ? String(decoding: buffer, as: UTF8.self) : nil
@@ -47,7 +49,7 @@ struct UTF8Assembler {
     }
 
     /// Ends the stream. A character that never completed is dropped.
-    mutating func finish() -> String {
+    package mutating func finish() -> String {
         pending.removeAll()
         return ""
     }

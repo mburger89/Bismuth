@@ -1,5 +1,6 @@
 import BismuthCore
 @testable import BismuthEngine
+import BismuthEngineCommon
 import Foundation
 import Testing
 

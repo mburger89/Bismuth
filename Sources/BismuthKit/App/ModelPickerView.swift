@@ -67,6 +67,11 @@ struct ModelRowView: Component {
             .accessibilityLabel(model.displayName)
             .accessibilityIdentifier("model-row-\(model.id)")
             // Beside the button, not in it: a button's label is one accessibility element.
+            if model.format == .mlx {
+                Text(verbatim: "MLX").font(size: 10).foregroundColor(.mutedInk)
+                    .accessibilityLabel("MLX model")
+                    .accessibilityIdentifier("model-format-\(model.id)")
+            }
             if model.projectorURL != nil {
                 Image(systemName: "eye").font(.system(size: 11)).foregroundColor(.mutedInk)
                     .padding(inset(0, 5))
