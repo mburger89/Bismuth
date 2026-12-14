@@ -13,7 +13,8 @@ public enum StoredBlock: Codable, Sendable, Equatable {
 
     struct UnknownKind: Error {}
 
-    static let knownKinds: Set<String> = ["user", "assistant", "thinking", "notice", "tool", "compaction"]
+    /// The `kind` values this build can decode; any other kind is kept verbatim as unknown.
+    public static let knownKinds: Set<String> = ["user", "assistant", "thinking", "notice", "tool", "compaction"]
 
     public init(_ block: ChatBlock) {
         switch block {
@@ -45,7 +46,7 @@ public enum StoredBlock: Codable, Sendable, Equatable {
     }
 
     /// Text searchable in history (user and assistant only).
-    var searchableText: String? {
+    public var searchableText: String? {
         switch self {
         case .user(_, let text, _), .assistant(_, let text, _): text
         case .thinking, .notice, .tool, .compaction: nil
@@ -304,7 +305,7 @@ public enum RawJSON: Codable, Sendable, Equatable {
 }
 
 /// ISO-8601 with fractional seconds on write; whole-second files from older builds still decode.
-enum ChatDates {
+public enum ChatDates {
     private static func makeFormatter(fractional: Bool) -> ISO8601DateFormatter {
         let f = ISO8601DateFormatter()
         f.formatOptions = fractional ? [.withInternetDateTime, .withFractionalSeconds] : [.withInternetDateTime]
@@ -319,7 +320,8 @@ enum ChatDates {
         fractional ? fractionalFormatter : wholeFormatter
     }
 
-    static func encoder() -> JSONEncoder {
+    /// The encoder chat files use: ISO-8601 dates with fractional seconds.
+    public static func encoder() -> JSONEncoder {
         let e = JSONEncoder()
         e.outputFormatting = [.sortedKeys]
         e.dateEncodingStrategy = .custom { date, encoder in
@@ -329,7 +331,8 @@ enum ChatDates {
         return e
     }
 
-    static func decoder() -> JSONDecoder {
+    /// The decoder chat files use; whole-second dates from older builds still decode.
+    public static func decoder() -> JSONDecoder {
         let d = JSONDecoder()
         d.dateDecodingStrategy = .custom { decoder in
             let text = try decoder.singleValueContainer().decode(String.self)

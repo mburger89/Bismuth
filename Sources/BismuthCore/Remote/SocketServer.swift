@@ -14,7 +14,7 @@ public final class Connection: @unchecked Sendable {
     private let queue: DispatchQueue
     private let group: DispatchGroup?
     private let maxBuffered: Int
-    private let fd: Int32
+    let fd: Int32
 
     private let lock = NSLock()
     // Guarded by `lock`. The queue is the only writer of `headOffset`, and it removes `outbox.first` only itself.
@@ -39,8 +39,10 @@ public final class Connection: @unchecked Sendable {
     private var heldBytes = 0
     var onFinish: (@Sendable () -> Void)?
 
-    init(fd: Int32, id: Int, queue: DispatchQueue, maxBuffered: Int, group: DispatchGroup? = nil) {
+    init(fd: Int32, id: Int, queue: DispatchQueue, maxBuffered: Int, group: DispatchGroup? = nil,
+         maxLine: Int = 32 * 1024 * 1024) {
         self.fd = fd
+        self.framer = LineFramer(maxLine: maxLine)
         self.id = id
         self.queue = queue
         self.maxBuffered = maxBuffered

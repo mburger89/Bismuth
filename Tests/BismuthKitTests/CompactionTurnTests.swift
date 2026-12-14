@@ -271,6 +271,19 @@ private let fixture = String(String(repeating: "abcdefghi ", count: 600).prefix(
         await r.finish()
     }
 
+    @Test func modelSwitchDuringCompactionSaysTheModelChanged() async throws {
+        let r = try await rig(replies: reads(4), summary: Array(repeating: "word ", count: 80), delayMs: 25)
+        let session = r.session
+        session.send("go")
+        #expect(await waitUntil(timeout: .seconds(20)) { session.isCompacting })
+        await r.f.app.select(model: try r.f.model(AppFixture.medium))
+        #expect(!session.isGenerating)
+        #expect(r.compactions.isEmpty)
+        #expect(r.notices.last == "Stopped: the model changed.")
+        #expect(!r.notices.contains("Stopped."))
+        await r.finish()
+    }
+
     // MARK: - contextFull
 
     @Test func contextFullCompactsAndRetriesOnce() async throws {

@@ -15,6 +15,7 @@ let package = Package(
     ],
     dependencies: [
         .package(name: "MetalUI", path: "../MetalUI"),
+        .package(name: "BismuthWire", path: "Packages/BismuthWire"),
         .package(url: "https://github.com/huggingface/swift-jinja", from: "3.3.0"),
         // MLX engine: only BismuthEngineMLX and bismuth-engine-mlx link these.
         .package(url: "https://github.com/ml-explore/mlx-swift", .upToNextMinor(from: "0.33.0")),
@@ -24,7 +25,7 @@ let package = Package(
     targets: [
         // llama.cpp prebuilt XCFramework. Only BismuthEngine (and so bismuth-engine) links it.
         .binaryTarget(name: "llama", url: "https://github.com/ggml-org/llama.cpp/releases/download/b13046/llama-b13046-xcframework.zip", checksum: "a97905460981c8dabbccda748a7d121e72bbea1d42517f687e5129e5db7fcc5d"),
-        .target(name: "BismuthCore", linkerSettings: [.linkedFramework("Vision")]),
+        .target(name: "BismuthCore", dependencies: [.product(name: "BismuthWire", package: "BismuthWire")], linkerSettings: [.linkedFramework("Vision")]),
         .target(name: "BismuthEngineCommon", dependencies: ["BismuthCore", .product(name: "Jinja", package: "swift-jinja")]),
         .target(name: "BismuthEngine", dependencies: ["BismuthCore", "BismuthEngineCommon", "llama"]),
         // The hidden WebKit browser. Nothing in it is created until the first browse call.

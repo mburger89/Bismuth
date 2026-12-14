@@ -206,7 +206,7 @@ final class AppFixture {
         app = AppModel(engine: engine, catalog: catalog, chats: chats, settings: settings, budget: budget,
                        permissions: permissions, tools: tools, dataDirectory: root.appendingPathComponent("data", isDirectory: true),
                        toolHome: root, projectorsDirectory: root.appendingPathComponent("projectors", isDirectory: true),
-                       secrets: secrets, serveSecrets: serveSecrets, mlxEngine: mlxURL)
+                       secrets: secrets, serveSecrets: serveSecrets, mlxEngine: mlxURL, phoneSecrets: MemorySecretStore())
         app.controlServerEnabled = false
         app.servePortOverride = 0
         app.sleepGuard = SleepGuard(backend: FakeSleepBackend())
@@ -241,7 +241,8 @@ final class AppFixture {
         let model = AppModel(engine: engine, catalog: catalog, chats: chats, settings: settings, budget: Self.budget,
                  permissions: permissions, tools: tools, dataDirectory: root.appendingPathComponent("data", isDirectory: true),
                  toolHome: root, projectorsDirectory: root.appendingPathComponent("projectors", isDirectory: true),
-                       secrets: secrets, serveSecrets: MemorySecretStore(), mlxEngine: mlxEngineURL)
+                       secrets: secrets, serveSecrets: MemorySecretStore(), mlxEngine: mlxEngineURL,
+                 phoneSecrets: MemorySecretStore())
         model.controlServerEnabled = false
         model.servePortOverride = 0
         model.sleepGuard = SleepGuard(backend: FakeSleepBackend())

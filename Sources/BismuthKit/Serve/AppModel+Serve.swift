@@ -75,7 +75,8 @@ extension AppModel {
         let had = serveHost != nil
         serveHost?.stop()
         serveHost = nil
-        if had { onServingStopped?() }
+        // With phone access still on the app keeps running, so there is nothing to bring back.
+        if had && !isPhoneOn { onServingStopped?() }
     }
 }
 

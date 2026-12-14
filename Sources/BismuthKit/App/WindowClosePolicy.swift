@@ -11,12 +11,15 @@ public enum WindowClosePolicy {
         public var terminatesAfterLastWindowClosed: Bool { self == .shutDown }
     }
 
-    public static func onClose(serving: Bool) -> Action { serving ? .closeWindowOnly : .shutDown }
+    /// While serving or while phone access is on the app keeps running without its window.
+    public static func onClose(serving: Bool, phoneOn: Bool = false) -> Action { serving || phoneOn ? .closeWindowOnly : .shutDown }
 
-    /// Serving stopped: open a window again if the user closed it while serving and the app is not on its way out.
+    /// Serving (or phone access) stopped: open a window again if the user closed it meanwhile and the app is not on its way
+    /// out. Nothing comes back while the other of the two still keeps the app running.
     /// (A headless or login launch never had a window and gets none.)
-    public static func reopensOnServingStopped(closedWhileServing: Bool, shuttingDown: Bool, shutdownStarted: Bool) -> Bool {
-        closedWhileServing && !shuttingDown && !shutdownStarted
+    public static func reopensOnServingStopped(closedWhileServing: Bool, shuttingDown: Bool, shutdownStarted: Bool,
+                                               phoneOn: Bool = false, serving: Bool = false) -> Bool {
+        closedWhileServing && !shuttingDown && !shutdownStarted && !phoneOn && !serving
     }
 
     /// A Dock click, a Finder open or `open -a`: open the main window if none is open and the app is not on its way out.

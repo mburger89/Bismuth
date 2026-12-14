@@ -5,7 +5,10 @@ import Foundation
 /// After `append` throws `Overflow` the framer's buffer is in an undefined state: discard the framer (and normally the
 /// connection) rather than keep appending to it.
 public struct LineFramer: Sendable {
-    public struct Overflow: Error, Equatable {}
+    public struct Overflow: Error, Equatable {
+        /// A line passed `maxLine` bytes.
+        public init() {}
+    }
 
     public let maxLine: Int
     /// Bytes received that do not yet end in a newline.

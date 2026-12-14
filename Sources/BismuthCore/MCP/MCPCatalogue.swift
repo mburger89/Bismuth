@@ -53,9 +53,8 @@ public enum MCPCatalogue {
 }
 
 /// The tools the model has used or looked up, for the task card, so they survive a long chat.
-public enum MCPToolsInUse {
+extension MCPToolsInUse {
     public static let limit = 10
-    public static let findTools = "find_tools"
 
     /// Exposed names from MCP-origin tool calls and from `find_tools` results (the first token of each tool block), the
     /// newest 10, oldest first.

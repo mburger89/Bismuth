@@ -120,6 +120,7 @@ extension ChatSession {
         let limit = await app.currentPermissions().maxToolSteps
         if limit > 0, turn.steps >= limit {
             log.appendNotice(.info, ToolTurn.stepCapNotice(limit))
+            endedOnLimit = true
             return false
         }
         if claimPaused {
@@ -169,6 +170,7 @@ extension ChatSession {
                 } else {
                     approvals[blockID] = c
                     app.sleepGuard.approvalWaitStarted()
+                    app.pushApprovalNeeded(chatID: id, blockID: blockID)
                     waited = true
                 }
             }

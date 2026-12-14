@@ -137,7 +137,7 @@ public enum ChatBlock: Identifiable, Equatable, Sendable {
 
     /// Appends to a thinking or assistant block's text. The payload is moved out by overwriting `self` before the
     /// append; measured linear on the real ChatLog path (see ChatLogPerfTests, gated by BISMUTH_PERF=1).
-    mutating func appendText(_ piece: String) {
+    public mutating func appendText(_ piece: String) {
         switch self {
         case .thinking(let id, var text):
             self = .notice(id: id, kind: .info, text: "")

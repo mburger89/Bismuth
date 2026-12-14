@@ -39,6 +39,8 @@ public final class ChatSession: ChatHost {
     public private(set) var isGenerating = false
     /// True from Stop until the reply has settled (a load or a cancel can take a moment).
     public private(set) var isStopping = false
+    /// Who started the reply that is running (or ran last): the window, or a phone connection.
+    public internal(set) var startedBy: SessionHolder = .window
     /// The model that produced the latest reply in this chat; saved as the record's model.
     private(set) var lastReplyModelID: String?
     /// Why the last save failed, nil while saves work. The sidebar's warning icon reads the app's flag; this drives the notice.
@@ -74,7 +76,18 @@ public final class ChatSession: ChatHost {
     /// Tests slow the step between choosing a request id and sending it (image scaling) with this.
     @ObservationIgnored var paramsDelay: Duration?
     /// Tool calls waiting for the user, by block id.
-    @ObservationIgnored var approvals: [String: CheckedContinuation<ToolApproval, Never>] = [:]
+    @ObservationIgnored var approvals: [String: CheckedContinuation<ToolApproval, Never>] = [:] {
+        didSet { if approvals.isEmpty != oldValue.isEmpty { app?.approvalsChanged(id, waiting: !approvals.isEmpty) } }
+    }
+    /// Why the current or last run was stopped; nil while it ran to its end. The first Stop wins.
+    public enum StopOrigin: Sendable { case user, modelSwitch, shutdown }
+    public private(set) var lastStopOrigin: StopOrigin?
+    /// The run ended because the context was full or the tool-step limit was reached (push counts it as stopped).
+    @ObservationIgnored var endedOnLimit = false
+    /// Whether the current run was started from a phone, decided when it started (the phone may drop its connection later).
+    @ObservationIgnored private(set) var startedFromPhone = false
+    /// Whether the current run's ending is pushed; a compaction on its own is not.
+    @ObservationIgnored private var pushesOnEnd = true
     /// The running tool, so Stop can cancel it.
     @ObservationIgnored var toolTask: Task<ToolOutput, any Error>?
     /// The tool block that is running now. Calls in one chat run one at a time, so a queue for the browser belongs to it.
@@ -171,9 +184,12 @@ public final class ChatSession: ChatHost {
         }
     }
 
-    public func send(_ text: String) {
+    public func send(_ text: String) { send(text, by: .window) }
+
+    public func send(_ text: String, by holder: SessionHolder) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isGenerating, !trimmed.isEmpty else { return }
+        startedBy = holder
         log.appendUser(trimmed)
         // The message is on disk before the engine is involved.
         app?.persist(self)
@@ -190,13 +206,16 @@ public final class ChatSession: ChatHost {
 
     /// Sends the message with its images. Returns the refusal line (and sends nothing) when the images can't fit this
     /// model's context.
-    public func send(_ text: String, images: [ImageAttachment]) -> String? {
+    public func send(_ text: String, images: [ImageAttachment]) -> String? { send(text, images: images, by: .window) }
+
+    public func send(_ text: String, images: [ImageAttachment], by holder: SessionHolder) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isGenerating, !trimmed.isEmpty || !images.isEmpty else { return nil }
         if !images.isEmpty, let app {
             let length = app.imageContextLength
             if length > 0, !ImagePolicy.fits(images: images, contextLength: length, canSee: app.loadedCanSeeImages) { return Self.imagesTooBig }
         }
+        startedBy = holder
         log.appendUser(trimmed, images: images)
         app?.persist(self)
         startReply()
@@ -207,8 +226,11 @@ public final class ChatSession: ChatHost {
 
     static let imagesTooBig = "These images don't fit in this model's context. Remove some, or use a model with a longer context."
 
-    public func stop() {
+    public func stop() { stop(origin: .user) }
+
+    public func stop(origin: StopOrigin) {
         guard isGenerating else { return }
+        if !stopRequested { lastStopOrigin = origin }
         stopRequested = true
         isStopping = true
         queuedCompaction = nil
@@ -233,8 +255,11 @@ public final class ChatSession: ChatHost {
         approvals.removeValue(forKey: blockID)?.resume(returning: .deny)
     }
 
-    public func rerunLast() {
+    public func rerunLast() { rerunLast(by: .window) }
+
+    public func rerunLast(by holder: SessionHolder) {
         guard !isGenerating, let last = lastUserBlockID else { return }
+        startedBy = holder
         log.truncate(after: last)
         promptBaseline = nil
         rollBackCard()
@@ -242,9 +267,12 @@ public final class ChatSession: ChatHost {
         startReply()
     }
 
-    public func edit(_ userBlockID: String, newText: String) {
+    public func edit(_ userBlockID: String, newText: String) { edit(userBlockID, newText: newText, by: .window) }
+
+    public func edit(_ userBlockID: String, newText: String, by holder: SessionHolder) {
         let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isGenerating, !trimmed.isEmpty else { return }
+        startedBy = holder
         log.replaceUserText(userBlockID, with: trimmed)
         log.truncate(after: userBlockID)
         promptBaseline = nil
@@ -340,8 +368,8 @@ public final class ChatSession: ChatHost {
     }
 
     /// Stops a running reply and waits until it has ended, its partial text kept.
-    func stopAndWait() async {
-        stop()
+    func stopAndWait(origin: StopOrigin = .user) async {
+        stop(origin: origin)
         await replyTask?.value
     }
 
@@ -478,15 +506,24 @@ public final class ChatSession: ChatHost {
     private func startReply() { startRun { await $0.runReply() } }
 
     /// Starts a run (a reply, or a compaction on its own): the chat is generating until `body` returns.
-    func startRun(_ body: @escaping @MainActor (ChatSession) async -> Void) {
+    func startRun(pushes: Bool = true, _ body: @escaping @MainActor (ChatSession) async -> Void) {
         isGenerating = true
         stopRequested = false
         isStopping = false
+        lastStopOrigin = nil
+        endedOnLimit = false
+        pushesOnEnd = pushes
+        if case .connection(let connection) = startedBy { startedFromPhone = app?.phoneProbe?.isPhoneConnection(connection) ?? false } else { startedFromPhone = false }
         turnID = UUID()
         holdsTurn = false
-        app?.replyStarted()
+        app?.replyStarted(id)
         startAutosave()
         replyTask = Task { [weak self] in if let self { await body(self) } }
+    }
+
+    /// What a stopped run says: why, when a model switch stopped it (one notice, written with the run's end).
+    var stoppedNotice: String {
+        lastStopOrigin == .modelSwitch ? AppModel.modelChangedNotice : "Stopped."
     }
 
     func finishReply() {
@@ -504,12 +541,17 @@ public final class ChatSession: ChatHost {
         holdsTurn = false
         app?.turnLine.withdraw(turnID)
         approvals = [:]
+        // Decided before the save notice below, which is an error notice that says nothing about the reply.
+        var endedWithError = false
+        if case .notice(_, .error, _)? = log.blocks.last { endedWithError = true }
+        let outcome = ReplyOutcome.map(stopOrigin: lastStopOrigin, hitLimit: endedOnLimit, endedWithError: endedWithError)
         if saveNoticePending {
             saveNoticePending = false
             appendSaveNotice()
         }
         if let app {
             app.replyEnded(id)
+            if pushesOnEnd, let outcome { app.pushReplyEnded(self, outcome: outcome) }
             app.persist(self)
         }
     }
@@ -548,7 +590,7 @@ public final class ChatSession: ChatHost {
         let settings = await app.currentPermissions()
         let level = permissionLevel ?? settings.level
         if stopRequested {
-            log.appendNotice(.info, "Stopped.")
+            log.appendNotice(.info, stoppedNotice)
             return false
         }
         guard let chosen = app.currentModel else {
@@ -566,7 +608,7 @@ public final class ChatSession: ChatHost {
         // A switch may have changed the model while this waited: the reply uses whatever ended up loaded.
         let model = app.currentModel ?? chosen
         if stopRequested {
-            log.appendNotice(.info, "Stopped.")
+            log.appendNotice(.info, stoppedNotice)
             return false
         }
         // The first step of a run decides how the MCP tools are offered; the run keeps that choice and those specs, less
@@ -589,7 +631,7 @@ public final class ChatSession: ChatHost {
         // A Stop during the scaling above had no request to cancel at the engine yet: it ends the reply here.
         if stopRequested || Task.isCancelled {
             requestID = nil
-            log.appendNotice(.info, "Stopped.")
+            log.appendNotice(.info, stoppedNotice)
             return false
         }
         generateSteps += 1
@@ -622,7 +664,7 @@ public final class ChatSession: ChatHost {
                 case .finished(let finished): result = finished
                 }
             }
-            log.finishReply(result)
+            log.finishReply(result, stoppedText: stoppedNotice)
             noteBaseline(result, params: params, tools: sent, model: model, blockCount: blocksSent, compactionID: compactionSent)
         } catch {
             // The projector failed to load on the first image: the model is text-only now, and with no Stop pending
@@ -631,7 +673,7 @@ public final class ChatSession: ChatHost {
                 app.projectorFailedToLoad()
                 if stopRequested {
                     log.finishReply(nil)
-                    log.appendNotice(.info, "Stopped.")
+                    log.appendNotice(.info, stoppedNotice)
                 } else {
                     log.finishReply(nil)
                     log.appendNotice(.info, "This model's image support couldn't be loaded, so the images went as text.")
@@ -656,6 +698,7 @@ public final class ChatSession: ChatHost {
             toolSteps = turn.steps
             return true
         }
+        if result?.stopReason == .contextFull { endedOnLimit = true }
         let calls = log.takeToolCalls()
         let malformed = log.takeMalformedReasons()
         // A reply that ended any way but normally (error, Stop, full context) runs nothing.

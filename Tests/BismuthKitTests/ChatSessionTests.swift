@@ -272,8 +272,9 @@ import Testing
             }
             #expect(!text.isEmpty)
             #expect(name == AppFixture.small)
-            guard case .notice(_, .info, "Stopped.") = session.log.blocks.last else {
-                Issue.record("expected Stopped notice")
+            // A model switch stops the reply and says why, in one notice.
+            guard case .notice(_, .info, "Stopped: the model changed.") = session.log.blocks.last else {
+                Issue.record("expected the model-changed notice, got \(session.log.blocks.suffix(2))")
                 return
             }
             let status = try await f.engine.status()

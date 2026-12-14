@@ -165,6 +165,9 @@ final class ChatFeed {
     private static var nextID = 0
 
     let session: ChatSession
+    /// What the phones following this feed were last told, so `flagsChanged` and `cardChanged` go out only on a change.
+    var phoneFlags: RemoteFlags?
+    var phoneCard: TaskCard?
     private let id: Int
     private let subscribers = FeedSubscribers()
     private let pump: EventPump

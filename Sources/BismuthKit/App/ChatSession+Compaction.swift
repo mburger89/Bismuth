@@ -49,7 +49,7 @@ extension ChatSession {
         }
         guard hasSomethingToCompact else { return Self.nothingToCompact }
         queuedCompaction = queued
-        startRun { await $0.runCompactionOnly() }
+        startRun(pushes: false) { await $0.runCompactionOnly() }
         return nil
     }
 
@@ -78,7 +78,7 @@ extension ChatSession {
         defer { finishReply() }
         guard let app else { return }
         _ = await takeEngineTurn(app)
-        if stopRequested { log.appendNotice(.info, "Stopped."); return }
+        if stopRequested { log.appendNotice(.info, stoppedNotice); return }
         guard let queued = takeQueuedCompaction() else { return }
         var scratch = ToolTurn()
         guard let model = await modelForCompaction(app, reportingFailure: true) else { return }
@@ -86,7 +86,7 @@ extension ChatSession {
         var noTools: [ToolSpec] = []
         let outcome = await prepareContext(turn: &scratch, tools: &noTools, trigger: .manual, hint: queued.hint, params: &none, app: app,
                                            model: model)
-        if outcome == .stopped { log.appendNotice(.info, "Stopped.") }
+        if outcome == .stopped { log.appendNotice(.info, stoppedNotice) }
         await runQueuedCompactionAfterRun(app: app)
     }
 
@@ -103,7 +103,7 @@ extension ChatSession {
         var noTools: [ToolSpec] = []
         let outcome = await prepareContext(turn: &scratch, tools: &noTools, trigger: .manual, hint: queued.hint, params: &none, app: app,
                                            model: model)
-        if outcome == .stopped { log.appendNotice(.info, "Stopped.") }
+        if outcome == .stopped { log.appendNotice(.info, stoppedNotice) }
         await runQueuedCompactionAfterRun(app: app)
     }
 
@@ -133,10 +133,11 @@ extension ChatSession {
             return nil
         case .stopped:
             requestID = nil
-            log.appendNotice(.info, "Stopped.")
+            log.appendNotice(.info, stoppedNotice)
             return false
         case .cannotFit:
             requestID = nil
+            endedOnLimit = true
             return false
         }
     }

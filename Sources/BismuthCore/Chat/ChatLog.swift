@@ -250,12 +250,12 @@ public struct ChatLog: Sendable, Equatable {
         append(.notice(id: nextID("n"), kind: kind, text: text))
     }
 
-    public mutating func finishReply(_ result: GenerateResult?) {
+    public mutating func finishReply(_ result: GenerateResult?, stoppedText: String = "Stopped.") {
         flushReply()
         guard let result else { return }
         switch result.stopReason {
         case .cancelled:
-            addNotice(.info, "Stopped.")
+            addNotice(.info, stoppedText)
         case .contextFull:
             addNotice(.error, "The conversation is longer than this model's context. "
                 + "Start a new chat or raise the context length in model settings.")

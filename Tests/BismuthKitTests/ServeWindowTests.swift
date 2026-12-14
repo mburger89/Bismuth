@@ -69,6 +69,19 @@ extension ProcessSuites {
             #expect(WindowClosePolicy.onClose(serving: false).terminatesAfterLastWindowClosed)
         }
 
+        @Test func closeKeepsRunningWhilePhoneOn() {
+            #expect(WindowClosePolicy.onClose(serving: false, phoneOn: true) == .closeWindowOnly)
+            #expect(!WindowClosePolicy.onClose(serving: false, phoneOn: true).terminatesAfterLastWindowClosed)
+            #expect(WindowClosePolicy.onClose(serving: true, phoneOn: false) == .closeWindowOnly)
+            #expect(WindowClosePolicy.onClose(serving: false, phoneOn: false) == .shutDown)
+            // Switching one off brings the window back only when the other is off too.
+            #expect(WindowClosePolicy.reopensOnServingStopped(closedWhileServing: true, shuttingDown: false, shutdownStarted: false))
+            #expect(!WindowClosePolicy.reopensOnServingStopped(closedWhileServing: true, shuttingDown: false, shutdownStarted: false,
+                                                               phoneOn: true))
+            #expect(!WindowClosePolicy.reopensOnServingStopped(closedWhileServing: true, shuttingDown: false, shutdownStarted: false,
+                                                               serving: true))
+        }
+
         @Test func servingStoppedReopensOnlyAfterTheWindowWasClosedForServing() {
             #expect(WindowClosePolicy.reopensOnServingStopped(closedWhileServing: true, shuttingDown: false, shutdownStarted: false))
             // A headless or login launch never had a window: stopping serving must not invent one.

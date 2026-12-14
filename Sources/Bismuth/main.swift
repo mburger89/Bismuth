@@ -80,7 +80,7 @@ var gate = TerminationGate()
         // Closing the window while serving is a real close and the app stays (the flag is lowered just for that close). With
         // serving off it stops the helper first, so no `bismuth-engine` outlives the app, and the app ends with its window.
         window.onCloseRequest = {
-            let action = WindowClosePolicy.onClose(serving: model.isServing)
+            let action = WindowClosePolicy.onClose(serving: model.isServing, phoneOn: model.isPhoneOn)
             switch action {
             case .closeWindowOnly:
                 settingsWindow.close()
@@ -133,7 +133,7 @@ app.onTerminateRequest = {
 // The terminal client's `quit` ends the app through the same gate as ⌘Q (headless too: the terminate request is not window-based).
 model.onQuit = { app.terminate() }
 model.onServingStopped = {
-    if WindowClosePolicy.reopensOnServingStopped(closedWhileServing: windowClosedWhileServing, shuttingDown: model.isShuttingDown, shutdownStarted: gate.started) { openMainWindow(); app.activate() }
+    if WindowClosePolicy.reopensOnServingStopped(closedWhileServing: windowClosedWhileServing, shuttingDown: model.isShuttingDown, shutdownStarted: gate.started, phoneOn: model.isPhoneOn, serving: model.isServing) { openMainWindow(); app.activate() }
 }
 
 // A normal launch opens the window; a login launch (the launch Apple event says so, or `--login`) opens none and keeps the Dock icon.
@@ -151,7 +151,7 @@ var launchObserver: NSObjectProtocol?
         // The serve settings load asynchronously: the window opens only when serving is off.
         Task { @MainActor in
             let serving = await model.savedServeEnabled()
-            let opens = LaunchKind.opensWindow(.login, serving: serving)
+            let opens = LaunchKind.opensWindow(.login, serving: serving || model.isPhoneOn)
             diagnose("bismuth: login, serving=\(serving), windows=\(opens ? 1 : 0)")
             if opens && !model.isShuttingDown && !gate.started { openMainWindow() }
         }

@@ -75,11 +75,12 @@ private func callText(_ name: String, _ arguments: [String: Any] = [:]) -> Strin
 @MainActor
 func withServer(script: [String: Any] = ["tokens": ["Hello", " world"], "delayMs": 1],
                         tools: ToolRegistry? = nil, maxBuffered: Int = 8 << 20, selectModel: Bool = true,
+                        phones: PairedPhones? = nil, pairing: PairingCodes? = nil,
                         _ body: (AppFixture, ControlServer, URL) async throws -> Void) async throws {
     try await withFixture(script: script, tools: tools) { f in
         let path = RemoteSocketPath.url(dataDirectory: f.root.appendingPathComponent("data", isDirectory: true),
                                         temporaryDirectory: URL(fileURLWithPath: NSTemporaryDirectory()))
-        let server = ControlServer(app: f.app, path: path, maxBuffered: maxBuffered, onQuit: {})
+        let server = ControlServer(app: f.app, path: path, phones: phones, pairing: pairing, maxBuffered: maxBuffered, onQuit: {})
         try server.start()
         defer {
             server.stop()

@@ -251,7 +251,7 @@ extension TerminalSession {
             if id == chatID { break }
             printLines(["Switched to \"\(Wrap.sanitizedLine(newTitle))\"."])
             action = .reattach
-        case .chatListChanged:
+        case .chatListChanged, .unknown:
             break
         case .fellBehind:
             printLines([style.apply(.dim, to: "fell behind, reattaching")])

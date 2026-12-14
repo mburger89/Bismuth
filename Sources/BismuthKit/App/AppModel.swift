@@ -127,6 +127,29 @@ public final class AppModel {
     @ObservationIgnored let serveStore: ServeStore
     /// Where the API key lives: the Keychain (service `Bismuth Serve`), or a memory store in tests.
     @ObservationIgnored let serveSecrets: any SecretStore
+    /// Where paired phones' device keys and the APNs key live: the Keychain (service `Bismuth Phone`), or a memory store in tests.
+    @ObservationIgnored let phoneSecrets: any SecretStore
+    /// The paired phones (`phones.json`) and the pairing codes; the control server and the phone host share them.
+    @ObservationIgnored let pairedPhones: PairedPhones
+    @ObservationIgnored let phonePairing = PairingCodes()
+    @ObservationIgnored private var phoneHostStorage: PhoneHost?
+    /// Phone access: the switch, the listener and the pairing. Built on first use; nothing listens until the switch is on.
+    var phoneHost: PhoneHost {
+        get {
+            if let phoneHostStorage { return phoneHostStorage }
+            let host = PhoneHost(app: self, settingsFile: dataDirectory.appendingPathComponent("phone-settings.json"),
+                                 phones: pairedPhones, pairing: phonePairing, secrets: phoneSecrets)
+            host.onDisabled = { [weak self] in
+                guard let self, !isServing else { return }
+                onServingStopped?()
+            }
+            phoneHostStorage = host
+            return host
+        }
+        set { phoneHostStorage = newValue }
+    }
+    /// Whether phone access is switched on; closing the window keeps the app while it is, as while serving.
+    public var isPhoneOn: Bool { phoneHost.isOn }
     /// Tests only: the port the host really binds (0 picks a free one), whatever the setting says.
     @ObservationIgnored var servePortOverride: UInt16?
     /// What the running (or last attempted) host was started with.
@@ -174,8 +197,11 @@ public final class AppModel {
     @ObservationIgnored private var writers: [UUID: Task<Void, Never>] = [:]
     /// Chats deleted this run: nothing may write them again.
     @ObservationIgnored private var discarded: Set<UUID> = []
-    /// Sessions replaced while a reply was still running; they finish (and save) in the background.
-    @ObservationIgnored private var departing: [UUID: ChatSession] = [:]
+    /// Every chat that is open anywhere (the window, a phone) or running: one live session each.
+    @ObservationIgnored private let registry = SessionRegistry()
+    /// Chats with a reply running, and those among them waiting for a tool approval. The lists show these.
+    public private(set) var runningChatIDs: Set<UUID> = []
+    public private(set) var awaitingApprovalChatIDs: Set<UUID> = []
     @ObservationIgnored private(set) var activeReplies = 0
     /// Who has the engine, and who waits for it, first in, first out.
     let turnLine = EngineTurnLine()
@@ -297,11 +323,12 @@ public final class AppModel {
                             permissions: PermissionsStore? = nil, tools: ToolRegistry? = nil,
                             dataDirectory: URL? = nil, toolHome: URL? = nil, projectorsDirectory: URL? = nil,
                             secrets: (any SecretStore)? = nil, serveStore: ServeStore? = nil,
-                            serveSecrets: (any SecretStore)? = nil, mlxEngine: URL? = nil) {
+                            serveSecrets: (any SecretStore)? = nil, mlxEngine: URL? = nil,
+                            phoneSecrets: (any SecretStore)? = nil) {
         self.init(engine: engine, catalog: catalog, chatsLoader: { chats }, settings: settings, budget: budget,
                   budgetProvider: budgetProvider, permissions: permissions, tools: tools, dataDirectory: dataDirectory,
                   toolHome: toolHome, projectorsDirectory: projectorsDirectory, secrets: secrets, serveStore: serveStore,
-                  serveSecrets: serveSecrets, mlxEngine: mlxEngine)
+                  serveSecrets: serveSecrets, mlxEngine: mlxEngine, phoneSecrets: phoneSecrets)
         chatStore = chats
     }
 
@@ -311,7 +338,8 @@ public final class AppModel {
                 permissions: PermissionsStore? = nil, tools: ToolRegistry? = nil,
                 dataDirectory: URL? = nil, toolHome: URL? = nil, projectorsDirectory: URL? = nil,
                 secrets: (any SecretStore)? = nil, serveStore: ServeStore? = nil,
-                serveSecrets: (any SecretStore)? = nil, mlxEngine: URL? = nil) {
+                serveSecrets: (any SecretStore)? = nil, mlxEngine: URL? = nil,
+                phoneSecrets: (any SecretStore)? = nil) {
         self.engine = engine
         self.mlxEngine = mlxEngine
         let projectors = projectorsDirectory ?? (dataDirectory.map { $0.appendingPathComponent("Projectors", isDirectory: true) }
@@ -348,6 +376,9 @@ public final class AppModel {
         self.secrets = secretStore
         self.serveStore = serveStore ?? ServeStore(file: BismuthPaths.serveFile(environment: ["BISMUTH_DATA_DIR": data.path]))
         self.serveSecrets = serveSecrets ?? KeychainSecretStore(service: "Bismuth Serve")
+        let phoneStore = phoneSecrets ?? KeychainSecretStore(service: PairedPhones.keychainService)
+        self.phoneSecrets = phoneStore
+        pairedPhones = PairedPhones(file: data.appendingPathComponent("phones.json"), secrets: phoneStore)
         mcp = MCPServerManager(settings: MCPSettings(), secrets: secretStore, dataDirectory: data, home: home,
                                scopes: defaults.scopes)
         self.catalog = catalog
@@ -355,7 +386,9 @@ public final class AppModel {
         self.settings = settings
         self.budget = budget
         self.budgetProvider = budgetProvider
-        current = ChatSession(app: self)
+        let first = ChatSession(app: self)
+        registry.add(first, heldBy: .window)
+        current = first
         session.onWait = { [weak self] chatID in
             Task { @MainActor in self?.sessionFor(chatID)?.browserWaiting(true) }
         }
@@ -389,6 +422,7 @@ public final class AppModel {
         await refreshModels()
         // Before the model reload below, which can take a while: the terminal should not wait for it.
         startControlServer()
+        phoneHost.start()
         await serveLoad?.value
         if serveSettings.enabled { scheduleServeReconcile() }
         await serveChain?.value
@@ -418,8 +452,7 @@ public final class AppModel {
         guard let saved = await store.fileIDs() else { return }
         let folders = await Task.detached(priority: .utility) { attachments.chatIDs() }.value
         // Decided on the main actor, after the awaits: a chat opened meanwhile is kept.
-        var keep = saved.union(writers.keys).union(queuedRecords.keys).union(departing.keys)
-        if let current { keep.insert(current.id) }
+        let keep = saved.union(writers.keys).union(queuedRecords.keys).union(registry.ids)
         let recent = started.addingTimeInterval(-recentWindow)
         let orphans = folders.filter { id in
             guard !keep.contains(id) else { return false }
@@ -454,10 +487,11 @@ public final class AppModel {
     private func runShutdown() async {
         shutdownRuns += 1
         // Chats stop first: an API turn that ends must not hand the engine to a chat that is still waiting.
-        let running = ([current].compactMap { $0 } + Array(departing.values)).filter(\.isGenerating)
-        for session in running { session.stop() }
+        let running = registry.sessions.filter(\.isGenerating)
+        for session in running { session.stop(origin: .shutdown) }
         let serving = serveHost
         stopServing()
+        phoneHost.stop()
         await serving?.waitUntilIdle(within: .milliseconds(1000))
         if await !waitForReplies(within: .milliseconds(2500)) {
             for session in running { persist(session) }   // the partial text is queued before the helper is cut off
@@ -480,7 +514,7 @@ public final class AppModel {
         try? fm.createDirectory(at: dataDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dataDirectory.path)
         let path = RemoteSocketPath.url(dataDirectory: dataDirectory, temporaryDirectory: fm.temporaryDirectory)
-        let server = ControlServer(app: self, path: path, onQuit: { [weak self] in
+        let server = ControlServer(app: self, path: path, phones: pairedPhones, pairing: phonePairing, onQuit: { [weak self] in
             if let quit = self?.onQuit { quit() } else { exit(0) }
         })
         do {
@@ -491,6 +525,13 @@ public final class AppModel {
         } catch {
             Self.log.error("terminal server did not start")
         }
+    }
+
+    /// Lets the control server accept phones on `listener` (the Tailscale addresses). Without a control server, this Bismuth
+    /// isn't the one handling clients, so a phone listener would answer nobody.
+    func attachPhoneListener(_ listener: TCPListener) throws {
+        guard let controlServer else { throw PhoneHost.AttachError.noControlServer }
+        try controlServer.attachListener(listener)
     }
 
     /// True when no reply is running any more, false when `limit` passed first.
@@ -652,14 +693,15 @@ public final class AppModel {
     }
 
     /// Unloads what is loaded and loads `model` with its settings. The chat stays; the next reply uses this model.
-    /// A reply that is generating is stopped first, its partial text kept. An offline or too-big model is refused.
+    /// Every reply that is generating, in any chat, is stopped first (partial text kept, and a "Stopped: the model changed."
+    /// notice in each). An offline or too-big model is refused.
     public func select(model: ModelEntry) async {
         guard row(for: model).disabledReason == nil else { return }
         selectedModelID = model.id
         // Already loaded with the settings it would load with now, and nothing pending: nothing to do (and a reply that is
         // generating keeps going). Changed context length or KV cache reload it.
         if await isCurrentlyLoaded(model) { return }
-        await current?.stopAndWait()
+        await stopAllRunning(origin: .modelSwitch)
         // The window's load waits for the engine turn, so it never cuts off an API request that is generating or loading.
         // (Not inside runLoad/ensureLoaded: a chat run already holds the turn there.) The chat was stopped above, so it holds none.
         // A pick still waiting for the turn is superseded by this one: it leaves the line (its take returns false). One that
@@ -687,7 +729,7 @@ public final class AppModel {
         return holder.label
     }
 
-    private func isCurrentlyLoaded(_ model: ModelEntry) async -> Bool {
+    func isCurrentlyLoaded(_ model: ModelEntry) async -> Bool {
         if loadedModelID == model.id { await adoptLoadedModel(model.id) }
         guard loadedModelID == model.id, loadState == .idle, !draining, queuedLoad == nil else { return false }
         return loadedParams == (await loadParams(for: model))
@@ -773,7 +815,7 @@ public final class AppModel {
         projectorTasks[id] = nil
         projectorStates[id] = nil
         guard selectedModelID == id, models.first(where: { $0.id == id })?.projectorURL != nil else { return }
-        while current?.isGenerating == true {
+        while !runningChatIDs.isEmpty {
             if Task.isCancelled { return }
             try? await Task.sleep(for: .milliseconds(50))
         }
@@ -993,52 +1035,96 @@ public final class AppModel {
     /// Every saved chat, newest first, whatever the sidebar's search shows (the terminal lists all of them).
     func allChats() async -> [ChatSummary] { await store().list() }
 
-    /// A session that is replaced while its reply runs is stopped (kept, saved) and finishes in the background.
-    private func retire(_ session: ChatSession?) {
-        guard let session, session.isGenerating else { return }
-        session.stop()
-        departing[session.id] = session
-    }
-
-    /// A fresh chat; an open chat with nothing in it is reused. A reply still streaming in the old one is stopped (kept, saved).
+    /// A fresh chat for the window; an open chat with nothing in it is reused. The chat it replaces keeps running if it
+    /// has a reply going.
     public func newChat() {
         if let current, current.log.blocks.isEmpty, !current.isGenerating { return }
-        retire(current)
-        discardIfUnsaved(current)
-        current = ChatSession(app: self)
+        let previous = current
+        current = newSession(by: .window)
+        if let previous { release(previous.id, by: .window) }
     }
 
+    /// Opens a saved chat in the window. A chat that is live (running, or open on a phone) is the same session.
     public func open(_ id: UUID) async {
         guard current?.id != id else { return }
+        guard let session = await holdSession(id, by: .window) else { return }
+        // Another open may have landed during the wait.
+        if current?.id == id { return }
+        let previous = current
+        current = session
+        if let previous { release(previous.id, by: .window) }
+    }
+
+    /// The live session of a chat for `holder` (it is kept open until released), else the chat loaded from the store. Nil
+    /// when the chat is not saved.
+    func holdSession(_ id: UUID, by holder: SessionHolder) async -> ChatSession? {
+        if let live = registry.hold(id, by: holder) { return live }
         // A save of this chat still being written must land before it is read back.
         await writers[id]?.value
-        if let session = departing[id] {
-            // Still finishing its reply: reopening it picks up the live session, not the older file.
-            retire(current)
-            discardIfUnsaved(current)
-            departing[id] = nil
-            current = session
-            return
+        if let live = registry.hold(id, by: holder) { return live }
+        guard let record = try? await store().load(id) else { return nil }
+        // Deleted while it was being read: it must not come back for this holder.
+        guard !discarded.contains(id) else { return nil }
+        // Loaded while another holder loaded it too: the first one in stays.
+        if let live = registry.hold(id, by: holder) { return live }
+        let session = ChatSession(record: record, app: self)
+        registry.add(session, heldBy: holder)
+        return session
+    }
+
+    /// A new chat held by `holder`.
+    func newSession(by holder: SessionHolder) -> ChatSession {
+        let session = ChatSession(app: self)
+        registry.add(session, heldBy: holder)
+        return session
+    }
+
+    /// `holder` no longer has the chat open. The session stays while it is held elsewhere or its reply runs.
+    func release(_ id: UUID, by holder: SessionHolder) {
+        guard let session = registry.release(id, by: holder) else { return }
+        dropIfUnneeded(session)
+    }
+
+    /// Releases every chat `holder` has open (a phone disconnected).
+    func releaseAll(heldBy holder: SessionHolder) {
+        for id in registry.releaseAll(heldBy: holder) {
+            if let session = registry.session(id) { dropIfUnneeded(session) }
         }
-        guard let record = try? await store().load(id) else { return }
-        retire(current)
-        discardIfUnsaved(current)
-        current = ChatSession(record: record, app: self)
+    }
+
+    /// A session nobody holds and that is not generating is dropped; a chat with nothing sent leaves nothing behind.
+    private func dropIfUnneeded(_ session: ChatSession) {
+        guard !registry.isHeld(session.id), !session.isGenerating, registry.session(session.id) === session else { return }
+        registry.remove(session.id)
+        discardIfUnsaved(session)
+    }
+
+    /// What a Stop in a chat list does: stops the chat's reply, wherever the chat is open.
+    func stopReply(in chatID: UUID) { registry.session(chatID)?.stop() }
+
+    /// Stops every running reply and waits for each to end. A run stopped by a model switch writes its own "Stopped: the
+    /// model changed." notice as it ends, while its session is still live.
+    private func stopAllRunning(origin: ChatSession.StopOrigin) async {
+        let running = registry.sessions.filter(\.isGenerating)
+        for session in running { session.stop(origin: origin) }
+        for session in running { await session.stopAndWait(origin: origin) }
+    }
+
+    static let modelChangedNotice = "Stopped: the model changed."
+
+    /// How a chat shows in the list.
+    func rowState(for id: UUID) -> ChatRowState {
+        ChatRowState(id, running: runningChatIDs, awaitingApproval: awaitingApprovalChatIDs)
     }
 
     /// Deletes a chat for good: its reply (if one is running) is stopped and waited for first, and nothing saves it afterwards.
     public func delete(_ id: UUID) async {
         discarded.insert(id)
         queuedRecords[id] = nil
-        var running: ChatSession?
-        if current?.id == id {
-            running = current
-            current = ChatSession(app: self)
-        } else {
-            running = departing[id]
-        }
+        let running = registry.session(id)
+        if current?.id == id { current = newSession(by: .window) }
         await running?.stopAndWait()
-        departing[id] = nil
+        registry.remove(id)
         await writers[id]?.value
         do { try await store().delete(id) } catch { Self.log.error("chat delete failed") }
         let snapshots = snapshotStore
@@ -1069,15 +1155,45 @@ public final class AppModel {
 
     // MARK: - Sessions
 
-    func replyStarted() {
+    func replyStarted(_ id: UUID) {
         activeReplies += 1
         sleepGuard.runStarted()
+        runningChatIDs.insert(id)
     }
 
     func replyEnded(_ id: UUID) {
         activeReplies -= 1
         sleepGuard.runEnded()
-        departing[id] = nil
+        runningChatIDs.remove(id)
+        awaitingApprovalChatIDs.remove(id)
+        // Reply over: a chat nobody has open is saved (by the caller) and let go.
+        if let session = registry.session(id) { dropIfUnneeded(session) }
+    }
+
+    /// The control server, which knows which phones are in the foreground and which connections are phones (push decisions).
+    @ObservationIgnored weak var phoneProbe: ControlServer?
+
+    /// A tool call is waiting for approval: push it to the paired phones (the rules decide). Free with no phone token paired.
+    func pushApprovalNeeded(chatID: UUID, blockID: String) {
+        push(.approval(chatID: chatID, blockID: blockID), startedFromPhone: false)
+    }
+
+    /// A reply ended: push how, unless it never pushes (a user Stop or a shutdown).
+    func pushReplyEnded(_ session: ChatSession, outcome: ReplyOutcome) {
+        guard let kind = outcome.pushKind(chatID: session.id) else { return }
+        push(kind, startedFromPhone: session.startedFromPhone)
+    }
+
+    private func push(_ kind: PushKind, startedFromPhone: Bool) {
+        let host = phoneHost
+        guard host.isOn, host.phones.phones.contains(where: { $0.pushToken != nil }) else { return }
+        let foreground = phoneProbe?.foregroundPhones ?? [:]
+        let sender: PushSender = host.push
+        Task { await sender.notify(kind, startedFromPhone: startedFromPhone, foregroundPhones: foreground) }
+    }
+
+    func approvalsChanged(_ id: UUID, waiting: Bool) {
+        if waiting { awaitingApprovalChatIDs.insert(id) } else { awaitingApprovalChatIDs.remove(id) }
     }
 
     /// Saves a chat: the snapshot is taken now, encoded and written by the store off the main actor. Saves of one chat are written
@@ -1125,10 +1241,8 @@ public final class AppModel {
         sessionFor(id)?.saveFailed(reason: error.localizedDescription)
     }
 
-    /// The open chat, or a replaced one still finishing its reply.
-    func sessionFor(_ id: UUID) -> ChatSession? {
-        current?.id == id ? current : departing[id]
-    }
+    /// The live session of a chat (open anywhere, or running), if any.
+    func sessionFor(_ id: UUID) -> ChatSession? { registry.session(id) }
 
     /// Waits for every save started so far, chats and settings (tests, and quit).
     public func flushSaves() async {

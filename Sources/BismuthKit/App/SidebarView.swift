@@ -10,6 +10,8 @@ struct SidebarView: Component {
         let app = app
         let search = Binding(get: { app.searchText }, set: { app.searchText = $0 })
         let failed = app.saveFailedChatIDs
+        let running = app.runningChatIDs
+        let awaiting = app.awaitingApprovalChatIDs
         let selection = Binding<UUID?>(get: { app.current?.id }, set: { id in
             if let id { Task { await app.open(id) } }
         })
@@ -46,7 +48,11 @@ struct SidebarView: Component {
             } else {
                 ScrollView {
                     List(app.chatList, selection: selection, rowHeight: Pixels(48)) { chat in
-                        Column { ChatRow(chat: chat, saveFailed: failed.contains(chat.id)).equatable() }
+                        let state = ChatRowState(chat.id, running: running, awaitingApproval: awaiting)
+                        Column {
+                            ChatRow(chat: chat, saveFailed: failed.contains(chat.id), state: state,
+                                    stop: { app.stopReply(in: chat.id) }).equatable()
+                        }
                     }
                     .contextMenu(forSelectionType: UUID.self) { ids in
                         Button("Delete", role: .destructive) {
@@ -83,11 +89,31 @@ extension SidebarView {
 struct ChatRow: Component, Equatable {
     let chat: ChatSummary
     var saveFailed = false
+    var state: ChatRowState = .idle
+    /// Stops this chat's reply; not part of equality (it always does the same thing for the same chat).
+    var stop: @MainActor () -> Void = {}
+
+    nonisolated static func == (a: ChatRow, b: ChatRow) -> Bool {
+        a.chat == b.chat && a.saveFailed == b.saveFailed && a.state == b.state
+    }
 
     var content: some ElementGroup {
         VStack(alignment: .leading, spacing: Pixels(2)) {
             HStack(spacing: Pixels(4)) {
                 Text(verbatim: chat.title).font(size: 13).lineLimit(1)
+                if state != .idle {
+                    Spacer()
+                    Text(verbatim: state == .awaitingApproval ? "Needs OK" : "Running")
+                        .font(size: 11).foregroundColor(state == .awaitingApproval ? .errorInk : .mutedInk)
+                        .accessibilityIdentifier("chat-state-\(chat.id.uuidString)")
+                    Button { stop() } label: {
+                        Image(systemName: "stop.fill").font(.system(size: 10)).padding(Pixels(3))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Stop")
+                    .accessibilityLabel("Stop")
+                    .accessibilityIdentifier("chat-stop-\(chat.id.uuidString)")
+                }
                 if saveFailed {
                     Image(systemName: "exclamationmark.triangle").font(.system(size: 11)).foregroundColor(.errorInk)
                         .accessibilityLabel("Not saved")

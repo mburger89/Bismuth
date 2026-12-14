@@ -83,8 +83,9 @@ import Testing
             _ = await waitUntil { session.log.blocks.count >= 2 }
             await f.app.select(model: small)
             _ = await waitUntil { !session.isGenerating }
-            guard case .notice(_, .info, "Stopped.") = session.log.blocks.last else {
-                Issue.record("expected Stopped notice, got \(session.log.blocks.suffix(2))")
+            // A model switch stops the reply and says why, in one notice.
+            guard case .notice(_, .info, "Stopped: the model changed.") = session.log.blocks.last else {
+                Issue.record("expected the model-changed notice, got \(session.log.blocks.suffix(2))")
                 return
             }
             #expect(!alive(pid))

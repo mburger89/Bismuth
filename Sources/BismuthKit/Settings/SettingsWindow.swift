@@ -2,7 +2,7 @@
 import MetalUI
 
 /// The tabs of the Settings window.
-enum SettingsTab: Hashable, Sendable { case permissions, mcp, serve, appearance }
+enum SettingsTab: Hashable, Sendable { case permissions, mcp, serve, phone, appearance }
 
 /// The root of the Settings window: a title island over one content island holding a tab strip and the permissions, MCP servers, Serve or Appearance view, and an Esc shortcut that closes the window wherever the focus is.
 public struct SettingsWindowRoot: Component {
@@ -33,6 +33,8 @@ public struct SettingsWindowRoot: Component {
                                      accessibilityIdentifier: "settings.tab.mcp"),
                         TabStripItem(id: SettingsTab.serve, title: "Serve", isClosable: false,
                                      accessibilityIdentifier: "settings.tab.serve"),
+                        TabStripItem(id: SettingsTab.phone, title: "Phone", isClosable: false,
+                                     accessibilityIdentifier: "settings.tab.phone"),
                         TabStripItem(id: SettingsTab.appearance, title: "Appearance", isClosable: false,
                                      accessibilityIdentifier: "settings.tab.appearance"),
                     ])
@@ -43,6 +45,7 @@ public struct SettingsWindowRoot: Component {
                     case .permissions: PermissionsSettingsView(app: app)
                     case .mcp: MCPSettingsView(app: app)
                     case .serve: ServeSettingsView(app: app)
+                    case .phone: PhoneSettingsView(app: app)
                     case .appearance: AppearanceSettingsView(app: app)
                     }
                   }

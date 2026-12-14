@@ -1,6 +1,7 @@
 import BismuthCore
 import Foundation
 import Observation
+import SystemConfiguration
 
 /// The app side of the terminal client: answers requests on the private socket and streams the open chat's changes to
 /// the clients attached to it. With no client attached nothing here runs: the journal is off and no observation is armed.
@@ -16,24 +17,49 @@ public final class ControlServer {
         return Data(line.dropLast())
     }()
 
-    /// One connected terminal.
+    /// What a connection turned out to be, by its first line.
+    enum ClientKind: Equatable {
+        case terminal
+        case phone(deviceID: UUID)
+    }
+
+    /// One connected terminal or phone.
     private final class Client {
+        /// Assigned by the server: the Unix socket and the TCP listener each count their connections from 1.
         let id: Int
         let connection: Connection
+        /// Accepted from the network listener, so it must be a phone.
+        let viaNetwork: Bool
+        var kind = ClientKind.terminal
         var greeted = false
         /// Sent `attach` and not `detach`: it gets the app-wide events, and `chatSwitched` when the open chat changes.
         var attached = false
         var feed: ChatFeed?
+        /// A phone's own open chat (held by `.connection(id)`); a terminal follows the window's instead.
+        var chat: ChatSession?
+        /// The phone's last `foreground(Bool)`.
+        var foreground = false
+        /// Its phone was unpaired: lines already received are not run.
+        var revoked = false
 
-        init(connection: Connection) {
-            id = connection.id
+        init(id: Int, connection: Connection, viaNetwork: Bool) {
+            self.id = id
             self.connection = connection
+            self.viaNetwork = viaNetwork
         }
+
+        var isPhone: Bool { if case .phone = kind { true } else { false } }
+        var deviceID: UUID? { if case .phone(let id) = kind { id } else { nil } }
+        var holder: SessionHolder { isPhone ? .connection(id) : .window }
     }
 
     private let app: AppModel
     private let server: SocketServer
     private let onQuit: @MainActor () -> Void
+    private let phones: PairedPhones?
+    private let pairing: PairingCodes?
+    private var listeners: [TCPListener] = []
+    private var nextClientID = 0
     private var clients: [Int: Client] = [:]
     private var feeds: [UUID: ChatFeed] = [:]
     private var started = false
@@ -50,33 +76,81 @@ public final class ControlServer {
     private var lastLoad: String?
     private var lastChatsRevision = 0
     private var lastSaveFailed: Set<UUID> = []
+    private var lastRunning: Set<UUID> = []
+    private var lastAwaiting: Set<UUID> = []
 
-    public init(app: AppModel, path: URL, maxBuffered: Int = 8 << 20, onQuit: @escaping @MainActor () -> Void = { exit(0) }) {
+    public init(app: AppModel, path: URL, phones: PairedPhones? = nil, pairing: PairingCodes? = nil,
+                maxBuffered: Int = 8 << 20, onQuit: @escaping @MainActor () -> Void = { exit(0) }) {
         self.app = app
         self.onQuit = onQuit
+        self.phones = phones
+        self.pairing = pairing
         server = SocketServer(path: path, maxBuffered: maxBuffered)
+        phones?.observeRemoval { [weak self] id in self?.closeConnections(of: id) }
     }
 
     /// Throws `SocketServer.StartError.alreadyServed` when another Bismuth serves this data directory.
     public func start() throws {
-        try server.start { [weak self] connection in self?.accept(connection) }
+        try server.start { [weak self] connection in self?.accept(connection, viaNetwork: false) }
         pump = EventPump { [weak self] clientID in
             Task { @MainActor in self?.slowClientGone(clientID) }
         }
         started = true
+        app.phoneProbe = self
     }
 
     public func stop() {
         guard started else { return }
         started = false
+        if app.phoneProbe === self { app.phoneProbe = nil }
         server.stop()
+        for listener in listeners { listener.stop() }
+        listeners = []
         for feed in feeds.values { feed.shutDown() }
         feeds = [:]
-        for client in clients.values { client.feed = nil; client.attached = false }
+        for client in clients.values {
+            client.feed = nil
+            client.attached = false
+            if client.isPhone { app.releaseAll(heldBy: client.holder) }
+        }
         clients = [:]
         pump?.finish()
         pump = nil
     }
+
+    /// Also accepts connections from the phone listener (Task 3). Every connection from it is a phone.
+    public func attachListener(_ listener: TCPListener) throws {
+        try listener.start { [weak self] connection in self?.accept(connection, viaNetwork: true) }
+        // A rebind hands over a new listener; the ones that were stopped must not pile up.
+        listeners.removeAll { $0 !== listener && $0.boundAddresses.isEmpty }
+        listeners.append(listener)
+    }
+
+    var attachedListenerCount: Int { listeners.count }
+
+    /// Closes every connection of one paired phone (it was unpaired).
+    public func closeConnections(of deviceID: UUID) {
+        for client in clients.values where client.deviceID == deviceID {
+            client.revoked = true
+            client.connection.close()
+        }
+    }
+
+    /// Phones with the app in the foreground (device to the chat it has open there, nil when it shows only the list), for
+    /// the push decision. A device with several connections counts when any of them is foreground.
+    var foregroundPhones: [UUID: UUID?] {
+        var result: [UUID: UUID?] = [:]
+        for client in clients.values where client.foreground {
+            guard let device = client.deviceID else { continue }
+            let chat = client.feed != nil ? client.chat?.id : nil
+            if case .some(.some) = result[device] { continue }
+            result.updateValue(chat, forKey: device)
+        }
+        return result
+    }
+
+    /// Whether a connection (by the id a session holder carries) is a phone, not the terminal.
+    func isPhoneConnection(_ id: Int) -> Bool { clients[id]?.isPhone ?? false }
 
     /// Whether app state is being watched (tests).
     var isObserving: Bool { observing }
@@ -87,14 +161,15 @@ public final class ControlServer {
     // MARK: - Connections
 
     /// Runs on the server's queue: wires the connection to a stream that one main-actor task reads in order.
-    private nonisolated func accept(_ connection: Connection) {
+    private nonisolated func accept(_ connection: Connection, viaNetwork: Bool) {
         let (lines, continuation) = AsyncStream<Data>.makeStream()
         connection.overflowLine = Self.overflowLine
         connection.onLine = { continuation.yield($0) }
         connection.onClose = { continuation.finish() }
         Task { @MainActor [weak self] in
             guard let self else { connection.close(); return }
-            let client = Client(connection: connection)
+            nextClientID += 1
+            let client = Client(id: nextClientID, connection: connection, viaNetwork: viaNetwork)
             clients[client.id] = client
             for await line in lines { await handle(line, from: client) }
             disconnect(client)
@@ -104,7 +179,9 @@ public final class ControlServer {
     private func disconnect(_ client: Client) {
         detach(client)
         client.attached = false
+        client.chat = nil
         clients[client.id] = nil
+        if client.isPhone { app.releaseAll(heldBy: client.holder) }
         updateObservation()
     }
 
@@ -117,31 +194,55 @@ public final class ControlServer {
             return
         }
         let id = message.id
-        if case .hello(let version) = message.request {
+        guard !client.revoked else {
+            client.connection.close()
+            return
+        }
+        switch message.request {
+        case .pair, .helloPhone:
+            if client.greeted {
+                reply(client, id, .refused(client.isPhone ? "Already connected." : "Not supported yet."))
+            } else {
+                phoneHandshake(client, id: id, message.request)
+            }
+            return
+        case .hello(let version):
+            if client.isPhone {
+                reply(client, id, .refused("Not supported."))
+                return
+            }
+            guard !client.viaNetwork else {
+                finish(client, id: id, .refused(Self.pairFirst))
+                return
+            }
             guard version == RemoteProtocol.version else {
                 finish(client, id: id, .refused(Self.versionMismatch))
                 return
             }
             client.greeted = true
-            let commands = SlashCommandRegistry.standard.commands.map {
-                RemoteCommandInfo(name: $0.name, help: $0.help, takesArgument: $0.takesArgument)
-            }
-            reply(client, id, .hello(version: RemoteProtocol.version, appVersion: Self.appVersion, commands: commands))
+            reply(client, id, .hello(version: RemoteProtocol.version, appVersion: Self.appVersion, commands: Self.commandInfos))
             return
+        default:
+            break
         }
         guard client.greeted else {
-            finish(client, id: id, .refused("Say hello first."))
+            finish(client, id: id, .refused(client.viaNetwork || message.request.isPhoneOnly ? Self.pairFirst : "Say hello first."))
             return
         }
+        let phone = client.isPhone
         switch message.request {
-        case .hello: break
-        case .chats: reply(client, id, .chats(chatRows(await app.allChats())))
+        case .hello, .pair, .helloPhone: break
+        case .chats: reply(client, id, .chats(chatRows(await app.allChats(), currentID: phone ? ownChat(client)?.id : app.current?.id)))
         case .models: reply(client, id, .models(modelRows()))
         case .open(let chatID):
-            await app.open(chatID)
-            reply(client, id, app.current?.id == chatID ? .ok : .refused("No such chat."))
+            if phone {
+                reply(client, id, await phoneOpen(client, chatID))
+            } else {
+                await app.open(chatID)
+                reply(client, id, app.current?.id == chatID ? .ok : .refused("No such chat."))
+            }
         case .newChat:
-            app.newChat()
+            if phone { phoneNewChat(client) } else { app.newChat() }
             reply(client, id, .ok)
         case .delete(let chatID):
             guard await app.allChats().contains(where: { $0.id == chatID }) else {
@@ -151,8 +252,8 @@ public final class ControlServer {
             await app.delete(chatID)
             reply(client, id, .ok)
         case .attach(let lastBlocks):
-            await ensureCurrent()
-            if let snapshot = attach(client, lastBlocks: lastBlocks) {
+            if !phone { await ensureCurrent() }
+            if let snapshot = attach(client, to: phone ? ownChat(client) : app.current, lastBlocks: lastBlocks) {
                 reply(client, id, .snapshot(snapshot))
             } else {
                 reply(client, id, .refused("No chat is open."))
@@ -164,23 +265,25 @@ public final class ControlServer {
             reply(client, id, .ok)
         case .olderBlocks(let before, let count): reply(client, id, olderBlocks(client, before: before, count: count))
         case .fullBlock(let blockID): reply(client, id, fullBlock(client, blockID: blockID))
+        case .quit where phone:
+            reply(client, id, .refused("Not supported."))
         case .quit:
             finish(client, id: id, .ok)
             await app.shutdown()
             onQuit()
-        case .send(let text, let imagePaths): reply(client, id, await send(text, imagePaths: imagePaths))
+        case .send(let text, let imagePaths): reply(client, id, await send(text, imagePaths: imagePaths, from: client))
         case .stop:
             session(of: client)?.stop()
             reply(client, id, .ok)
         case .rerun:
             guard let session = session(of: client) else { reply(client, id, .refused("No chat is open.")); return }
             guard !session.isGenerating else { reply(client, id, .refused(Self.stillRunning)); return }
-            session.rerunLast()
+            session.rerunLast(by: client.holder)
             reply(client, id, .ok)
         case .edit(let blockID, let text):
             guard let session = session(of: client) else { reply(client, id, .refused("No chat is open.")); return }
             guard !session.isGenerating else { reply(client, id, .refused(Self.stillRunning)); return }
-            session.edit(blockID, newText: text)
+            session.edit(blockID, newText: text, by: client.holder)
             reply(client, id, .ok)
         case .approve(let blockID, let always): reply(client, id, answerApproval(client, blockID) { $0.approve(blockID, always: always) })
         case .deny(let blockID): reply(client, id, answerApproval(client, blockID) { $0.deny(blockID) })
@@ -200,29 +303,238 @@ public final class ControlServer {
         case .thinking(let on):
             session(of: client)?.thinking = on
             reply(client, id, .ok)
-        case .model(let name): reply(client, id, runCommand("model", argument: name, in: session(of: client)))
+        case .model(let name):
+            if phone, case let count = await runningRepliesStopped(by: name), count > 0 {
+                reply(client, id, .wouldStop(count: count))
+            } else {
+                reply(client, id, runCommand("model", argument: name, in: session(of: client), for: client))
+            }
+        case .registerPush, .foreground, .sendImages, .stopChat, .switchModel, .forgetThisPhone:
+            guard phone else {
+                reply(client, id, .refused("Not supported yet."))
+                return
+            }
+            reply(client, id, await phoneRequest(client, message.request))
         }
+    }
+
+    // MARK: - Phones
+
+    static let pairFirst = "Pair or say hello first."
+    static let phoneAccessOff = "Phone access is off."
+    static let notPaired = "This phone isn't paired."
+
+    private static let commandInfos = SlashCommandRegistry.standard.commands.map {
+        RemoteCommandInfo(name: $0.name, help: $0.help, takesArgument: $0.takesArgument)
+    }
+
+    private static let macName = (SCDynamicStoreCopyComputerName(nil, nil) as String?) ?? "Mac"
+
+    /// `pair` and `helloPhone`: the only ways in for a phone. Any refusal closes the connection.
+    private func phoneHandshake(_ client: Client, id: Int, _ request: RemoteRequest) {
+        switch request {
+        case .pair(let code, let device, let minVersion, let maxVersion):
+            guard let phones, let pairing else {
+                finish(client, id: id, .refused(Self.phoneAccessOff))
+                return
+            }
+            guard minVersion <= maxVersion else {
+                finish(client, id: id, .refused("Couldn't read that request."))
+                return
+            }
+            // The version is settled before the code is spent, so a phone that must update can pair again afterwards.
+            if case .failure(let gap) = RemoteProtocol.negotiate(phone: minVersion...maxVersion, mac: RemoteProtocol.phoneVersions) {
+                finish(client, id: id, .versionMismatch(updatePhone: gap == .updatePhone))
+                return
+            }
+            guard pairing.redeem(code) else {
+                finish(client, id: id, .refused("That pairing code isn't valid."))
+                return
+            }
+            do {
+                let (phone, key) = try phones.add(device)
+                becomePhone(client, deviceID: phone.id)
+                reply(client, id, .paired(deviceID: phone.id, key: key, macName: Self.macName))
+            } catch {
+                finish(client, id: id, .refused("Couldn't pair this phone."))
+            }
+        case .helloPhone(let deviceID, let key, let minVersion, let maxVersion):
+            guard let phones else {
+                finish(client, id: id, .refused(Self.phoneAccessOff))
+                return
+            }
+            guard phones.verify(deviceID: deviceID, key: key) else {
+                finish(client, id: id, .refused(Self.notPaired))
+                return
+            }
+            guard minVersion <= maxVersion else {
+                finish(client, id: id, .refused("Couldn't read that request."))
+                return
+            }
+            switch RemoteProtocol.negotiate(phone: minVersion...maxVersion, mac: RemoteProtocol.phoneVersions) {
+            case .failure(let gap): finish(client, id: id, .versionMismatch(updatePhone: gap == .updatePhone))
+            case .success(let version):
+                becomePhone(client, deviceID: deviceID)
+                reply(client, id, .helloPhone(version: version, appVersion: Self.appVersion, macName: Self.macName,
+                                              commands: Self.commandInfos))
+            }
+        default:
+            break
+        }
+    }
+
+    private func becomePhone(_ client: Client, deviceID: UUID) {
+        client.kind = .phone(deviceID: deviceID)
+        client.greeted = true
+        // A phone gets the chat list's changes from the start, attached to a chat or not.
+        beginObservation()
+    }
+
+    /// The phone's own chat, or nil when it has none or it was deleted (then the phone no longer follows it).
+    private func ownChat(_ client: Client) -> ChatSession? {
+        guard let chat = client.chat else { return nil }
+        guard app.sessionFor(chat.id) === chat else {
+            detach(client)
+            client.attached = false
+            client.chat = nil
+            updateObservation()
+            return nil
+        }
+        return chat
+    }
+
+    /// Opens a saved chat for this phone only; the window stays where it is.
+    private func phoneOpen(_ client: Client, _ chatID: UUID) async -> RemoteReply {
+        let holder = client.holder
+        guard let session = await app.holdSession(chatID, by: holder) else { return .refused("No such chat.") }
+        // The phone may have gone, or the chat been deleted, while it loaded.
+        guard started, clients[client.id] === client, app.sessionFor(chatID) === session else {
+            app.release(chatID, by: holder)
+            return .refused("No such chat.")
+        }
+        if client.chat === session { return .ok }
+        let previous = client.chat
+        detach(client)
+        client.attached = false
+        client.chat = session
+        updateObservation()
+        if let previous { app.release(previous.id, by: holder) }
+        return .ok
+    }
+
+    /// A new chat for this phone only (an empty one it already has is reused).
+    /// With `announce` the phone is told it moved (`chatSwitched`), for a `/new` typed in its composer.
+    private func phoneNewChat(_ client: Client, announce: Bool = false) {
+        if let chat = ownChat(client), chat.log.blocks.isEmpty, !chat.isGenerating { return }
+        let previous = client.chat
+        detach(client)
+        client.attached = false
+        let fresh = app.newSession(by: client.holder)
+        client.chat = fresh
+        updateObservation()
+        if let previous { app.release(previous.id, by: client.holder) }
+        if announce { post(.chatSwitched(chatID: fresh.id, title: title(of: fresh)), to: [client]) }
+    }
+
+    private func phoneRequest(_ client: Client, _ request: RemoteRequest) async -> RemoteReply {
+        switch request {
+        case .registerPush(let token, let environment, let topic):
+            if let device = client.deviceID { phones?.updatePush(deviceID: device, token: token, environment: environment, topic: topic) }
+            return .ok
+        case .foreground(let on):
+            client.foreground = on
+            return .ok
+        case .sendImages(let text, let images):
+            return await send(text, imagePaths: [], uploads: images, from: client)
+        case .stopChat(let chatID):
+            app.stopReply(in: chatID)
+            return .ok
+        case .switchModel(let name, let stopRunning):
+            return await switchModel(name, stopRunning: stopRunning)
+        case .forgetThisPhone:
+            guard let device = client.deviceID else { return .refused("Not supported.") }
+            // After this reply has been queued: removing the phone closes its connections.
+            Task { @MainActor [weak self] in
+                do { try self?.phones?.remove(device) } catch {
+                    BismuthLog.logger(.storage).error("a phone that asked to be forgotten could not be removed")
+                }
+            }
+            return .ok
+        default:
+            return .refused("Not supported.")
+        }
+    }
+
+    /// "This stops 2 running replies. Switch from the model picker." (a typed `/model` cannot ask).
+    static func stopsRunning(_ count: Int) -> String {
+        "This stops \(count) running \(count == 1 ? "reply" : "replies"). Switch from the model picker."
+    }
+
+    /// How many running replies picking `query` would stop: 0 when nothing runs, the name matches no model, or that model is
+    /// already loaded as it would be.
+    private func runningRepliesStopped(by query: String) async -> Int {
+        let name = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, case .model(let model) = RemoteCommandHost.resolveModel(name, in: app) else { return 0 }
+        let running = app.runningChatIDs.count
+        guard running > 0, !(await app.isCurrentlyLoaded(model)) else { return 0 }
+        return running
+    }
+
+    /// A model pick from a phone. It stops every running reply, so with some running it asks first.
+    private func switchModel(_ name: String, stopRunning: Bool) async -> RemoteReply {
+        let model: ModelEntry
+        switch RemoteCommandHost.resolveModel(name, in: app) {
+        case .model(let found): model = found
+        case .line(let text), .refused(let text): return .refused(text)
+        }
+        if !stopRunning {
+            let count = await runningRepliesStopped(by: name)
+            if count > 0 { return .wouldStop(count: count) }
+        }
+        Task { await app.select(model: model) }
+        return .ok
     }
 
     // MARK: - Actions
 
     /// The chat a request acts on: the one the client follows, else the window's.
-    private func session(of client: Client) -> ChatSession? { client.feed?.session ?? app.current }
+    private func session(of client: Client) -> ChatSession? {
+        client.isPhone ? ownChat(client) : client.feed?.session ?? app.current
+    }
 
     /// Sends a draft the way the composer does: a known command runs, anything else (`//` included) goes to the model.
-    private func send(_ draft: String, imagePaths: [String]) async -> RemoteReply {
-        guard let session = app.current else { return .refused("No chat is open.") }
+    private func send(_ draft: String, imagePaths: [String], uploads: [ImageUpload] = [],
+                      from client: Client) async -> RemoteReply {
+        guard let session = session(of: client) else { return .refused("No chat is open.") }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         var message = text
         switch SlashParse.parse(text, registry: .standard) {
         case .command(let name, let argument):
-            return runCommand(name, argument: argument, in: session)
+            if client.isPhone, name == "model", let argument, case let count = await runningRepliesStopped(by: argument), count > 0 {
+                return .refused(Self.stopsRunning(count))
+            }
+            return runCommand(name, argument: argument, in: session, for: client)
         case .message(let parsed):
             message = parsed
         }
         guard !session.isGenerating else { return .refused(Self.stillRunning) }
-        guard !message.isEmpty || !imagePaths.isEmpty else { return .refused("Nothing to send.") }
+        guard !message.isEmpty || !imagePaths.isEmpty || !uploads.isEmpty else { return .refused("Nothing to send.") }
+        guard !client.isPhone || imagePaths.isEmpty else { return .refused("Photos aren't supported yet.") }
         var images: [ImageAttachment] = []
+        if !uploads.isEmpty {
+            guard let target = session.attachmentTarget else { return .refused("Couldn't attach images to this chat.") }
+            guard uploads.count <= ComposerModel.imagesPerMessage else { return .refused(ImageIntakeError.tooMany.userMessage) }
+            for upload in uploads {
+                switch await ComposerModel.intake(upload.data, typeHint: upload.typeHint, name: nil, target: target) {
+                case .success(var image):
+                    image.recognizedText = await Self.recognizedText(in: target.store.url(chatID: target.chatID, file: image.file))
+                    images.append(image)
+                case .failure(let reason):
+                    for image in images { ComposerModel.discard(image, target: target) }
+                    return .refused(reason.userMessage)
+                }
+            }
+        }
         if !imagePaths.isEmpty {
             guard let target = session.attachmentTarget else { return .refused("Couldn't attach images to this chat.") }
             guard imagePaths.count <= ComposerModel.imagesPerMessage else { return .refused(ImageIntakeError.tooMany.userMessage) }
@@ -235,12 +547,15 @@ public final class ControlServer {
                 }
             }
         }
-        guard app.current === session else {
+        guard self.session(of: client) === session else {
             if let target = session.attachmentTarget { for image in images { ComposerModel.discard(image, target: target) } }
             return .refused("The chat changed; send again.")
         }
-        guard !session.isGenerating else { return .refused(Self.stillRunning) }
-        if let refusal = session.send(message, images: images) {
+        guard !session.isGenerating else {
+            if let target = session.attachmentTarget { for image in images { ComposerModel.discard(image, target: target) } }
+            return .refused(Self.stillRunning)
+        }
+        if let refusal = session.send(message, images: images, by: client.holder) {
             if let target = session.attachmentTarget { for image in images { ComposerModel.discard(image, target: target) } }
             return .refused(refusal)
         }
@@ -248,10 +563,12 @@ public final class ControlServer {
     }
 
     /// Runs a registry command through the terminal's host and turns what it did into the reply.
-    private func runCommand(_ name: String, argument: String?, in session: ChatSession?) -> RemoteReply {
+    private func runCommand(_ name: String, argument: String?, in session: ChatSession?, for client: Client) -> RemoteReply {
         guard let session else { return .refused("No chat is open.") }
         guard let command = SlashCommandRegistry.standard.command(named: name) else { return .refused("No such command.") }
-        let host = RemoteCommandHost(session: session)
+        let host = RemoteCommandHost(session: session, newChat: client.isPhone ? { [weak self, weak client] in
+            if let self, let client { self.phoneNewChat(client, announce: true) }
+        } : nil)
         if let line = command.run(argument, host) { return .line(line) }
         switch host.pending {
         case .card(let card)?: return .card(card)
@@ -327,7 +644,7 @@ public final class ControlServer {
         }
     }
 
-    private static var appVersion: String {
+    static var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
     }
 
@@ -355,9 +672,8 @@ public final class ControlServer {
         if app.current == nil { app.newChat() }
     }
 
-    private func chatRows(_ chats: [ChatSummary]) -> [RemoteChat] {
+    private func chatRows(_ chats: [ChatSummary], currentID: UUID?) -> [RemoteChat] {
         let limit = app.permissionSettings.maxToolSteps
-        let currentID = app.current?.id
         return chats.map { summary in
             var state = RemoteChatState.idle
             if let session = app.sessionFor(summary.id) {
@@ -404,15 +720,21 @@ public final class ControlServer {
         return ChatRecord.title(from: first.map { [StoredBlock($0)] } ?? [])
     }
 
-    private func attach(_ client: Client, lastBlocks: Int) -> RemoteSnapshot? {
-        guard let session = app.current, pump != nil else { return nil }
+    private func attach(_ client: Client, to session: ChatSession?, lastBlocks: Int) -> RemoteSnapshot? {
+        guard let session, pump != nil else { return nil }
         detach(client)
         client.attached = true
         // The journal goes on in this turn, before the blocks are read, so nothing falls between snapshot and stream.
         let feed = feeds[session.id] ?? makeFeed(for: session)
+        if client.isPhone, !clients.values.contains(where: { $0.isPhone && $0.feed === feed }) {
+            feed.phoneFlags = flags(of: session)
+            feed.phoneCard = session.cardState.current
+        }
         feed.add(clientID: client.id, connection: client.connection)
         client.feed = feed
         beginObservation()
+        // The registration made earlier does not watch this chat's flags.
+        if client.isPhone { rearm() }
         let blocks = session.log.blocks
         let count = max(0, min(lastBlocks, blocks.count))
         let tail = blocks.suffix(count).map { RemoteBlock.clipped(StoredBlock($0)) }
@@ -449,7 +771,7 @@ public final class ControlServer {
     }
 
     private func olderBlocks(_ client: Client, before: String, count: Int) -> RemoteReply {
-        guard let session = client.feed?.session ?? app.current else { return .refused("No chat is open.") }
+        guard let session = session(of: client) else { return .refused("No chat is open.") }
         let blocks = session.log.blocks
         guard let index = blocks.firstIndex(where: { $0.id == before }) else { return .refused("No such block.") }
         let start = max(0, index - max(0, count))
@@ -457,19 +779,31 @@ public final class ControlServer {
     }
 
     private func fullBlock(_ client: Client, blockID: String) -> RemoteReply {
-        guard let session = client.feed?.session ?? app.current else { return .refused("No chat is open.") }
+        guard let session = session(of: client) else { return .refused("No chat is open.") }
         guard let block = session.log.blocks.first(where: { $0.id == blockID }) else { return .refused("No such block.") }
         return .blocks([RemoteBlock(block: StoredBlock(block))], hasMoreBefore: false)
     }
 
     // MARK: - App-wide changes
 
-    private var attachedClients: [Client] { clients.values.filter { $0.attached } }
-    /// The attached clients that follow the open chat now (not waiting to attach again after a switch).
-    private var followingClients: [Client] { clients.values.filter { $0.feed != nil } }
+    /// The terminals that sent `attach` (a phone's attach is its own).
+    private var attachedClients: [Client] { clients.values.filter { $0.attached && !$0.isPhone } }
+    /// The attached terminals that follow the open chat now (not waiting to attach again after a switch).
+    private var followingClients: [Client] { clients.values.filter { $0.feed != nil && !$0.isPhone } }
+    private var phoneClients: [Client] { clients.values.filter { $0.isPhone } }
+
+    /// App state is watched while a terminal is attached or any phone is connected.
+    private var isWatching: Bool { !attachedClients.isEmpty || clients.values.contains { $0.isPhone } }
 
     private func updateObservation() {
-        if attachedClients.isEmpty { observing = false }
+        if !isWatching { observing = false }
+    }
+
+    /// Watches again with the chats the phones follow now.
+    private func rearm() {
+        guard observing else { return }
+        observationGeneration += 1
+        arm()
     }
 
     /// Starts watching the app's state while a client is attached. A pending registration is reused.
@@ -490,6 +824,8 @@ public final class ControlServer {
         lastLoad = loadLine
         lastChatsRevision = app.chatsRevision
         lastSaveFailed = app.saveFailedChatIDs
+        lastRunning = app.runningChatIDs
+        lastAwaiting = app.awaitingApprovalChatIDs
     }
 
     private func arm() {
@@ -498,6 +834,15 @@ public final class ControlServer {
             _ = app.chatsRevision
             _ = app.loadState
             _ = app.saveFailedChatIDs
+            _ = app.runningChatIDs
+            _ = app.awaitingApprovalChatIDs
+            for feed in phoneFeeds {
+                _ = feed.session.isGenerating
+                _ = feed.session.isStopping
+                _ = feed.session.isCompacting
+                _ = feed.session.thinking
+                _ = feed.session.cardState
+            }
             if let session = app.current {
                 _ = session.isGenerating
                 _ = session.isStopping
@@ -513,7 +858,7 @@ public final class ControlServer {
     /// The registration fired (once): send what changed, then watch again while a client is still attached.
     private func observedStateChanged(_ generation: Int) {
         guard generation == observationGeneration else { return }
-        guard observing, !attachedClients.isEmpty else {
+        guard observing, isWatching else {
             observing = false
             return
         }
@@ -553,16 +898,59 @@ public final class ControlServer {
                 post(.cardChanged(card), to: followingClients)
             }
         }
+        let phones = phoneClients
+        // A phone whose chat was deleted stops following it.
+        for client in phones { _ = ownChat(client) }
         let load = loadLine
         if load != lastLoad {
             lastLoad = load
-            post(.loadChanged(load), to: attachedClients)
+            post(.loadChanged(load), to: attachedClients + phones)
         }
         // The revision counts saves, deletes and renames whatever the sidebar's search shows.
-        if app.chatsRevision != lastChatsRevision || app.saveFailedChatIDs != lastSaveFailed {
-            lastChatsRevision = app.chatsRevision
-            lastSaveFailed = app.saveFailedChatIDs
-            post(.chatListChanged, to: attachedClients)
+        let listChanged = app.chatsRevision != lastChatsRevision || app.saveFailedChatIDs != lastSaveFailed
+        let runStateChanged = app.runningChatIDs != lastRunning || app.awaitingApprovalChatIDs != lastAwaiting
+        lastChatsRevision = app.chatsRevision
+        lastSaveFailed = app.saveFailedChatIDs
+        lastRunning = app.runningChatIDs
+        lastAwaiting = app.awaitingApprovalChatIDs
+        if listChanged { post(.chatListChanged, to: attachedClients) }
+        if listChanged || runStateChanged { post(.chatListChanged, to: phones) }
+        publishPhoneFeedChanges(phones)
+    }
+
+    /// The feeds the phones follow, each once.
+    private var phoneFeeds: [ChatFeed] {
+        var seen: [ChatFeed] = []
+        for client in clients.values where client.isPhone {
+            if let feed = client.feed, !seen.contains(where: { $0 === feed }) { seen.append(feed) }
+        }
+        return seen
+    }
+
+    /// Flag and card changes of the chats the phones follow, to the phones following each.
+    private func publishPhoneFeedChanges(_ phones: [Client]) {
+        for feed in phoneFeeds {
+            let followers = phones.filter { $0.feed === feed }
+            let flags = flags(of: feed.session)
+            if flags != feed.phoneFlags {
+                feed.phoneFlags = flags
+                post(.flagsChanged(flags), to: followers)
+            }
+            let card = feed.session.cardState.current
+            if card != feed.phoneCard {
+                feed.phoneCard = card
+                post(.cardChanged(card), to: followers)
+            }
+        }
+    }
+}
+
+private extension RemoteRequest {
+    /// Requests only a phone sends (after `pair` or `helloPhone`).
+    var isPhoneOnly: Bool {
+        switch self {
+        case .pair, .helloPhone, .registerPush, .foreground, .sendImages, .stopChat, .switchModel, .forgetThisPhone: true
+        default: false
         }
     }
 }

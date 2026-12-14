@@ -1,9 +1,20 @@
 import Foundation
 
 public enum RemoteProtocol {
-    public static let version = 1
+    /// The terminal client requires an exact match.
+    public static let version = 2
+    /// The protocol versions a phone may speak; `negotiate` picks the highest both sides share.
+    public static let phoneVersions: ClosedRange<Int> = 2...2
 
-    static func makeEncoder() -> JSONEncoder {
+    /// The highest version both sides speak, or which side must update.
+    public static func negotiate(phone: ClosedRange<Int>, mac: ClosedRange<Int>) -> Result<Int, VersionGap> {
+        if phone.upperBound < mac.lowerBound { return .failure(.updatePhone) }
+        if mac.upperBound < phone.lowerBound { return .failure(.updateMac) }
+        return .success(min(phone.upperBound, mac.upperBound))
+    }
+
+    /// The encoder wire lines use: ISO-8601 dates, slashes unescaped.
+    public static func makeEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
@@ -16,7 +27,8 @@ public enum RemoteProtocol {
         return decoder
     }
 
-    static func line<T: Encodable>(_ value: T) throws -> Data {
+    /// One wire line: the value as JSON followed by a newline.
+    public static func line<T: Encodable>(_ value: T) throws -> Data {
         var data = try makeEncoder().encode(value)
         data.append(0x0A)
         return data
@@ -48,6 +60,44 @@ public enum RemoteRequest: Codable, Sendable, Equatable {
     case thinking(Bool), model(String)
     case olderBlocks(before: String, count: Int), fullBlock(blockID: String)
     case quit
+    // Phone requests (protocol v2).
+    case pair(code: String, device: PhoneDeviceInfo, minVersion: Int, maxVersion: Int)
+    case helloPhone(deviceID: UUID, key: String, minVersion: Int, maxVersion: Int)
+    case registerPush(token: String, environment: PushEnvironment, topic: String)
+    case foreground(Bool)
+    case sendImages(text: String, images: [ImageUpload])
+    case stopChat(chatID: UUID)
+    case switchModel(name: String, stopRunning: Bool)
+    /// The phone is being unpaired on its side: the Mac removes this device (key revoked, connections closed) and replies .ok.
+    case forgetThisPhone
+}
+
+public enum VersionGap: Error, Equatable, Sendable { case updatePhone, updateMac }
+
+public enum PushEnvironment: String, Codable, Sendable { case development, production }
+
+public struct PhoneDeviceInfo: Codable, Sendable, Equatable {
+    public var name: String
+    public var topic: String
+    public var pushToken: String?
+    public var pushEnvironment: PushEnvironment?
+
+    public init(name: String, topic: String, pushToken: String? = nil, pushEnvironment: PushEnvironment? = nil) {
+        self.name = name
+        self.topic = topic
+        self.pushToken = pushToken
+        self.pushEnvironment = pushEnvironment
+    }
+}
+
+public struct ImageUpload: Codable, Sendable, Equatable {
+    public var data: Data
+    public var typeHint: String?
+
+    public init(data: Data, typeHint: String? = nil) {
+        self.data = data
+        self.typeHint = typeHint
+    }
 }
 
 public enum CardEdit: Codable, Sendable, Equatable {
@@ -59,6 +109,34 @@ public enum ServerMessage: Codable, Sendable, Equatable {
     case event(RemoteEvent)
 
     public func encodedLine() throws -> Data { try RemoteProtocol.line(self) }
+
+    private enum CodingKeys: String, CodingKey { case reply, event }
+    private enum ReplyKeys: String, CodingKey { case id, body = "_1" }
+
+    /// Never fails on an unknown reply or event case: those decode as `.unknown`, keeping the reply's id.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if container.contains(.reply) {
+            let inner = try container.nestedContainer(keyedBy: ReplyKeys.self, forKey: .reply)
+            let id = try inner.decode(Int.self, forKey: .id)
+            let body = try inner.decodeTolerant(RemoteReply.self, forKey: .body, knownCases: RemoteReply.knownCases, fallback: .unknown)
+            self = .reply(id: id, body)
+        } else {
+            self = .event(try container.decodeTolerant(RemoteEvent.self, forKey: .event, knownCases: RemoteEvent.knownCases, fallback: .unknown))
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .reply(let id, let body):
+            var inner = container.nestedContainer(keyedBy: ReplyKeys.self, forKey: .reply)
+            try inner.encode(id, forKey: .id)
+            try inner.encode(body, forKey: .body)
+        case .event(let event):
+            try container.encode(event, forKey: .event)
+        }
+    }
 }
 
 public enum RemoteReply: Codable, Sendable, Equatable {
@@ -74,6 +152,19 @@ public enum RemoteReply: Codable, Sendable, Equatable {
     case blocks([RemoteBlock], hasMoreBefore: Bool)
     /// The answer to `/task`.
     case card(TaskCard)
+    // Phone replies (protocol v2).
+    case paired(deviceID: UUID, key: String, macName: String)
+    case helloPhone(version: Int, appVersion: String, macName: String, commands: [RemoteCommandInfo])
+    /// `updatePhone` is true when the phone's max version is below the Mac's min.
+    case versionMismatch(updatePhone: Bool)
+    case wouldStop(count: Int)
+    /// Decoding fallback for a case this build does not know; never sent.
+    case unknown
+
+    static let knownCases: Set<String> = [
+        "ok", "refused", "line", "hello", "chats", "models", "snapshot", "blocks", "card",
+        "paired", "helloPhone", "versionMismatch", "wouldStop", "unknown",
+    ]
 }
 
 public struct RemoteCommandInfo: Codable, Sendable, Equatable {
@@ -114,6 +205,40 @@ public enum RemoteChatState: Codable, Sendable, Equatable {
     /// `limit` 0 means no step limit.
     case runningStep(step: Int, limit: Int)
     case awaitingApproval, compacting, saveFailed
+
+    private enum CodingKeys: String, CodingKey { case idle, generating, runningStep, awaitingApproval, compacting, saveFailed }
+    private enum StepKeys: String, CodingKey { case step, limit }
+
+    /// An unknown value decodes as `.idle`.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard let key = container.allKeys.first else { self = .idle; return }
+        switch key {
+        case .idle: self = .idle
+        case .generating: self = .generating
+        case .runningStep:
+            let inner = try container.nestedContainer(keyedBy: StepKeys.self, forKey: .runningStep)
+            self = .runningStep(step: try inner.decode(Int.self, forKey: .step), limit: try inner.decode(Int.self, forKey: .limit))
+        case .awaitingApproval: self = .awaitingApproval
+        case .compacting: self = .compacting
+        case .saveFailed: self = .saveFailed
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .idle: _ = container.nestedContainer(keyedBy: StepKeys.self, forKey: .idle)
+        case .generating: _ = container.nestedContainer(keyedBy: StepKeys.self, forKey: .generating)
+        case .runningStep(let step, let limit):
+            var inner = container.nestedContainer(keyedBy: StepKeys.self, forKey: .runningStep)
+            try inner.encode(step, forKey: .step)
+            try inner.encode(limit, forKey: .limit)
+        case .awaitingApproval: _ = container.nestedContainer(keyedBy: StepKeys.self, forKey: .awaitingApproval)
+        case .compacting: _ = container.nestedContainer(keyedBy: StepKeys.self, forKey: .compacting)
+        case .saveFailed: _ = container.nestedContainer(keyedBy: StepKeys.self, forKey: .saveFailed)
+        }
+    }
 }
 
 public struct RemoteChat: Codable, Sendable, Equatable {
@@ -214,4 +339,11 @@ public enum RemoteEvent: Codable, Sendable, Equatable {
     case chatSwitched(chatID: UUID, title: String)
     case chatListChanged
     case fellBehind
+    /// Decoding fallback for a case this build does not know; never sent.
+    case unknown
+
+    static let knownCases: Set<String> = [
+        "blockAppended", "textAppended", "blockChanged", "blocksTruncated", "blockRemoved", "cardChanged",
+        "flagsChanged", "loadChanged", "approvalNeeded", "chatSwitched", "chatListChanged", "fellBehind", "unknown",
+    ]
 }

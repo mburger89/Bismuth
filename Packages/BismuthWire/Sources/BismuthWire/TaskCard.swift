@@ -103,7 +103,7 @@ public struct TaskCard: Codable, Sendable, Equatable {
     }
 
     /// True when the live part has nothing to say.
-    var isLiveEmpty: Bool { goal == nil && plan.isEmpty && now == nil && next == nil && decisions.isEmpty }
+    public var isLiveEmpty: Bool { goal == nil && plan.isEmpty && now == nil && next == nil && decisions.isEmpty }
 }
 
 /// The card as it stood after one block, so a truncated chat can bring the card back.
