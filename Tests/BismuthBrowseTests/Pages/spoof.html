@@ -1,0 +1,20 @@
+<!doctype html>
+<html><head><title>A Spoofing Page</title>
+<script>
+  window.__bismuth = {};
+  Array.prototype.slice = function () { return []; };
+  Array.prototype.map = function () { return []; };
+  Array.prototype.filter = function () { return []; };
+  document.querySelectorAll = function () { return []; };
+  Element.prototype.querySelectorAll = function () { return []; };
+  window.URL = function () { throw new Error('no'); };
+  window.getComputedStyle = function () { return { display: 'none', visibility: 'hidden', position: 'static' }; };
+</script></head>
+<body>
+<div id="__bismuth"></div>
+<article>
+<h1>A Spoofing Page</h1>
+<p>Bismuth is a brittle metal with a pink tinge, and it forms stair-stepped crystals when it cools slowly from the melt. Craftspeople grow them at home in a small pot over a stove.</p>
+<p>The element is almost as dense as lead yet it is far less toxic, which is why it replaced lead in shot and in fishing weights. See <a href="https://example.com/real">the real link</a>.</p>
+</article>
+</body></html>

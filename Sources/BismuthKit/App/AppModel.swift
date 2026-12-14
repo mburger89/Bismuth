@@ -1,0 +1,1377 @@
+import BismuthBrowse
+import BismuthCore
+import Foundation
+import Metal
+import Observation
+
+public enum LoadState: Equatable, Sendable {
+    case idle
+    case loading(String)
+    case failed(String)
+}
+
+/// What the "Needs higher GPU limit" sheet shows: the model and the limit it needs.
+public struct LimitPrompt: Identifiable, Equatable {
+    public var model: ModelEntry
+    public var requiredMB: Int
+    public var id: String { model.id }
+    /// The one command the sheet shows and copies; Bismuth never runs it.
+    public var command: String { "sudo sysctl iogpu.wired_limit_mb=\(requiredMB)" }
+}
+
+/// One model row of the picker: its badge, and why it cannot be chosen (nil when it can).
+public struct ModelRow: Equatable {
+    public var badge: FitBadgeKind?
+    public var disabledReason: String?
+    /// Set for "Needs higher GPU limit".
+    public var requiredMB: Int?
+}
+
+/// Where a projector download stands for one model (absent from `AppModel.projectorStates` when none is running or failed).
+public enum ProjectorFetchState: Equatable, Sendable {
+    case downloading(Double)
+    case failed
+}
+
+/// Fetches a model's known projector and returns the file; the app uses `ProjectorDownload`, tests a stub.
+public typealias ProjectorFetcher = @Sendable (KnownProjector, ModelEntry, @escaping @Sendable (Double) -> Void) async throws -> URL
+
+/// This Mac's memory limits, read from the system. The GPU working-set figure follows `iogpu.wired_limit_mb`, so asking again after the
+/// user raises the limit gives the new one.
+public func makeMemoryBudget() -> MemoryBudget {
+    let physical = ProcessInfo.processInfo.physicalMemory
+    let gpu = MTLCreateSystemDefaultDevice().map { UInt64($0.recommendedMaxWorkingSetSize) } ?? physical / 2
+    return MemoryBudget(physicalBytes: physical, gpuWorkingSetBytes: gpu)
+}
+
+/// The window's model: models and the loaded one, the chat list, and the open chat. The sidebar and top bar read this; only the chat
+/// column reads the streaming log (through `ChatSession`), so a streaming reply redraws the transcript and nothing else.
+@MainActor @Observable
+public final class AppModel {
+    public static let offlineReason = "Offline \u{2014} the drive holding this model isn't connected."
+    public static let tooBigReason = "Too big for this Mac's memory at this context length."
+    private static let log = BismuthLog.logger(.ui)
+    /// How often the partial text of a streaming reply is saved.
+    @ObservationIgnored var autosaveInterval: Duration = .seconds(2)
+
+    /// The window's look. `glass` follows the Glass setting (read from the settings file in `start()`) and is forced off by
+    /// `BISMUTH_GLASS=0`; everything else is Alloy's default style.
+    var appearance = AppearanceStyle(gutter: AppearanceStyle.defaults.gutter, cornerRadius: AppearanceStyle.defaults.cornerRadius,
+                                     islandOpacity: AppearanceStyle.defaults.islandOpacity,
+                                     controlOpacity: AppearanceStyle.defaults.controlOpacity,
+                                     controlBlur: AppearanceStyle.defaults.controlBlur,
+                                     pillButtons: AppearanceStyle.defaults.pillButtons,
+                                     glass: AppearanceStyle.glassEnabledAtLaunch)
+
+    public private(set) var models: [ModelEntry] = []
+    public private(set) var loadedModelID: String?
+    /// The API client that loaded `loadedModelID` while the window had another model picked; nil after any chat load.
+    public internal(set) var loadedForClient: String?
+    public private(set) var loadState: LoadState = .idle
+    public private(set) var chatList: [ChatSummary] = []
+    /// Counts changes to the saved chats (a save, a delete, a rename), whatever the sidebar's search shows. The terminal
+    /// watches this, not `chatList`, which a search filters.
+    public private(set) var chatsRevision = 0
+    public private(set) var current: ChatSession?
+    public private(set) var selectedModelID: String?
+    /// Chat files the store skipped at launch because they could not be read (they stay on disk).
+    public private(set) var unreadableChatCount = 0
+    /// Chats whose last save failed (cleared by the next good save). The sidebar shows a warning for them.
+    public private(set) var saveFailedChatIDs: Set<UUID> = []
+    /// Set when saving model settings failed; the settings popover shows it.
+    public private(set) var settingsSaveError: String?
+    public var searchText = "" {
+        didSet { if searchText != oldValue { Task { await refreshChatList(chatsChanged: false) } } }
+    }
+    public var pickerOpen = false {
+        // The user may have raised the GPU limit since the last look: read the system's limits when the picker opens.
+        didSet { if pickerOpen && !oldValue { recheckBudget() } }
+    }
+    public var settingsOpen = false
+    public var limitPrompt: LimitPrompt?
+
+    @ObservationIgnored let engine: EngineClient
+    /// The terminal client's socket; nil until `start()` opens it.
+    @ObservationIgnored private var controlServer: ControlServer?
+    /// Tests turn it off so a started model leaves no socket behind.
+    @ObservationIgnored var controlServerEnabled = true
+    /// Keeps the Mac awake while a run is going (tests swap in a fake backend).
+    @ObservationIgnored var sleepGuard = SleepGuard()
+    /// The local model server, once started.
+    var serveHost: ServeHost?
+    /// The Serve tab's copy of `serve.json`; edits go through `updateServe`.
+    public internal(set) var serveSettings = ServeSettings()
+    /// Set when writing `serve.json` failed; the Serve tab shows it.
+    public internal(set) var serveSaveError: String?
+    /// Registers the app as a login item for "Open at login". Tests replace it with a fake.
+    /// Whether the local server is listening now; closing the window keeps the app while it is.
+    public var isServing: Bool {
+        if case .serving = serveHost?.status { return true }
+        return false
+    }
+    /// Called when a running server is stopped (switched off), so the window can come back if it was hidden.
+    @ObservationIgnored public var onServingStopped: (@MainActor () -> Void)?
+    /// True from the first `shutdown()` on; nothing that reacts to the server stopping (reopening the window) may run then.
+    public private(set) var isShuttingDown = false
+    @ObservationIgnored private var shutdownTask: Task<Void, Never>?
+    /// How many times the shutdown work ran (tests: it must be once however many callers).
+    @ObservationIgnored var shutdownRuns = 0
+    /// What the terminal client's `quit` does once the app has shut down; nil exits the process.
+    @ObservationIgnored public var onQuit: (@MainActor () -> Void)?
+    @ObservationIgnored var loginItem: any LoginItemControlling = SMAppServiceLoginItem()
+    /// Why the last attempt to change the login item failed, shown next to the row; nil when it worked.
+    public internal(set) var loginItemError: String?
+    @ObservationIgnored let serveStore: ServeStore
+    /// Where the API key lives: the Keychain (service `Bismuth Serve`), or a memory store in tests.
+    @ObservationIgnored let serveSecrets: any SecretStore
+    /// Tests only: the port the host really binds (0 picks a free one), whatever the setting says.
+    @ObservationIgnored var servePortOverride: UInt16?
+    /// What the running (or last attempted) host was started with.
+    @ObservationIgnored var serveRunning: (port: Int, key: String?)?
+    @ObservationIgnored var serveChain: Task<Void, Never>?
+    @ObservationIgnored var serveLoad: Task<Void, Never>?
+    @ObservationIgnored var serveLoaded = false
+    @ObservationIgnored var serveQueuedEdits: [(inout ServeSettings) -> Void] = []
+    @ObservationIgnored private let catalog: ModelCatalog
+    @ObservationIgnored private var chatStore: ChatStore?
+    @ObservationIgnored private let chatsLoader: @Sendable () -> ChatStore
+    @ObservationIgnored private let settings: SettingsStore
+    private(set) var budget: MemoryBudget
+    @ObservationIgnored private let budgetProvider: (@MainActor () -> MemoryBudget)?
+    private var settingsCache: [String: ModelSettings] = [:]
+    @ObservationIgnored private var persistChain: Task<Void, Never>?
+    @ObservationIgnored private var dirtySettings: [String: ModelSettings] = [:]
+    @ObservationIgnored private var settingsDebounce: Task<Void, Never>?
+    /// How long after the last settings edit the file is written (sliders and fields change many times a second).
+    @ObservationIgnored var settingsDebounceDelay: Duration = .milliseconds(500)
+    /// The params the loaded model was loaded with; a settings change that alters them makes choosing the model reload it.
+    @ObservationIgnored private var loadedParams: LoadParams?
+    @ObservationIgnored private var queuedLoad: LoadRequest?
+    @ObservationIgnored private var inFlightLoad: LoadRequest?
+    @ObservationIgnored private var draining = false
+    /// The window now uses the model an API client loaded: the badge goes and the model becomes the saved last model
+    /// (written only when it differs).
+    private func adoptLoadedModel(_ id: String) async {
+        loadedForClient = nil
+        if await settings.lastModelID != id { try? await settings.setLastModelID(id) }
+    }
+    /// A load is running or waiting.
+    var isLoadingOrQueued: Bool { draining || queuedLoad != nil }
+    /// `model` is loaded with the settings it would load with now, and no load is running or waiting.
+    func isLoadedWithCurrentSettings(_ model: ModelEntry) async -> Bool {
+        guard loadedModelID == model.id, loadState == .idle, !isLoadingOrQueued else { return false }
+        return loadedParams == (await loadParams(for: model))
+    }
+    @ObservationIgnored private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+    /// The models `performLoad` ran for, in order (tests count loads with it).
+    @ObservationIgnored private(set) var loadHistory: [String] = []
+    @ObservationIgnored private var listGeneration = 0
+    /// Per chat: the newest snapshot waiting to be written, and the one writer task that drains them in order.
+    @ObservationIgnored private var queuedRecords: [UUID: ChatRecord] = [:]
+    @ObservationIgnored private var writers: [UUID: Task<Void, Never>] = [:]
+    /// Chats deleted this run: nothing may write them again.
+    @ObservationIgnored private var discarded: Set<UUID> = []
+    /// Sessions replaced while a reply was still running; they finish (and save) in the background.
+    @ObservationIgnored private var departing: [UUID: ChatSession] = [:]
+    @ObservationIgnored private(set) var activeReplies = 0
+    /// Who has the engine, and who waits for it, first in, first out.
+    let turnLine = EngineTurnLine()
+    /// The turn-line id of the window model pick that is waiting for the turn.
+    private var pendingPick: UUID?
+    /// The user's permission settings (`permissions.json`).
+    @ObservationIgnored let permissions: PermissionsStore
+    /// The Settings window's copy of the permission settings. Edits change it at once and reach the store behind
+    /// (`updatePermissions`); `reloadPermissions` takes the store's copy back.
+    public private(set) var permissionSettings: PermissionSettings {
+        didSet {
+            browseSettings.update(from: permissionSettings)
+            if oldValue.scopes != permissionSettings.scopes {
+                mcp.apply(mcp.currentSettings, scopes: permissionSettings.scopes)
+            }
+        }
+    }
+    /// Set when writing `permissions.json` failed; Settings shows it.
+    public private(set) var permissionsSaveError: String?
+    /// What the Clear browsing data button runs: the browser is released, then its store cleared. The app sets it once the
+    /// browser exists; nil disables the button.
+    public var clearBrowserData: (@Sendable () async throws -> Void)?
+    /// What the Clear browsing data button last did (a result line for Settings).
+    public private(set) var browserDataStatus: String?
+    /// Opens the Settings window, or fronts it when open; the app sets it (the gear and the menu call it).
+    @ObservationIgnored public var openSettingsWindow: (@MainActor () -> Void)?
+    /// How long after the last permission edit the file is written (a drag through a list changes many times).
+    @ObservationIgnored var permissionsDebounceDelay: Duration = .milliseconds(300)
+    @ObservationIgnored private var pendingPermissions: PermissionSettings?
+    /// Counts edits to `permissionSettings`, so a reload can tell one arrived while it waited.
+    @ObservationIgnored private var permissionEdits = 0
+    @ObservationIgnored private var permissionsDebounce: Task<Void, Never>?
+    @ObservationIgnored private var permissionsChain: Task<Void, Never>?
+    /// The tools the model can be offered.
+    @ObservationIgnored private let builtinTools: ToolRegistry
+    /// The built-ins plus every switched-on MCP tool. Rebuilt when the manager's revision or the MCP settings change.
+    private struct ToolsCache {
+        var revision: Int
+        var settings: MCPSettings
+        var registry: ToolRegistry
+        /// The JSON size of each MCP spec in `registry`, by name; measured once, on first use.
+        var mcpSpecChars: [String: Int]?
+    }
+    @ObservationIgnored private var toolsCache: ToolsCache?
+    @ObservationIgnored var tools: ToolRegistry {
+        let revision = mcp.revision, settings = mcp.currentSettings
+        if let cache = toolsCache, cache.revision == revision, cache.settings == settings { return cache.registry }
+        let registry = buildTools()
+        toolsCache = ToolsCache(revision: revision, settings: settings, registry: registry)
+        return registry
+    }
+
+    /// What the tool definitions of `specs` (MCP tools of `tools`) cost in tokens, as `PromptEstimate.toolsTokens(specs:)`
+    /// counts them. Each spec is encoded once per registry build, not at every reply start.
+    func mcpToolsTokens(_ specs: [ToolSpec]) -> Int {
+        let registry = tools
+        let sizes: [String: Int]
+        if let known = toolsCache?.mcpSpecChars {
+            sizes = known
+        } else {
+            sizes = Dictionary(registry.specs.filter { $0.group == .mcp }.map { ($0.name, PromptEstimate.specChars($0)) },
+                               uniquingKeysWith: { first, _ in first })
+            toolsCache?.mcpSpecChars = sizes
+        }
+        return PromptEstimate.toolsTokens(specChars: specs.map { sizes[$0.name] ?? PromptEstimate.specChars($0) })
+    }
+    /// The MCP servers: their settings file and the manager that runs them. Nothing starts at launch.
+    @ObservationIgnored let mcpStore: MCPStore
+    @ObservationIgnored public let mcp: MCPServerManager
+    /// Where MCP secrets (tokens, API keys) live: the Keychain, or a memory store in tests.
+    @ObservationIgnored let secrets: any SecretStore
+    /// The Settings window's copy of the MCP settings. Edits change it at once and reach `mcp.json` and the manager
+    /// behind (`updateMCP`).
+    public private(set) var mcpSettings = MCPSettings()
+    /// Set when writing `mcp.json` failed; Settings shows it.
+    public private(set) var mcpSaveError: String?
+    /// How long after the last MCP edit the file is written and the manager told.
+    @ObservationIgnored var mcpDebounceDelay: Duration = .milliseconds(300)
+    @ObservationIgnored private var pendingMCP: MCPSettings?
+    @ObservationIgnored private var mcpDebounce: Task<Void, Never>?
+    @ObservationIgnored private var mcpChain: Task<Void, Never>?
+    /// Reads `mcp.json` once at creation. Edits made before it lands wait in `mcpQueuedEdits` and are replayed on top of
+    /// the stored settings, so an early edit never overwrites the saved servers with an empty list.
+    @ObservationIgnored private var mcpLoad: Task<Void, Never>?
+    @ObservationIgnored private var mcpLoaded = false
+    @ObservationIgnored private var mcpQueuedEdits: [(inout MCPSettings) -> Void] = []
+    /// The browser the web tools share. It makes no WebKit object until a web tool runs.
+    @ObservationIgnored let browseSession: BrowseSession
+    /// The search engine and data store the web tools read, kept current from `permissionSettings`.
+    @ObservationIgnored private let browseSettings: BrowseSettingsBox
+    /// The page snapshots on disk (`Snapshots/<chatID>/`).
+    @ObservationIgnored let snapshotStore: SnapshotStore
+    /// Where `Work/<chatID>` lives (tests point it at a temp folder).
+    @ObservationIgnored let dataDirectory: URL
+    /// The home folder the tools' deny-list is relative to.
+    @ObservationIgnored let toolHome: URL
+    /// How the loaded model writes tool calls, and its context length; set by each load.
+    @ObservationIgnored private(set) var loadedToolFormat: ToolFormat = .generic
+    @ObservationIgnored private(set) var loadedContextLength = 0
+    /// Whether the loaded model's generation prompt already opens a `<think>` block (its load result).
+    @ObservationIgnored private(set) var loadedOpensThinking = false
+    /// Whether the loaded model can see images (its load result). False until a load says so; every image goes as text then.
+    @ObservationIgnored private(set) var loadedCanSeeImages = false
+    /// The images the chats attached (`Attachments/<chatID>/`).
+    @ObservationIgnored let attachmentStore: AttachmentStore
+    /// Loads the pictures in answers; tests replace it before a chat is made.
+    @ObservationIgnored var answerImageLoader: any AnswerImageFetching
+    /// Projector downloads running or failed, by model id.
+    public private(set) var projectorStates: [String: ProjectorFetchState] = [:]
+    @ObservationIgnored private var projectorTasks: [String: Task<Void, Never>] = [:]
+    /// Which download is the current one per model; a finished or cancelled older task must not touch the newer one's state.
+    @ObservationIgnored private var projectorTokens: [String: UUID] = [:]
+    /// How a projector is fetched. Replaced in tests; never touches the network there.
+    @ObservationIgnored var projectorFetcher: ProjectorFetcher
+    @ObservationIgnored let projectorsDirectory: URL
+
+    public convenience init(engine: EngineClient, catalog: ModelCatalog, chats: ChatStore, settings: SettingsStore,
+                            budget: MemoryBudget, budgetProvider: (@MainActor () -> MemoryBudget)? = nil,
+                            permissions: PermissionsStore? = nil, tools: ToolRegistry? = nil,
+                            dataDirectory: URL? = nil, toolHome: URL? = nil, projectorsDirectory: URL? = nil,
+                            secrets: (any SecretStore)? = nil, serveStore: ServeStore? = nil,
+                            serveSecrets: (any SecretStore)? = nil) {
+        self.init(engine: engine, catalog: catalog, chatsLoader: { chats }, settings: settings, budget: budget,
+                  budgetProvider: budgetProvider, permissions: permissions, tools: tools, dataDirectory: dataDirectory,
+                  toolHome: toolHome, projectorsDirectory: projectorsDirectory, secrets: secrets, serveStore: serveStore,
+                  serveSecrets: serveSecrets)
+        chatStore = chats
+    }
+
+    /// The chat store is built on first use, off the main thread (its init reads every saved chat), so the window opens without it.
+    public init(engine: EngineClient, catalog: ModelCatalog, chatsLoader: @escaping @Sendable () -> ChatStore,
+                settings: SettingsStore, budget: MemoryBudget, budgetProvider: (@MainActor () -> MemoryBudget)? = nil,
+                permissions: PermissionsStore? = nil, tools: ToolRegistry? = nil,
+                dataDirectory: URL? = nil, toolHome: URL? = nil, projectorsDirectory: URL? = nil,
+                secrets: (any SecretStore)? = nil, serveStore: ServeStore? = nil,
+                serveSecrets: (any SecretStore)? = nil) {
+        self.engine = engine
+        let projectors = projectorsDirectory ?? (dataDirectory.map { $0.appendingPathComponent("Projectors", isDirectory: true) }
+            ?? BismuthPaths.projectorsDirectory())
+        self.projectorsDirectory = projectors
+        // The directory is created by the download itself, never before.
+        projectorFetcher = { known, model, progress in
+            try await ProjectorDownload(directory: projectors).start(known, for: model, progress: progress)
+        }
+        self.permissions = permissions ?? PermissionsStore(file: BismuthPaths.permissionsFile())
+        let defaults = PermissionSettings.defaults(home: toolHome ?? FileManager.default.homeDirectoryForCurrentUser)
+        self.permissionSettings = defaults
+        let box = BrowseSettingsBox(defaults)
+        browseSettings = box
+        let session = BrowseSession { onRelease in
+            let browser = HiddenBrowser(dataStoreID: box.dataStoreID)
+            browser.onRelease = onRelease
+            return browser
+        }
+        browseSession = session
+        let data = dataDirectory ?? BismuthPaths.dataDirectory()
+        self.dataDirectory = data
+        let snapshots = SnapshotStore(root: BismuthPaths.snapshotsDirectory(
+            chatID: UUID(), environment: ["BISMUTH_DATA_DIR": data.path]).deletingLastPathComponent())
+        snapshotStore = snapshots
+        builtinTools = tools ?? .standard(browse: session, engine: { box.searchEngine }, snapshots: snapshots)
+        attachmentStore = AttachmentStore(root: BismuthPaths.attachmentsDirectory(
+            chatID: UUID(), environment: ["BISMUTH_DATA_DIR": data.path]).deletingLastPathComponent())
+        let home = toolHome ?? FileManager.default.homeDirectoryForCurrentUser
+        self.toolHome = home
+        answerImageLoader = AnswerImageLoader(store: attachmentStore, home: home, dataDirectory: data)
+        mcpStore = MCPStore(file: BismuthPaths.mcpFile(environment: ["BISMUTH_DATA_DIR": data.path]))
+        let secretStore = secrets ?? KeychainSecretStore()
+        self.secrets = secretStore
+        self.serveStore = serveStore ?? ServeStore(file: BismuthPaths.serveFile(environment: ["BISMUTH_DATA_DIR": data.path]))
+        self.serveSecrets = serveSecrets ?? KeychainSecretStore(service: "Bismuth Serve")
+        mcp = MCPServerManager(settings: MCPSettings(), secrets: secretStore, dataDirectory: data, home: home,
+                               scopes: defaults.scopes)
+        self.catalog = catalog
+        self.chatsLoader = chatsLoader
+        self.settings = settings
+        self.budget = budget
+        self.budgetProvider = budgetProvider
+        current = ChatSession(app: self)
+        session.onWait = { [weak self] chatID in
+            Task { @MainActor in self?.sessionFor(chatID)?.browserWaiting(true) }
+        }
+        session.onGranted = { [weak self] chatID in
+            Task { @MainActor in self?.sessionFor(chatID)?.browserWaiting(false) }
+        }
+        mcpLoad = Task { [weak self] in await self?.loadMCPSettings() }
+        serveLoad = Task { [weak self] in await self?.loadServeSettings() }
+        clearBrowserData = { [weak self] in
+            guard let self else { return }
+            // The browser lets go of its store first; then the store's data goes.
+            let id = await MainActor.run { () -> UUID in
+                self.browseSession.release()
+                return self.permissionSettings.browserDataStoreID
+            }
+            try await HiddenBrowser.clearData(dataStoreID: id)
+        }
+    }
+
+    // MARK: - Launch
+
+    /// Lists chats and models, then reloads the last model when it is still there, online and fits.
+    public func start() async {
+        appearance.glass = await settings.glass && AppearanceStyle.glassEnabledAtLaunch
+        await reloadPermissions()
+        // The saved servers, with their cached tool lists. No server is started.
+        await mcpLoad?.value
+        mcp.load(mcpSettings, scopes: permissionSettings.scopes)
+        await refreshChatList()
+        sweepLeftovers()
+        await refreshModels()
+        // Before the model reload below, which can take a while: the terminal should not wait for it.
+        startControlServer()
+        await serveLoad?.value
+        if serveSettings.enabled { scheduleServeReconcile() }
+        await serveChain?.value
+        guard let last = await settings.lastModelID, let model = models.first(where: { $0.id == last }),
+              row(for: model).badge == .fits else { return }
+        await select(model: model)
+    }
+
+    /// Launch housekeeping, off the main thread: partial projector downloads, and attachment folders of chats that were
+    /// never saved (an image pasted into a chat that was then dropped).
+    func sweepLeftovers() {
+        let projectors = projectorsDirectory
+        Task.detached(priority: .utility) { ProjectorDownload.removeLeftovers(in: projectors) }
+        // Image folders of API requests that a crash left behind. Only old ones: another Bismuth may be serving.
+        let serveImages = FileManager.default.temporaryDirectory.appendingPathComponent("bismuth-serve", isDirectory: true)
+        Task.detached(priority: .utility) { AppModel.sweepServeImages(root: serveImages) }
+        Task { await sweepOrphanAttachments() }
+    }
+
+    /// Deletes `Attachments/<id>` folders whose id is neither a saved chat nor a chat that is open or still being written.
+    /// A folder changed since the sweep began, or within the last `recentWindow`, is a draft in use and stays.
+    func sweepOrphanAttachments(recentWindow: TimeInterval = 60) async {
+        let started = Date()
+        let attachments = attachmentStore
+        let store = await store()
+        // A folder that can't be listed must not read as "no saved chats": that would delete every chat's images.
+        guard let saved = await store.fileIDs() else { return }
+        let folders = await Task.detached(priority: .utility) { attachments.chatIDs() }.value
+        // Decided on the main actor, after the awaits: a chat opened meanwhile is kept.
+        var keep = saved.union(writers.keys).union(queuedRecords.keys).union(departing.keys)
+        if let current { keep.insert(current.id) }
+        let recent = started.addingTimeInterval(-recentWindow)
+        let orphans = folders.filter { id in
+            guard !keep.contains(id) else { return false }
+            guard let changed = attachments.modificationDate(chatID: id) else { return true }
+            return changed < recent
+        }
+        guard !orphans.isEmpty else { return }
+        await Task.detached(priority: .utility) { for id in orphans { try? attachments.deleteAll(chatID: id) } }.value
+    }
+
+    /// A chat that was never saved (no message sent) leaves nothing behind: its attachment folder goes.
+    private func discardIfUnsaved(_ session: ChatSession?) {
+        guard let session, !session.isGenerating,
+              !session.log.blocks.contains(where: { if case .user = $0 { true } else { false } }) else { return }
+        let attachments = attachmentStore
+        let id = session.id
+        Task.detached(priority: .utility) { try? attachments.deleteAll(chatID: id) }
+    }
+
+    /// Stops the helper (app quit).
+    /// Quit: every running reply is asked to stop and given about 2.5 s to end (partial text kept). If the helper does not answer
+    /// (hung in a decode or a load), it is stopped, which ends the replies. Then every save is written (chats and settings).
+    /// Idempotent: the first call starts the one shutdown, later calls (a ⌘Q during a close, the terminal's `quit`) await it.
+    public func shutdown() async {
+        isShuttingDown = true
+        if shutdownTask == nil {
+            shutdownTask = Task { @MainActor [self] in await runShutdown() }
+        }
+        await shutdownTask?.value
+    }
+
+    private func runShutdown() async {
+        shutdownRuns += 1
+        // Chats stop first: an API turn that ends must not hand the engine to a chat that is still waiting.
+        let running = ([current].compactMap { $0 } + Array(departing.values)).filter(\.isGenerating)
+        for session in running { session.stop() }
+        let serving = serveHost
+        stopServing()
+        await serving?.waitUntilIdle(within: .milliseconds(1000))
+        if await !waitForReplies(within: .milliseconds(2500)) {
+            for session in running { persist(session) }   // the partial text is queued before the helper is cut off
+            await engine.stop()
+            _ = await waitForReplies(within: .milliseconds(1000))
+        }
+        await flushSaves()
+        controlServer?.stop()
+        controlServer = nil
+        browseSession.release()
+        await mcp.stopAll()
+        await engine.stop()
+    }
+
+    /// Opens the private socket the `bismuth` terminal command attaches to. Another Bismuth on this data directory
+    /// keeps it; this one then runs without a terminal server.
+    private func startControlServer() {
+        guard controlServerEnabled, controlServer == nil else { return }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dataDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dataDirectory.path)
+        let path = RemoteSocketPath.url(dataDirectory: dataDirectory, temporaryDirectory: fm.temporaryDirectory)
+        let server = ControlServer(app: self, path: path, onQuit: { [weak self] in
+            if let quit = self?.onQuit { quit() } else { exit(0) }
+        })
+        do {
+            try server.start()
+            controlServer = server
+        } catch SocketServer.StartError.alreadyServed {
+            Self.log.error("terminal server: another Bismuth serves this data directory")
+        } catch {
+            Self.log.error("terminal server did not start")
+        }
+    }
+
+    /// True when no reply is running any more, false when `limit` passed first.
+    private func waitForReplies(within limit: Duration) async -> Bool {
+        let deadline = ContinuousClock.now + limit
+        while activeReplies > 0 {
+            if ContinuousClock.now >= deadline { return false }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return true
+    }
+
+    // MARK: - Models
+
+    public func refreshModels() async {
+        let catalog = catalog
+        let found = await Task.detached(priority: .utility) { catalog.scan() }.value
+        for model in found where settingsCache[model.id] == nil {
+            settingsCache[model.id] = await settings.settings(for: model.id, info: model.info)
+        }
+        models = found
+    }
+
+    private func store() async -> ChatStore {
+        if let chatStore { return chatStore }
+        let loader = chatsLoader
+        let built = await Task.detached(priority: .utility) { loader() }.value
+        if let chatStore { return chatStore }
+        chatStore = built
+        return built
+    }
+
+    public var currentModel: ModelEntry? { selectedModelID.flatMap { id in models.first { $0.id == id } } }
+
+    public func modelSettings(for model: ModelEntry) -> ModelSettings {
+        settingsCache[model.id] ?? ModelSettings.defaults(for: model.info)
+    }
+
+    /// The selected model's settings, nil with no model.
+    public var currentSettings: ModelSettings? { currentModel.map(modelSettings(for:)) }
+
+    /// Changes a model's settings now (the cache the badges and the next reply read) and writes them behind: about 500 ms after the
+    /// last change, and at once on `flushSaves` (quit).
+    public func updateSettings(_ new: ModelSettings, for model: ModelEntry) {
+        settingsCache[model.id] = new
+        dirtySettings[model.id] = new
+        settingsDebounce?.cancel()
+        let delay = settingsDebounceDelay
+        settingsDebounce = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            self?.enqueueSettingsWrite()
+        }
+    }
+
+    /// Applies the saved Glass setting before `start()` has read the settings file, so the first frame is right.
+    public func adoptSavedGlass(_ on: Bool) { appearance.glass = on && AppearanceStyle.glassEnabledAtLaunch }
+
+    /// Turns the Glass setting on or off: the look changes at once and the choice is saved behind, in order with the model
+    /// settings writes.
+    func setGlass(_ on: Bool) {
+        appearance.glass = on && AppearanceStyle.glassEnabledAtLaunch
+        let previous = persistChain
+        let store = settings
+        persistChain = Task { [weak self] in
+            await previous?.value
+            do { try await store.setGlass(on) } catch {
+                Self.log.error("glass setting save failed")
+                await MainActor.run { self?.settingsSaveError = error.localizedDescription }
+            }
+        }
+    }
+
+    /// Chains one write of whatever is dirty after the previous write, so writes stay in order.
+    private func enqueueSettingsWrite() {
+        let previous = persistChain
+        persistChain = Task { [weak self] in
+            await previous?.value
+            await self?.writeDirtySettings()
+        }
+    }
+
+    private func writeDirtySettings() async {
+        let batch = dirtySettings
+        dirtySettings = [:]
+        guard !batch.isEmpty else { return }
+        let store = settings
+        var failure: String?
+        for (id, value) in batch {
+            do { try await store.update(value, for: id) } catch { failure = error.localizedDescription }
+        }
+        if let failure {
+            Self.log.error("settings save failed")
+            // Keep what could not be written so the next flush tries again.
+            for (id, value) in batch where dirtySettings[id] == nil { dirtySettings[id] = value }
+            settingsSaveError = failure
+        } else {
+            settingsSaveError = nil
+        }
+    }
+
+    public func verdict(for model: ModelEntry) -> FitVerdict? {
+        guard let info = model.info, model.unavailableReason == nil else { return nil }
+        let s = modelSettings(for: model)
+        return FitEstimator.verdict(FitEstimator.estimate(info, contextLength: s.contextLength, kvCache: s.kvCache), budget: budget)
+    }
+
+    /// The memory this model needs at its settings, nil with no GGUF info.
+    public func estimate(for model: ModelEntry) -> MemoryEstimate? {
+        guard let info = model.info else { return nil }
+        let s = modelSettings(for: model)
+        return FitEstimator.estimate(info, contextLength: s.contextLength, kvCache: s.kvCache)
+    }
+
+    /// Why a model cannot be chosen or used right now, nil when it can: offline, or a part of a split model is missing.
+    func unavailableReason(_ model: ModelEntry) -> String? {
+        if model.isOffline { return Self.offlineReason }
+        return model.unavailableReason
+    }
+
+    public func row(for model: ModelEntry) -> ModelRow {
+        if let reason = unavailableReason(model) { return ModelRow(badge: .offline, disabledReason: reason) }
+        switch verdict(for: model) {
+        case nil: return ModelRow()
+        case .fits?: return ModelRow(badge: .fits)
+        case .fitsIfLimitRaised(let mb)?: return ModelRow(badge: .needsLimit, requiredMB: mb)
+        case .tooBig?: return ModelRow(badge: .tooBig, disabledReason: Self.tooBigReason)
+        }
+    }
+
+    /// Reads the system's limits again, after the user raised the GPU limit.
+    public func recheckBudget() {
+        if let budgetProvider { budget = budgetProvider() }
+    }
+
+    var canRecheckBudget: Bool { budgetProvider != nil }
+
+    /// A tap on a picker row: a model that needs the limit raised opens the sheet; one that cannot run does nothing.
+    public func choose(_ model: ModelEntry) async {
+        let row = row(for: model)
+        guard row.disabledReason == nil else { return }
+        pickerOpen = false
+        if let mb = row.requiredMB {
+            limitPrompt = LimitPrompt(model: model, requiredMB: mb)
+            return
+        }
+        await select(model: model)
+    }
+
+    /// Unloads what is loaded and loads `model` with its settings. The chat stays; the next reply uses this model.
+    /// A reply that is generating is stopped first, its partial text kept. An offline or too-big model is refused.
+    public func select(model: ModelEntry) async {
+        guard row(for: model).disabledReason == nil else { return }
+        selectedModelID = model.id
+        // Already loaded with the settings it would load with now, and nothing pending: nothing to do (and a reply that is
+        // generating keeps going). Changed context length or KV cache reload it.
+        if await isCurrentlyLoaded(model) { return }
+        await current?.stopAndWait()
+        // The window's load waits for the engine turn, so it never cuts off an API request that is generating or loading.
+        // (Not inside runLoad/ensureLoaded: a chat run already holds the turn there.) The chat was stopped above, so it holds none.
+        // A pick still waiting for the turn is superseded by this one: it leaves the line (its take returns false). One that
+        // already holds the turn is loading and is left alone.
+        if let older = pendingPick, turnLine.waiting.contains(where: { $0.id == older }) { turnLine.withdraw(older) }
+        let holder = EngineTurnLine.Holder(id: UUID(), label: "Chat", isChat: true)
+        pendingPick = holder.id
+        let got = await turnLine.take(holder, atFront: true)
+        if pendingPick == holder.id { pendingPick = nil }
+        guard got else { return }
+        defer { turnLine.release(holder.id) }
+        // The wait can be long: a quit may have started (no load while the app exits), a newer pick may have superseded this
+        // one, and an API load may have loaded it already.
+        guard !isShuttingDown else { return }
+        guard selectedModelID == model.id else { return }
+        if await isCurrentlyLoaded(model) { return }
+        _ = await runLoad(model, notify: current, remember: true)
+    }
+
+    /// The client a window model pick waits behind (its request holds the engine); nil when no pick waits. The top bar shows
+    /// `Waiting for <client>…`.
+    public var pickWaitingFor: String? {
+        guard let id = pendingPick, turnLine.waiting.contains(where: { $0.id == id }),
+              let holder = turnLine.current, !holder.isChat else { return nil }
+        return holder.label
+    }
+
+    private func isCurrentlyLoaded(_ model: ModelEntry) async -> Bool {
+        if loadedModelID == model.id { await adoptLoadedModel(model.id) }
+        guard loadedModelID == model.id, loadState == .idle, !draining, queuedLoad == nil else { return false }
+        return loadedParams == (await loadParams(for: model))
+    }
+
+    /// The model must be loaded before a reply: waits out a load in progress, then reloads the selected model after a crash or a
+    /// failed load. Nil on success, else the message.
+    func ensureLoaded(_ model: ModelEntry, notify: ChatSession?) async -> String? {
+        while true {
+            while draining || queuedLoad != nil {
+                await withCheckedContinuation { idleWaiters.append($0) }
+            }
+            let target = currentModel ?? model
+            if loadedModelID == target.id {
+                let ready = await engine.state == .ready
+                // A selection may have started during that await: decide again against the latest one.
+                if draining || queuedLoad != nil || (currentModel ?? model).id != target.id { continue }
+                if ready {
+                    await adoptLoadedModel(target.id)
+                    return nil
+                }
+            }
+            return await runLoad(target, notify: notify, remember: true)
+        }
+    }
+
+    /// The params `model.load` is sent with: the model's settings.
+    func loadParams(for model: ModelEntry) async -> LoadParams {
+        let s = modelSettings(for: model)
+        return LoadParams(path: model.fileURL.path, contextLength: s.contextLength, kvCache: s.kvCache, gpuLayers: -1,
+                          projectorPath: model.projectorURL?.path)
+    }
+
+    // MARK: - Image support
+
+    /// Downloads the projector of a model that can see but has none, then (when it is the current model) reloads it
+    /// with the projector, once any reply that is running has ended. Failure leaves `.failed`; a cancel clears the state.
+    public func getImageSupport(for model: ModelEntry) {
+        guard let known = model.knownVisionModel, projectorTasks[model.id] == nil else { return }
+        projectorStates[model.id] = .downloading(0)
+        let token = UUID()
+        projectorTokens[model.id] = token
+        let fetch = projectorFetcher
+        let id = model.id
+        let throttle = ProgressThrottle()
+        let report: @Sendable (Double) -> Void = { [weak self] fraction in
+            guard throttle.admit(fraction) else { return }
+            Task { @MainActor in
+                guard let self, case .downloading? = self.projectorStates[id] else { return }
+                self.projectorStates[id] = .downloading(fraction)
+            }
+        }
+        projectorTasks[id] = Task { [weak self] in
+            do {
+                _ = try await fetch(known, model, report)
+                try Task.checkCancellation()
+                await self?.projectorArrived(id, token: token)
+            } catch {
+                self?.projectorEnded(id, token: token, failed: !(error is CancellationError) && !Task.isCancelled)
+            }
+        }
+    }
+
+    /// Stops a running projector download (its partial file is removed by the download).
+    public func cancelImageSupport(for model: ModelEntry) {
+        projectorTasks[model.id]?.cancel()
+        projectorTasks[model.id] = nil
+        projectorTokens[model.id] = nil
+        projectorStates[model.id] = nil
+    }
+
+    private func projectorEnded(_ id: String, token: UUID, failed: Bool) {
+        guard projectorTokens[id] == token else { return }
+        projectorTokens[id] = nil
+        projectorTasks[id] = nil
+        if failed { projectorStates[id] = .failed } else if case .downloading? = projectorStates[id] { projectorStates[id] = nil }
+    }
+
+    private func projectorArrived(_ id: String, token: UUID) async {
+        await refreshModels()
+        guard projectorTokens[id] == token else { return }
+        projectorTokens[id] = nil
+        projectorTasks[id] = nil
+        projectorStates[id] = nil
+        guard selectedModelID == id, models.first(where: { $0.id == id })?.projectorURL != nil else { return }
+        while current?.isGenerating == true {
+            if Task.isCancelled { return }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        // The wait can last minutes: the user may have switched models meanwhile.
+        guard !Task.isCancelled, selectedModelID == id, let refreshed = models.first(where: { $0.id == id }),
+              refreshed.projectorURL != nil else { return }
+        await select(model: refreshed)
+    }
+
+    /// Whether the current model can see images: the loaded one by its load result (a projector that failed to load leaves
+    /// it text-only), otherwise by having a projector. False with no model chosen.
+    var currentModelCanSee: Bool? {
+        guard let model = currentModel else { return nil }
+        return loadedModelID == model.id ? loadedCanSeeImages : model.projectorURL != nil
+    }
+
+    /// The composer's line for an attached image: nil when the current model can see (or none is chosen). Names the first
+    /// model in the library that can see; with none, it ends after "them."
+    func imageNotice() -> String? {
+        guard currentModelCanSee == false else { return nil }
+        let base = "This model can't see images; it will get the text in them."
+        guard let other = models.first(where: { $0.projectorURL != nil && $0.id != selectedModelID && unavailableReason($0) == nil })
+        else { return base }
+        return base + " Switch to \(other.displayName) to show it the image."
+    }
+
+    private final class LoadRequest {
+        let model: ModelEntry
+        let notify: ChatSession?
+        /// A chat load keeps `lastModelID` and clears `loadedForClient`; a serve load does neither. A chat request that
+        /// shares a serve load turns this on.
+        var remember: Bool
+        let client: String?
+        var waiters: [CheckedContinuation<String?, Never>] = []
+        init(model: ModelEntry, notify: ChatSession?, remember: Bool, client: String?) {
+            self.model = model; self.notify = notify; self.remember = remember; self.client = client
+        }
+    }
+
+    /// Latest request wins: while a load runs, a newer request replaces any queued one (the dropped one makes no engine call and
+    /// answers nil), and the queue is re-read after every load.
+    func runLoad(_ model: ModelEntry, notify: ChatSession?, remember: Bool, client: String? = nil) async -> String? {
+        // The same model is already queued, or loading with nothing newer queued: share that load.
+        if let queued = queuedLoad, queued.model.id == model.id {
+            queued.remember = queued.remember || remember
+            return await withCheckedContinuation { queued.waiters.append($0) }
+        }
+        if queuedLoad == nil, let running = inFlightLoad, running.model.id == model.id {
+            running.remember = running.remember || remember
+            return await withCheckedContinuation { running.waiters.append($0) }
+        }
+        let request = LoadRequest(model: model, notify: notify, remember: remember, client: client)
+        if let dropped = queuedLoad {
+            for waiter in dropped.waiters { waiter.resume(returning: nil) }
+        }
+        queuedLoad = request
+        if !draining {
+            draining = true
+            Task { await self.drainLoads() }
+        }
+        return await withCheckedContinuation { request.waiters.append($0) }
+    }
+
+    private func drainLoads() async {
+        while let request = queuedLoad {
+            queuedLoad = nil
+            if isShuttingDown {   // no load once the app is quitting: it could respawn the helper
+                for waiter in request.waiters { waiter.resume(returning: "Bismuth is quitting.") }
+                continue
+            }
+            inFlightLoad = request
+            let result = await performLoad(request)
+            inFlightLoad = nil
+            for waiter in request.waiters { waiter.resume(returning: result) }
+        }
+        draining = false
+        let waiting = idleWaiters
+        idleWaiters = []
+        for waiter in waiting { waiter.resume() }
+    }
+
+    private func performLoad(_ request: LoadRequest) async -> String? {
+        guard !isShuttingDown else { return "Bismuth is quitting." }
+        let model = request.model, notify = request.notify
+        loadState = .loading(model.displayName)
+        loadHistory.append(model.id)
+        FrameMarkers.shared.mark(FrameMarker.loadStart)
+        defer { FrameMarkers.shared.mark(FrameMarker.loadEnd) }
+        do {
+            let wasReady = await engine.state == .ready
+            _ = try await engine.start()
+            if wasReady, loadedModelID != nil { try await engine.unload() }
+            loadedModelID = nil
+            loadedParams = nil
+            let params = await loadParams(for: model)
+            let result = try await engine.load(params)
+            loadedModelID = model.id
+            loadedParams = params
+            loadedToolFormat = result.toolFormat
+            loadedContextLength = result.contextLength
+            loadedCanSeeImages = result.canSeeImages
+            loadedOpensThinking = result.opensThinking
+            loadState = .idle
+            // A chat load (even one that joined a serve load) is the window's choice; a serve load keeps it.
+            if request.remember {
+                loadedForClient = nil
+                try? await settings.setLastModelID(model.id)
+            } else {
+                loadedForClient = model.id == selectedModelID ? nil : request.client
+            }
+            if result.chatTemplateFallback { notify?.noteTemplateFallback() }
+            return nil
+        } catch {
+            loadedModelID = nil
+            loadedParams = nil
+            loadedCanSeeImages = false
+            loadedOpensThinking = false
+            loadedForClient = nil
+            let message = "Couldn't load \(model.displayName): \(Self.describe(error))"
+            loadState = .failed(message)
+            Self.log.error("model load failed")
+            return message
+        }
+    }
+
+    /// The engine could not load the projector on the first image: the loaded model goes text-only until it is loaded again.
+    func projectorFailedToLoad() {
+        loadedCanSeeImages = false
+    }
+
+    /// The helper died: whatever was loaded is gone.
+    func engineDidStop() {
+        loadedCanSeeImages = false
+        loadedForClient = nil
+        loadedModelID = nil
+        loadedParams = nil
+        loadState = .idle
+    }
+
+    static func describe(_ error: any Error) -> String {
+        switch error as? EngineError {
+        case .crashed(let reason)?: reason.isEmpty ? "the engine stopped" : reason
+        case .rpc(let rpc)?: rpc.message
+        case .launchFailed(let message)?: message
+        case .restartLimit?: "the engine keeps stopping; Bismuth will try again in a few minutes"
+        default: "\(error)"
+        }
+    }
+
+    // MARK: - Autopilot
+
+    /// The dev hook (BISMUTH_AUTOPILOT_*): selects the model, starts a new chat, sends the prompt and waits for the reply to end and be
+    /// saved. True when the reply holds assistant text. Logs each step to stderr, never any content.
+    public func runAutopilot(_ config: AutopilotConfig) async -> Bool {
+        func step(_ text: String) { FileHandle.standardError.write(Data("autopilot: \(text)\n".utf8)) }
+        guard let model = config.pick(from: models) else { step("model not found"); return false }
+        step("selecting model")
+        await select(model: model)
+        guard loadedModelID == model.id else { step("model did not load"); return false }
+        newChat()
+        step("sending prompt")
+        guard let session = current else { return false }
+        session.send(config.prompt)
+        var pasteTask: Task<Void, Never>?
+        if let path = config.image {
+            pasteTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                let data = await Task.detached { try? Data(contentsOf: URL(fileURLWithPath: path)) }.value
+                guard let data else { step("image unreadable"); return }
+                let start = ContinuousClock.now
+                func elapsedMs() -> Int {
+                    let e = start.duration(to: .now).components
+                    return Int(e.seconds * 1000 + e.attoseconds / 1_000_000_000_000_000)
+                }
+                step("pasting image while \(session.isGenerating ? "streaming" : "idle")")
+                let composer = session.ui.composer
+                composer.attach(data: data, typeHint: "public.png", name: "Screenshot")
+                var chip = false
+                while composer.isBusy || composer.attachments.isEmpty {
+                    if !chip, composer.attachments.count == 1 { chip = true; step("chip added after \(elapsedMs()) ms, still generating: \(session.isGenerating)") }
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+                step("text read after \(elapsedMs()) ms, still generating: \(session.isGenerating)")
+            }
+        }
+        while session.isGenerating { try? await Task.sleep(for: .milliseconds(50)) }
+        await pasteTask?.value
+        await flushSaves()
+        let replied = session.log.blocks.contains { if case .assistantText(_, let text, _) = $0 { !text.isEmpty } else { false } }
+        step(replied ? "reply finished" : "no reply")
+        return replied
+    }
+
+    // MARK: - Chats
+
+    /// Reloads the sidebar's list. `chatsChanged` is false when only the search changed, not the saved chats.
+    public func refreshChatList(chatsChanged: Bool = true) async {
+        if chatsChanged { chatsRevision += 1 }
+        listGeneration += 1
+        let generation = listGeneration
+        let query = searchText
+        let store = await store()
+        let found = query.isEmpty ? await store.list() : await store.search(query)
+        let unreadable = await store.unreadableCount
+        if generation == listGeneration {
+            chatList = found
+            unreadableChatCount = unreadable
+        }
+    }
+
+    /// Every saved chat, newest first, whatever the sidebar's search shows (the terminal lists all of them).
+    func allChats() async -> [ChatSummary] { await store().list() }
+
+    /// A session that is replaced while its reply runs is stopped (kept, saved) and finishes in the background.
+    private func retire(_ session: ChatSession?) {
+        guard let session, session.isGenerating else { return }
+        session.stop()
+        departing[session.id] = session
+    }
+
+    /// A fresh chat; an open chat with nothing in it is reused. A reply still streaming in the old one is stopped (kept, saved).
+    public func newChat() {
+        if let current, current.log.blocks.isEmpty, !current.isGenerating { return }
+        retire(current)
+        discardIfUnsaved(current)
+        current = ChatSession(app: self)
+    }
+
+    public func open(_ id: UUID) async {
+        guard current?.id != id else { return }
+        // A save of this chat still being written must land before it is read back.
+        await writers[id]?.value
+        if let session = departing[id] {
+            // Still finishing its reply: reopening it picks up the live session, not the older file.
+            retire(current)
+            discardIfUnsaved(current)
+            departing[id] = nil
+            current = session
+            return
+        }
+        guard let record = try? await store().load(id) else { return }
+        retire(current)
+        discardIfUnsaved(current)
+        current = ChatSession(record: record, app: self)
+    }
+
+    /// Deletes a chat for good: its reply (if one is running) is stopped and waited for first, and nothing saves it afterwards.
+    public func delete(_ id: UUID) async {
+        discarded.insert(id)
+        queuedRecords[id] = nil
+        var running: ChatSession?
+        if current?.id == id {
+            running = current
+            current = ChatSession(app: self)
+        } else {
+            running = departing[id]
+        }
+        await running?.stopAndWait()
+        departing[id] = nil
+        await writers[id]?.value
+        do { try await store().delete(id) } catch { Self.log.error("chat delete failed") }
+        let snapshots = snapshotStore
+        let attachments = attachmentStore
+        let work = BismuthPaths.workDirectory(chatID: id, environment: ["BISMUTH_DATA_DIR": dataDirectory.path])
+        await Task.detached {
+            snapshots.deleteAll(chatID: id)
+            try? attachments.deleteAll(chatID: id)
+            try? FileManager.default.removeItem(at: work)
+        }.value
+        saveFailedChatIDs.remove(id)
+        await refreshChatList()
+    }
+
+    /// The context length images are measured against: the loaded model's, else the chosen model's setting (0 with no model).
+    var imageContextLength: Int {
+        loadedContextLength > 0 ? loadedContextLength : (currentSettings?.contextLength ?? 0)
+    }
+
+    /// Whether the network scope is on (the composer fetches a dropped image URL only then).
+    func networkAllowed() async -> Bool { await currentPermissions().scopes.network }
+
+    /// Writes a page snapshot off the main actor and returns its file name (nil when it could not be written).
+    func saveSnapshot(_ jpeg: Data, chatID: UUID, blockID: String) async -> String? {
+        let store = snapshotStore
+        return await Task.detached { try? store.save(jpeg, chatID: chatID, blockID: blockID) }.value
+    }
+
+    // MARK: - Sessions
+
+    func replyStarted() {
+        activeReplies += 1
+        sleepGuard.runStarted()
+    }
+
+    func replyEnded(_ id: UUID) {
+        activeReplies -= 1
+        sleepGuard.runEnded()
+        departing[id] = nil
+    }
+
+    /// Saves a chat: the snapshot is taken now, encoded and written by the store off the main actor. Saves of one chat are written
+    /// in order, and only the newest waiting snapshot is written (a burst coalesces). Called on send, about every 2 s during a
+    /// reply, and when a reply ends; never per token.
+    func persist(_ session: ChatSession) {
+        guard !discarded.contains(session.id),
+              session.log.blocks.contains(where: { if case .user = $0 { true } else { false } }) else { return }
+        var record = ChatRecord(id: session.id, createdAt: session.createdAt, updatedAt: Date(),
+                                modelID: session.lastReplyModelID, blocks: session.log.blocks.map(StoredBlock.init))
+        record.permissionLevel = session.permissionLevel
+        // A chat that never had a card writes none, so older builds see the same file as before.
+        record.taskCard = session.cardState.history.isEmpty ? nil : session.cardState
+        queuedRecords[session.id] = record
+        guard writers[session.id] == nil else { return }
+        let id = session.id
+        writers[id] = Task { [weak self] in
+            await self?.drainWrites(for: id)
+        }
+    }
+
+    private func drainWrites(for id: UUID) async {
+        while let record = queuedRecords.removeValue(forKey: id) {
+            guard !discarded.contains(id) else { break }
+            let store = await store()
+            do {
+                try await store.save(record)
+                noteSaved(id)
+            } catch {
+                noteSaveFailed(id, error)
+            }
+        }
+        writers[id] = nil
+        await refreshChatList()
+    }
+
+    private func noteSaved(_ id: UUID) {
+        saveFailedChatIDs.remove(id)
+        sessionFor(id)?.saveSucceeded()
+    }
+
+    func noteSaveFailed(_ id: UUID, _ error: any Error) {
+        Self.log.error("chat save failed")
+        saveFailedChatIDs.insert(id)
+        sessionFor(id)?.saveFailed(reason: error.localizedDescription)
+    }
+
+    /// The open chat, or a replaced one still finishing its reply.
+    func sessionFor(_ id: UUID) -> ChatSession? {
+        current?.id == id ? current : departing[id]
+    }
+
+    /// Waits for every save started so far, chats and settings (tests, and quit).
+    public func flushSaves() async {
+        while let writer = writers.values.first { await writer.value }
+        settingsDebounce?.cancel()
+        settingsDebounce = nil
+        await flushPermissionWrites()
+        await flushMCP()
+        await flushServe()
+        enqueueSettingsWrite()
+        await persistChain?.value
+    }
+
+    // MARK: - Permissions
+
+    /// Takes the store's settings into the copy Settings shows (after writes settle).
+    public func reloadPermissions() async {
+        let edits = permissionEdits
+        await flushPermissionWrites()
+        let stored = await permissions.settings
+        // An edit made while the store was read, or one that could not be written, is newer than the store's copy.
+        if pendingPermissions == nil, permissionEdits == edits { permissionSettings = stored }
+    }
+
+    /// Changes the permission settings now (the copy Settings shows) and writes them behind: about 300 ms after the last
+    /// change, and at once when a reply reads them or on `flushSaves`.
+    public func updatePermissions(_ change: (inout PermissionSettings) -> Void) {
+        var next = permissionSettings
+        change(&next)
+        guard next != permissionSettings else { return }
+        permissionSettings = next
+        permissionEdits += 1
+        pendingPermissions = next
+        permissionsDebounce?.cancel()
+        let delay = permissionsDebounceDelay
+        permissionsDebounce = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await self?.flushPermissionWrites()
+        }
+    }
+
+    // MARK: - MCP settings
+
+    /// Changes the MCP settings now (the copy Settings shows) and writes them behind: about 300 ms after the last change,
+    /// and at once on `flushMCP` or `flushSaves`. After the write the manager applies them, which lists the tools of a
+    /// server that was added or switched on.
+    public func updateMCP(_ change: @escaping (inout MCPSettings) -> Void) {
+        var next = mcpSettings
+        change(&next)
+        guard next != mcpSettings else { return }
+        mcpSettings = next
+        guard mcpLoaded else {
+            mcpQueuedEdits.append(change)
+            return
+        }
+        scheduleMCPWrite(next)
+    }
+
+    private func scheduleMCPWrite(_ next: MCPSettings) {
+        pendingMCP = next
+        mcpDebounce?.cancel()
+        let delay = mcpDebounceDelay
+        mcpDebounce = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await self?.flushMCP()
+        }
+    }
+
+    private func loadMCPSettings() async {
+        let stored = await mcpStore.load()
+        var next = stored
+        for edit in mcpQueuedEdits { edit(&next) }
+        mcpQueuedEdits = []
+        mcpLoaded = true
+        mcpSettings = next
+        if next != stored { scheduleMCPWrite(next) }
+    }
+
+    /// Writes the MCP edit waiting, after any write already running, and hands it to the manager.
+    public func flushMCP() async {
+        await mcpLoad?.value
+        mcpDebounce?.cancel()
+        mcpDebounce = nil
+        let previous = mcpChain
+        let task = Task { [weak self] in
+            await previous?.value
+            await self?.writePendingMCP()
+        }
+        mcpChain = task
+        await task.value
+    }
+
+    private func writePendingMCP() async {
+        guard let batch = pendingMCP else { return }
+        pendingMCP = nil
+        do {
+            try await mcpStore.save(batch)
+            mcpSaveError = nil
+        } catch {
+            mcpSaveError = error.localizedDescription
+        }
+        // The manager follows the edit even when the file could not be written: Settings shows what runs.
+        mcp.apply(batch, scopes: permissionSettings.scopes)
+    }
+
+    /// What `addImportedMCPServers` did: the ids it added and, when a secret could not be stored, why a server was left out.
+    struct MCPImportResult {
+        var added: Set<UUID> = []
+        var failure: String?
+    }
+
+    /// Writes the secrets of servers the user confirmed, then adds them. A server whose id or name is already in the
+    /// settings is skipped (a retry after a partial failure adds nothing twice). A server whose secrets cannot all be
+    /// stored is not added, and its secrets are removed again.
+    @discardableResult
+    func addImportedMCPServers(_ servers: [MCPImportedServer]) -> MCPImportResult {
+        var result = MCPImportResult()
+        var ids = Set(mcpSettings.servers.map(\.id)), names = Set(mcpSettings.servers.map(\.name))
+        var added: [MCPServerConfig] = []
+        for server in servers {
+            let config = server.config
+            if ids.contains(config.id) || names.contains(config.name) { continue }
+            do {
+                for (account, value) in server.secrets { try secrets.set(value, for: account) }
+                added.append(config)
+                ids.insert(config.id)
+                names.insert(config.name)
+                result.added.insert(config.id)
+            } catch {
+                result.failure = "Couldn\u{2019}t store the secrets for \(config.name): \(error.localizedDescription)"
+                for account in server.secrets.keys { try? secrets.remove(account) }
+            }
+        }
+        if !added.isEmpty { updateMCP { $0.servers.append(contentsOf: added) } }
+        return result
+    }
+
+    /// Stops a server, then removes it with its Keychain items and state folder, and the rules kept for it. The stop
+    /// comes first so nothing the server or a listing does can bring the folder back. The folder is moved aside here and
+    /// deleted in the background; the settings edit itself only drops the entry.
+    func removeMCPServer(_ id: UUID) async {
+        guard let server = mcpSettings.servers.first(where: { $0.id == id }) else { return }
+        let name = server.name
+        await mcp.stopAndWait(id)
+        MCPSettings.discardState(of: server, secrets: secrets, dataDirectory: dataDirectory)
+        updateMCP { $0.removeServer(id: id) }
+        let key = PermissionSettings.serverRuleKey(name)
+        updatePermissions { settings in
+            for rule in settings.rules.keys where rule == key || rule.hasPrefix(key + "/") { settings.rules[rule] = nil }
+        }
+        await flushMCP()
+    }
+
+    /// The settings the next decision reads: edits still waiting are written first, and the copy Settings shows (which
+    /// includes any edit that could not be written) is what the decision uses.
+    func currentPermissions() async -> PermissionSettings {
+        await flushPermissionWrites()
+        return permissionSettings
+    }
+
+    /// Remembers "always allow" for a tool (a chat approval) and shows it in Settings.
+    func addAlwaysRule(for spec: ToolSpec) async { await addAlwaysRule(for: spec.ruleKey) }
+
+    /// The same by rule key (the tool's name, or `mcp:<server>/<tool>`).
+    func addAlwaysRule(for key: String) async {
+        updatePermissions { $0.rules[key] = .always }   // before any await, so a later edit starts from it
+        await flushPermissionWrites()
+    }
+
+    /// The built-in tools and the MCP tools the manager has switched on, in that order.
+    func buildTools() -> ToolRegistry {
+        let handles = mcp.tools()
+        guard !handles.isEmpty else { return builtinTools }
+        let reserved = Set(builtinTools.specs.map(\.name)).union([TaskUpdate.spec.name, Recall.spec.name, "find_tools"])
+        let mcpTools = MCPTool.tools(handles, reserved: reserved, manager: mcp, snapshots: snapshotStore,
+                                     canSeeImages: { [weak self] in await self?.loadedCanSeeImages ?? false })
+        return builtinTools.adding(mcpTools)
+    }
+
+    /// Writes the edit waiting, after any write already running, so writes stay in order.
+    private func flushPermissionWrites() async {
+        permissionsDebounce?.cancel()
+        permissionsDebounce = nil
+        let previous = permissionsChain
+        let task = Task { [weak self] in
+            await previous?.value
+            await self?.writePendingPermissions()
+        }
+        permissionsChain = task
+        await task.value
+    }
+
+    private func writePendingPermissions() async {
+        guard let batch = pendingPermissions else { return }
+        pendingPermissions = nil
+        do {
+            try await permissions.update(batch)
+            permissionsSaveError = nil
+        } catch {
+            Self.log.error("permissions save failed")
+            if pendingPermissions == nil { pendingPermissions = batch }
+            permissionsSaveError = error.localizedDescription
+        }
+    }
+
+    /// Runs the clear-browser-data closure the app provided and records how it went.
+    public func clearBrowsingData() async {
+        guard let clear = clearBrowserData else { return }
+        browserDataStatus = "Clearing\u{2026}"
+        do {
+            try await clear()
+            browserDataStatus = "Browsing data cleared."
+        } catch {
+            browserDataStatus = "Couldn\u{2019}t clear browsing data: \(error.localizedDescription)"
+        }
+    }
+
+    /// The folders the model scan looks in, shown when no model is found (home shown as `~`).
+    public var scannedFolderLabels: [String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return catalog.searchedFolders.map { url in
+            url.path.hasPrefix(home + "/") ? "~" + url.path.dropFirst(home.count) : url.path
+        }
+    }
+}
+
+/// The settings the web tools read from any thread: the search engine and the browser's data store. `AppModel` keeps it
+/// equal to `permissionSettings`, so a tool never hops to the main actor to read them.
+final class BrowseSettingsBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engine: SearchEngine
+    private var store: UUID
+
+    init(_ settings: PermissionSettings) {
+        engine = settings.searchEngine
+        store = settings.browserDataStoreID
+    }
+
+    var searchEngine: SearchEngine { lock.withLock { engine } }
+    var dataStoreID: UUID { lock.withLock { store } }
+
+    func update(from settings: PermissionSettings) {
+        lock.withLock {
+            engine = settings.searchEngine
+            store = settings.browserDataStoreID
+        }
+    }
+}
+
+
+/// Lets a download's progress through to the main actor only when it grew by 0.5% or 100 ms passed; the final value always.
+final class ProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastFraction = -1.0
+    private var lastTime: ContinuousClock.Instant?
+
+    func admit(_ fraction: Double, now: ContinuousClock.Instant = .now) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let final = fraction >= 1
+        if !final, let lastTime, fraction - lastFraction < 0.005, now - lastTime < .milliseconds(100) { return false }
+        lastFraction = fraction
+        lastTime = now
+        return true
+    }
+}

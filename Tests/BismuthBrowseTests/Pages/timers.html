@@ -1,0 +1,7 @@
+<!doctype html><html><head><title>Timers</title></head><body><script>
+window.frames_ = 0; window.timeouts_ = 0; window.done_ = false;
+var start = performance.now();
+function raf() { window.frames_++; if (performance.now() - start < 1000) requestAnimationFrame(raf); }
+function tick() { window.timeouts_++; if (performance.now() - start < 1000) setTimeout(tick, 0); else window.done_ = true; }
+requestAnimationFrame(raf); setTimeout(tick, 0);
+</script></body></html>

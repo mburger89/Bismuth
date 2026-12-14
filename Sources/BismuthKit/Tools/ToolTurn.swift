@@ -1,0 +1,280 @@
+import BismuthCore
+import Foundation
+
+/// What the user chose for a tool call that asked first.
+enum ToolApproval: Sendable {
+    case allowOnce, allowAlways, deny, stopped
+}
+
+/// State of one user turn's tool loop, and the loop's fixed strings and limits.
+struct ToolTurn {
+    /// Generate steps taken so far.
+    var steps = 0
+    /// True once a web tool ran in this turn: shell and other non-read-only calls then ask.
+    var tainted = false
+    /// True when web content (and not only MCP outside content) set `tainted`; it picks the wording of the ask reason.
+    var taintedByWeb = false
+    /// True once a files or shell tool result is in the history or was made this turn (R20).
+    var readLocalData = false
+    /// Unreadable tool calls so far.
+    var malformedCount = 0
+    /// True from a compaction until a step's calls finish: a second compaction before then means the step cannot fit.
+    var compactedSinceStep = false
+    /// True once a step's full context was answered by a compaction and a retry, until a step's calls finish.
+    var contextFullRetried = false
+    /// True once the run's first tool call has had its chance to seed the card's goal.
+    var goalSeeded = false
+
+    static func stepCapNotice(_ limit: Int) -> String {
+        "Stopped after \(limit) tool steps. Send a message to let it continue."
+    }
+
+    static let denied = "The user denied this tool call."
+
+    static func malformedNotice(_ reason: String) -> String {
+        "The model kept writing tool calls Bismuth couldn't read: \(reason)"
+    }
+}
+
+extension ChatSession {
+    /// True when the history holds a result from a tool in one of `groups`.
+    func historyHasResult(from groups: Set<ToolGroup>, app: AppModel) -> Bool {
+        let tools = app.tools
+        return log.blocks.contains { block in
+            guard case .tool(_, let record) = block, record.result != nil,
+                  [.done, .failed, .blocked].contains(record.status) else { return false }
+            // Names of MCP tools can change, so their records say where they came from.
+            if record.origin != nil { return groups.contains(.mcp) }
+            guard let group = tools.specs.first(where: { $0.name == record.call.name })?.group else { return false }
+            return groups.contains(group)
+        }
+    }
+
+    /// True when the history holds a result from an MCP server that sends outside content.
+    func historyHasOutsideMCPResult() -> Bool {
+        log.blocks.contains { block in
+            guard case .tool(_, let record) = block, record.result != nil, record.origin?.outsideContent == true,
+                  [.done, .failed, .blocked].contains(record.status) else { return false }
+            return true
+        }
+    }
+
+    /// Settles calls that will not run: they read as stopped or not run.
+    func settle(_ calls: [(blockID: String, call: ToolCall)], as status: ToolStatus) {
+        for (id, _) in calls {
+            log.updateTool(id) { record in
+                if record.status == .running || record.status == .awaitingApproval {
+                    record.status = status
+                    record.result = status == .stopped ? nil : "Not run."
+                }
+            }
+            markFinished(id)
+        }
+    }
+
+    /// Stamps the time a call settled; a call still waiting or running is left alone.
+    func markFinished(_ blockID: String) {
+        log.updateTool(blockID) { record in
+            switch record.status {
+            case .done, .failed, .blocked, .denied, .stopped, .notRun:
+                if record.finishedAt == nil { record.finishedAt = Date() }
+            case .awaitingApproval, .waitingForBrowser, .running:
+                break
+            }
+        }
+    }
+
+    /// Handles what one generate step produced: unreadable calls, then each call in order. Returns false when the turn
+    /// must end (Stop, a second unreadable call, or the step cap).
+    func runToolCalls(_ calls: [(blockID: String, call: ToolCall)], malformed: [String], turn: inout ToolTurn,
+                      app: AppModel) async -> Bool {
+        for reason in malformed {
+            turn.malformedCount += 1
+            if turn.malformedCount >= 2 {
+                settle(calls, as: .notRun)
+                log.appendNotice(.error, ToolTurn.malformedNotice(reason))
+                return false
+            }
+        }
+        if !turn.goalSeeded, let first = calls.first {
+            turn.goalSeeded = true
+            seedGoalFromRequest(after: first.blockID)
+        }
+        if !calls.isEmpty {
+            // The engine is free while calls wait for approval or run.
+            releaseEngineTurn(app)
+            claimPaused = true
+            for (index, entry) in calls.enumerated() {
+                let carryOn = await processCall(entry.blockID, entry.call, turn: &turn, app: app)
+                markFinished(entry.blockID)
+                if carryOn { continue }
+                settle(Array(calls[(index + 1)...]), as: .stopped)
+                return false
+            }
+        }
+        // A step finished: compacting is allowed again, and a full context gets its one retry back.
+        turn.compactedSinceStep = false
+        turn.contextFullRetried = false
+        app.persist(self)
+        // Read every step, so a change in Settings applies from the next step of a running turn. 0 is no limit.
+        let limit = await app.currentPermissions().maxToolSteps
+        if limit > 0, turn.steps >= limit {
+            log.appendNotice(.info, ToolTurn.stepCapNotice(limit))
+            return false
+        }
+        if claimPaused {
+            claimPaused = false
+            _ = await takeEngineTurn(app, atFront: true)
+        }
+        return !stopRequested
+    }
+
+    /// Decides, asks if needed and runs one call. Returns false when Stop ended the turn.
+    private func processCall(_ blockID: String, _ call: ToolCall, turn: inout ToolTurn, app: AppModel) async -> Bool {
+        if ChatTools.isChatTool(call.name) {
+            if stopRequested { settle([(blockID, call)], as: .stopped); return false }
+            return await runChatTool(blockID, call, app: app)
+        }
+        // The parser accepts any name in lookup mode: only what was sent or is a switched-on MCP tool of this run may run.
+        let reachable = currentOffer?.mode != .lookup || sentToolNames.contains(call.name) || currentOffer?.mcpNames.contains(call.name) == true
+        guard reachable, let tool = app.tools.tool(named: call.name) else {
+            finish(blockID, .failed, FindTools.unknownName(call.name, offer: currentOffer))
+            return !stopRequested
+        }
+        if stopRequested { settle([(blockID, call)], as: .stopped); return false }
+        if let origin = tool.spec.origin {
+            let stored = ToolOrigin(server: origin.server, tool: origin.tool, outsideContent: origin.outsideContent,
+                                    unsandboxed: origin.unsandboxed)
+            log.updateTool(blockID) { $0.origin = stored }
+        }
+        var settings = await app.currentPermissions()
+        let level = permissionLevel ?? settings.level
+        var local = false
+        if tool.spec.group == .web, let target = await tool.targetURL(for: call) {
+            local = await NetworkTarget.isLocal(target, resolve: call.name == "web_open")
+        }
+        switch PermissionPolicy.decide(tool.spec, settings: settings, level: level, tainted: turn.tainted,
+                                       readLocalData: turn.readLocalData, opensLocalAddress: local,
+                                       taintedByWeb: turn.taintedByWeb) {
+        case .deny(let reason):
+            finish(blockID, .denied, reason)
+            return true
+        case .ask(let reason):
+            log.updateTool(blockID) { $0.status = .awaitingApproval; $0.askReason = reason }
+            app.persist(self)
+            var waited = false
+            let choice = await withCheckedContinuation { (c: CheckedContinuation<ToolApproval, Never>) in
+                if stopRequested {
+                    c.resume(returning: .stopped)
+                } else {
+                    approvals[blockID] = c
+                    app.sleepGuard.approvalWaitStarted()
+                    waited = true
+                }
+            }
+            // Approve, deny and Stop all resume the continuation, so this is the one place a wait ends.
+            if waited { app.sleepGuard.approvalWaitEnded() }
+            switch choice {
+            case .stopped:
+                log.updateTool(blockID) { $0.status = .stopped }
+                return false
+            case .deny:
+                finish(blockID, .denied, ToolTurn.denied)
+                return true
+            case .allowAlways:
+                await app.addAlwaysRule(for: tool.spec)
+                if stopRequested { log.updateTool(blockID) { $0.status = .stopped; $0.result = nil }; return false }
+            case .allowOnce:
+                break
+            }
+            // The user may have changed a scope while the prompt was open: the run uses the current ones.
+            settings = await app.currentPermissions()
+        case .run:
+            break
+        }
+        return await run(tool, blockID, call, settings: settings, turn: &turn, app: app)
+    }
+
+    /// The note for a read of a file this session already read, unchanged since: after a read that returned the whole file,
+    /// any range; otherwise the same range. "" when it is new, the file changed, or the earlier read is no longer in the chat.
+    /// Remembers this read for the next one.
+    func repeatReadNote(_ probe: (key: RepeatRead.Key, stamp: RepeatRead.Stamp), blockID: String, result: String) -> String {
+        defer {
+            fileReads[probe.key] = (blockID, probe.stamp)
+            if RepeatRead.isWholeFile(result: result, offset: probe.key.offset) {
+                wholeFileReads[probe.key.path] = (blockID, probe.stamp)
+            }
+        }
+        for earlier in [wholeFileReads[probe.key.path], fileReads[probe.key]].compactMap({ $0 }) where earlier.stamp == probe.stamp {
+            if let step = doneReadStep(earlier.blockID) { return RepeatRead.note(step: step) + "\n" }
+        }
+        return ""
+    }
+
+    /// The step number of a finished `read_file` block still in the chat.
+    private func doneReadStep(_ blockID: String) -> Int? {
+        var step = 0
+        for case .tool(let id, let record) in log.blocks {
+            step += 1
+            guard id == blockID else { continue }
+            return record.call.name == "read_file" && record.status == .done ? step : nil
+        }
+        return nil
+    }
+
+    private func finish(_ blockID: String, _ status: ToolStatus, _ result: String) {
+        log.updateTool(blockID) { $0.status = status; $0.result = result }
+        app?.persist(self)
+    }
+
+    /// Runs the tool off the main actor; a Stop cancels its task.
+    private func run(_ tool: any BismuthTool, _ blockID: String, _ call: ToolCall, settings: PermissionSettings,
+                     turn: inout ToolTurn, app: AppModel) async -> Bool {
+        // Stop may have landed during an await since the decision; nothing may start after it.
+        if stopRequested {
+            log.updateTool(blockID) { $0.status = .stopped; $0.result = nil }
+            return false
+        }
+        log.updateTool(blockID) { $0.status = .running }
+        let work = BismuthPaths.workDirectory(chatID: id, environment: ["BISMUTH_DATA_DIR": app.dataDirectory.path])
+        // The shell tool creates the folder on first use, inside its detached run.
+        let context = ToolContext(chatID: id, resultBudgetTokens: toolResultBudgetTokens(contextLength: app.loadedContextLength),
+                                  scopes: settings.scopes, home: app.toolHome, workDirectory: work,
+                                  dataDirectory: app.dataDirectory)
+        let task = Task.detached { try await tool.run(call, context: context) }
+        toolTask = task
+        runningToolBlockID = blockID
+        defer { toolTask = nil; runningToolBlockID = nil }
+        var stopped = false
+        do {
+            let out = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+            var text = out.text
+            if call.name == "read_file", !out.isError, out.blockedReason == nil, !stopRequested,
+               let probe = await Task.detached(operation: { RepeatRead.probe(call, context: context) }).value {
+                text = repeatReadNote(probe, blockID: blockID, result: out.text) + text
+            }
+            var snapshotFile: String?
+            if let image = out.imageForModel, !stopRequested {
+                snapshotFile = image.lastPathComponent
+            } else if let jpeg = out.snapshot, !stopRequested {
+                snapshotFile = await app.saveSnapshot(jpeg, chatID: id, blockID: blockID)
+            }
+            log.updateTool(blockID) { [text] record in
+                record.result = text
+                record.url = out.url
+                record.snapshotFile = snapshotFile
+                record.status = out.blockedReason != nil ? .blocked : (out.isError ? .failed : .done)
+            }
+        } catch is CancellationError {
+            stopped = true
+            log.updateTool(blockID) { $0.status = .stopped }
+        } catch {
+            log.updateTool(blockID) { $0.status = .failed; $0.result = "\(error.localizedDescription)" }
+        }
+        if !stopped, tool.spec.group == .web { turn.tainted = true; turn.taintedByWeb = true }
+        if !stopped, tool.spec.origin?.outsideContent == true { turn.tainted = true }
+        if !stopped, tool.spec.group != .web { turn.readLocalData = true }
+        app.persist(self)
+        return !stopped && !stopRequested
+    }
+}

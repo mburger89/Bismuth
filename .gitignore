@@ -1,0 +1,5 @@
+.build/
+build/
+Bench/results/perf-history.jsonl
+*.trace
+.DS_Store

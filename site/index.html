@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bismuth - private AI chat on your Mac</title>
+<meta name="description" content="Private AI chat that runs entirely on your Mac. Use any model you choose; nothing leaves the machine.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0E1015">
+<link rel="icon" href="assets/icon-64.png" type="image/png" sizes="64x64">
+<link rel="apple-touch-icon" href="assets/icon-256.png">
+<meta property="og:title" content="Bismuth - private AI chat on your Mac">
+<meta property="og:description" content="Runs entirely on your Mac. Any model you choose. Nothing leaves the machine.">
+<meta property="og:image" content="assets/icon-256.png">
+<style>
+:root{
+  --ground:#0E1015;--island:#151821;--island2:#1B1F2B;--rim:#2A2F3E;
+  --ink:#ECEEF4;--mute:#A4AABB;
+  --violet:#8B5CF6;--blue:#3B82F6;--teal:#2DD4BF;--gold:#E9B949;--rose:#E2557A;
+  --r:18px;--gap:14px;
+}
+*{box-sizing:border-box}
+html,body{overflow-x:hidden}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--ground);color:var(--ink);
+  font:16px/1.6 -apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",system-ui,sans-serif;
+  -webkit-font-smoothing:antialiased}
+a{color:var(--teal);text-underline-offset:3px}
+a:hover{color:#6FE8D8}
+:focus-visible{outline:2px solid var(--teal);outline-offset:3px;border-radius:6px}
+code{font:.9em ui-monospace,"SF Mono",Menlo,monospace;color:var(--gold)}
+.wrap{max-width:1120px;margin:0 auto;padding:var(--gap)}
+.island{background:var(--island);border:1px solid var(--rim);border-radius:var(--r);padding:28px}
+.grid{display:grid;gap:var(--gap)}
+.skip{position:absolute;left:-999px}.skip:focus{left:16px;top:16px;background:var(--island2);padding:8px 12px;z-index:9;border-radius:8px}
+
+/* top bar */
+.bar{display:flex;align-items:center;justify-content:space-between;padding:12px 20px;border-radius:var(--r)}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:.01em;color:var(--ink);text-decoration:none}
+.brand img{width:28px;height:28px;border-radius:7px}
+.bar nav a{color:var(--mute);text-decoration:none;font-size:14px;margin-left:20px}
+.bar nav a:hover{color:var(--ink)}
+
+/* hero */
+.hero{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--gap);margin-top:var(--gap)}
+.hero .lead{padding:44px 28px;position:relative;overflow:hidden}
+.hero img.icon{width:112px;height:112px;border-radius:26px;border:1px solid var(--rim);display:block}
+h1{font-size:clamp(44px,9vw,84px);line-height:1;margin:26px 0 0;letter-spacing:-.035em;font-weight:800}
+.promise{font-size:clamp(18px,2.6vw,24px);line-height:1.4;color:var(--mute);margin:18px 0 30px;max-width:30em}
+.promise b{color:var(--ink);font-weight:600}
+.cta{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+.btn{display:inline-flex;align-items:center;min-height:46px;padding:0 22px;border-radius:12px;font-weight:650;font-size:16px;text-decoration:none;font-family:inherit}
+.btn.primary{background:var(--island2);color:var(--mute);border:1px dashed #5B6275;cursor:not-allowed}
+.btn.secondary{color:var(--ink);border:1px solid var(--rim);background:transparent}
+.btn.secondary:hover{border-color:var(--teal);color:var(--teal)}
+.status{font-size:14px;color:var(--mute);margin:16px 0 0}
+.status i{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--gold);margin-right:8px;vertical-align:1px}
+.rail{display:flex;flex-direction:row;gap:0;border-radius:var(--r);overflow:hidden;border:1px solid var(--rim)}
+.rail span{flex:1;height:6px}
+
+/* shot */
+.shot{padding:14px;display:flex}
+.shot .slot{flex:1;min-height:300px;border:1px dashed #5B6275;border-radius:12px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;color:var(--mute);padding:20px}
+.shot .slot strong{color:var(--ink);font-size:18px;display:block;margin-bottom:6px}
+
+/* features */
+h2{font-size:clamp(26px,4.4vw,40px);line-height:1.1;letter-spacing:-.02em;margin:0 0 6px}
+.sec-sub{color:var(--mute);margin:0 0 18px;max-width:38em}
+.feats{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--gap)}
+.feat{background:var(--island);border:1px solid var(--rim);border-radius:var(--r);padding:24px;position:relative}
+.feat h3{margin:14px 0 6px;font-size:19px;letter-spacing:-.01em}
+.feat p{margin:0;color:var(--mute);font-size:15.5px}
+.feat .tick{display:block;width:34px;height:4px;border-radius:2px}
+.t-v{background:var(--violet)}.t-b{background:var(--blue)}.t-t{background:var(--teal)}.t-g{background:var(--gold)}.t-r{background:var(--rose)}
+.levels{display:flex;flex-wrap:wrap;gap:6px;margin-top:14px}
+.levels li{list-style:none;font-size:13px;padding:3px 10px;border-radius:999px;border:1px solid var(--rim);color:var(--ink);background:var(--island2)}
+.levels{padding:0}
+
+/* principle */
+.principle{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--gap)}
+.principle blockquote{margin:0;font-size:clamp(20px,3vw,28px);line-height:1.35;letter-spacing:-.01em}
+.principle blockquote em{font-style:normal;color:var(--gold)}
+
+footer{display:flex;flex-wrap:wrap;gap:10px 28px;justify-content:space-between;align-items:center;color:var(--mute);font-size:14px;padding:20px 24px;border-radius:var(--r)}
+footer a{color:var(--ink)}
+
+@media (min-width:760px){
+  .hero{grid-template-columns:minmax(0,1.05fr) minmax(0,1fr)}
+  .hero .lead{padding:56px 48px;grid-row:span 1}
+  .feats{grid-template-columns:repeat(6,minmax(0,1fr))}
+  .feat{grid-column:span 2}
+  .feat.wide{grid-column:span 3}
+  .principle{grid-template-columns:minmax(0,1.4fr) minmax(0,1fr)}
+  .bar{padding:14px 26px}
+}
+@media (prefers-reduced-motion:no-preference){
+  .feat,.btn{transition:border-color .2s,color .2s,transform .2s}
+  .feat:hover{border-color:#41485D;transform:translateY(-2px)}
+}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<a class="skip" href="#features">Skip to features</a>
+<div class="wrap">
+
+<header class="island bar">
+  <a class="brand" href="#top"><img src="assets/icon-64.png" width="28" height="28" alt="">Bismuth</a>
+  <nav aria-label="Primary"><a href="#features">Features</a><a href="https://github.com/mburger89/Bismuth">GitHub</a></nav>
+</header>
+
+<main id="top">
+  <section class="hero" aria-labelledby="name">
+    <div class="island lead">
+      <img class="icon" src="assets/icon-256.png" width="112" height="112" alt="Bismuth app icon: a tall violet panel beside two small blue and teal panels on a dark ground">
+      <h1 id="name">Bismuth</h1>
+      <p class="promise"><b>Private AI chat that runs entirely on your Mac.</b> Any model you choose. Nothing leaves the machine.</p>
+      <div class="cta">
+        <span class="btn primary" role="button" aria-disabled="true" tabindex="-1">Coming soon</span>
+        <a class="btn secondary" href="https://github.com/mburger89/Bismuth">Follow on GitHub</a>
+      </div>
+      <p class="status"><i aria-hidden="true"></i>In development. Not released yet.</p>
+    </div>
+    <figure class="island shot" style="margin:0">
+      <div class="slot" role="img" aria-label="Placeholder: an app screenshot will go here">
+        <div><strong>Screenshot coming soon</strong>A real window capture will replace this box.</div>
+      </div>
+    </figure>
+  </section>
+
+  <div class="rail" style="margin-top:var(--gap)" aria-hidden="true">
+    <span style="background:var(--violet)"></span><span style="background:var(--blue)"></span><span style="background:var(--teal)"></span>
+  </div>
+
+  <section id="features" style="margin-top:36px" aria-labelledby="fh">
+    <h2 id="fh">What it does</h2>
+    <p class="sec-sub">A native Mac app for people who want a capable assistant without handing their chats to the cloud.</p>
+    <div class="feats">
+      <article class="feat wide"><span class="tick t-v"></span><h3>Use the models you already have</h3>
+        <p>Bismuth&rsquo;s own engine, built on <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a>, runs GGUF models and finds the ones you have already downloaded with LM Studio and Ollama. No second copy, no account.</p></article>
+      <article class="feat wide"><span class="tick t-t"></span><h3>Any model, as it is</h3>
+        <p>Uncensored models included. Bismuth never steers what a model says: whatever model you pick runs as it is. The text the app adds to a prompt only makes the app work.</p></article>
+      <article class="feat"><span class="tick t-b"></span><h3>Tools, with you in charge</h3>
+        <p>Give a chat the level of access you want, and keep the macOS sandbox on or switch it off.</p>
+        <ul class="levels" aria-label="Permission levels"><li>Chat only</li><li>Ask first</li><li>Trusted</li><li>Full access</li></ul></article>
+      <article class="feat"><span class="tick t-t"></span><h3>Browses the web</h3>
+        <p>Models can read pages through a hidden browser, so they can look things up. Network access is a switch you control.</p></article>
+      <article class="feat"><span class="tick t-v"></span><h3>MCP servers</h3>
+        <p>Connect Model Context Protocol servers to add tools, such as the ones you already use with other apps.</p></article>
+      <article class="feat"><span class="tick t-g"></span><h3>Pictures in, pictures out</h3>
+        <p>Send images to models that can see them. Pictures in answers stay as a card until you click to load them, so nothing is fetched behind your back.</p></article>
+      <article class="feat"><span class="tick t-b"></span><h3>Long chats keep going</h3>
+        <p>When a chat outgrows the model's context, Bismuth summarises it and keeps a task card, so long jobs do not lose the thread.</p></article>
+      <article class="feat"><span class="tick t-r"></span><h3>Serves other apps</h3>
+        <p>Turn on the local server and apps such as Codex and OpenCode can use your models over an OpenAI-compatible API on your Mac. It is off until you switch it on.</p></article>
+      <article class="feat wide"><span class="tick t-t"></span><h3>A terminal client</h3>
+        <p>Install the <code>bismuth</code> command and follow or continue a chat from a terminal, including over SSH from your phone.</p></article>
+      <article class="feat wide"><span class="tick t-v"></span><h3>Light, fast and native</h3>
+        <p>Written in Swift on MetalUI and drawn on the GPU. Models run in a separate engine process. Built for Apple silicon (arm64).</p></article>
+    </div>
+  </section>
+
+  <section class="principle" style="margin-top:36px;margin-bottom:var(--gap)" aria-label="Principle">
+    <div class="island"><blockquote>Your chats stay on your Mac. The model is <em>yours to choose</em>, and nobody edits what it says.</blockquote></div>
+    <div class="island"><h2 style="font-size:22px">Open source</h2>
+      <p class="sec-sub" style="margin:8px 0 0">The source is on GitHub under the MIT licence. Watch the repository to hear when the first release lands.</p></div>
+  </section>
+</main>
+
+<footer class="island">
+  <span>MIT licence &middot; Made for macOS</span>
+  <a href="https://github.com/mburger89/Bismuth">github.com/mburger89/Bismuth</a>
+</footer>
+</div>
+</body>
+</html>

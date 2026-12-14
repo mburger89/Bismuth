@@ -1,0 +1,687 @@
+import BismuthBrowse
+import BismuthCore
+import Foundation
+import Observation
+
+/// One open chat: owns the log and the UI state, streams replies through the engine, and hands the chat to the app to save after each
+/// finished reply (never per token).
+@MainActor @Observable
+public final class ChatSession: ChatHost {
+    public let id: UUID
+    let createdAt: Date
+    public internal(set) var log: ChatLog {
+        didSet {
+            refreshCardFacts()
+            if log.journaling { onLogChange?() }
+        }
+    }
+    /// Called after each change to the log while a terminal is attached (the log's journal is on); nil otherwise.
+    @ObservationIgnored var onLogChange: (() -> Void)?
+    /// The generate step the running reply is on (1 for the first); 0 when no reply runs. The terminal's chat list shows it.
+    @ObservationIgnored private(set) var toolSteps = 0
+    /// The card panel's fact rows; made again only when the log's tool blocks change.
+    public private(set) var cardFacts: [CardFactRow] = []
+    /// Every fact of the chat, oldest first, made with `cardFacts`; the live card shows the newest.
+    @ObservationIgnored private var chatFacts: [TaskFact] = []
+    /// How this run's MCP tools reach the model, chosen at the run's first step and held until it ends.
+    @ObservationIgnored var currentOffer: ToolOffer?
+    /// The names of the tools the latest step sent to the engine.
+    @ObservationIgnored var sentToolNames: Set<String> = []
+    /// Servers a `find_tools` call has started listing and that haven't finished.
+    @ObservationIgnored var findRefreshing: Set<UUID> = []
+    @ObservationIgnored private var factsRevision = -1
+    /// The `read_file` reads made in this session that worked: the block and the file's stamp then. A read of the same part of
+    /// an unchanged file gets a note saying so. Not saved; a reload starts it empty.
+    @ObservationIgnored var fileReads: [RepeatRead.Key: (blockID: String, stamp: RepeatRead.Stamp)] = [:]
+    /// The newest read of each file (by resolved path) that returned the whole file. Any later read of it, whatever its range,
+    /// is a repeat while the file is unchanged.
+    @ObservationIgnored var wholeFileReads: [String: (blockID: String, stamp: RepeatRead.Stamp)] = [:]
+    public private(set) var isGenerating = false
+    /// True from Stop until the reply has settled (a load or a cancel can take a moment).
+    public private(set) var isStopping = false
+    /// The model that produced the latest reply in this chat; saved as the record's model.
+    private(set) var lastReplyModelID: String?
+    /// Why the last save failed, nil while saves work. The sidebar's warning icon reads the app's flag; this drives the notice.
+    private(set) var saveFailure: String?
+    @ObservationIgnored private var saveNoticeShown = false
+    @ObservationIgnored private var saveNoticePending = false
+    @ObservationIgnored private var autosave: Task<Void, Never>?
+    @ObservationIgnored private var markedFirstToken = false
+    public let ui = ChatUIState()
+    /// The chat's task card and the snapshots that roll it back. Saved with the chat.
+    public internal(set) var cardState = TaskCardState()
+    /// The state from before the last `clearTask`, kept for the session.
+    private var clearedState: TaskCardState?
+    /// The state right after that clear; the undo stands only while the card is still exactly this.
+    private var stateAfterClear: TaskCardState?
+    /// The pinned part of the card for the newest compaction, kept until a compaction or the context length changes.
+    @ObservationIgnored private var pinnedCache: (key: PinnedKey, text: String?)?
+
+    private struct PinnedKey: Equatable {
+        var compactionID: String
+        var contextLength: Int
+    }
+    /// This chat's permission level; nil follows the global level. Saved with the chat.
+    public var permissionLevel: PermissionLevel? {
+        didSet { if permissionLevel != oldValue { app?.persist(self) } }
+    }
+
+    @ObservationIgnored weak var app: AppModel?
+    @ObservationIgnored private var replyTask: Task<Void, Never>?
+    @ObservationIgnored var requestID: String?
+    @ObservationIgnored private var requestCounter = 0
+    @ObservationIgnored var stopRequested = false
+    /// Tests slow the step between choosing a request id and sending it (image scaling) with this.
+    @ObservationIgnored var paramsDelay: Duration?
+    /// Tool calls waiting for the user, by block id.
+    @ObservationIgnored var approvals: [String: CheckedContinuation<ToolApproval, Never>] = [:]
+    /// The running tool, so Stop can cancel it.
+    @ObservationIgnored var toolTask: Task<ToolOutput, any Error>?
+    /// The tool block that is running now. Calls in one chat run one at a time, so a queue for the browser belongs to it.
+    @ObservationIgnored var runningToolBlockID: String?
+    /// True while this reply has given up the engine for a tool call.
+    @ObservationIgnored var claimPaused = false
+    /// This run's place in the engine turn line, and whether it has the turn now.
+    @ObservationIgnored var turnID = UUID()
+    @ObservationIgnored var holdsTurn = false
+    /// The label of the non-chat holder (an API client) this chat waits behind; nil otherwise. The chat shows `Waiting for <client>…`.
+    public var waitingFor: String? {
+        guard let line = app?.turnLine, let holder = line.current, !holder.isChat,
+              line.waiting.contains(where: { $0.id == turnID }) else { return nil }
+        return holder.label
+    }
+
+    /// Waits for the engine turn. False when Stop withdrew the run first.
+    func takeEngineTurn(_ app: AppModel, atFront: Bool = false) async -> Bool {
+        guard !stopRequested else { holdsTurn = false; return false }
+        let got = await app.turnLine.take(EngineTurnLine.Holder(id: turnID, label: "Chat", isChat: true), atFront: atFront)
+        holdsTurn = got && app.turnLine.current?.id == turnID
+        return got
+    }
+
+    /// Lets go of the engine while a tool call waits for approval or runs.
+    func releaseEngineTurn(_ app: AppModel) {
+        holdsTurn = false
+        app.turnLine.release(turnID)
+    }
+    /// True while a compaction runs (its summary is being written); the status line reads "Compacting…".
+    public internal(set) var isCompacting = false
+    /// What the engine reported for the last finished generate, and how many messages that prompt held.
+    @ObservationIgnored var promptBaseline: (baseline: PromptBaseline, messageCount: Int)?
+    /// A `/compact` typed during a run: it runs before the next generate, or right after the run.
+    @ObservationIgnored var queuedCompaction: QueuedCompaction?
+    /// Generates started in this session, and the generate each compaction came before (for the context hint).
+    @ObservationIgnored var generateSteps = 0
+    @ObservationIgnored var compactionSteps: [Int] = []
+    /// Summary requests made so far; makes their request ids unique.
+    @ObservationIgnored var summaryCounter = 0
+    /// Used before any model is chosen (there are no per-model settings to hold the toggle yet).
+    private var fallbackThinking = true
+
+    init(app: AppModel) {
+        id = UUID()
+        createdAt = Date()
+        log = ChatLog()
+        self.app = app
+        ui.snapshots.configure(store: app.snapshotStore, chatID: id)
+        ui.images.configure(store: app.attachmentStore, chatID: id)
+        configureAnswerImages(app)
+    }
+
+    init(record: ChatRecord, app: AppModel) {
+        id = record.id
+        createdAt = record.createdAt
+        log = ChatLog(blocks: record.blocks.map(\.chatBlock))
+        log.settleInterruptedTools()
+        lastReplyModelID = record.modelID
+        permissionLevel = record.permissionLevel
+        cardState = record.taskCard ?? TaskCardState()
+        self.app = app
+        refreshCardFacts()
+        ui.snapshots.configure(store: app.snapshotStore, chatID: id)
+        ui.images.configure(store: app.attachmentStore, chatID: id)
+        configureAnswerImages(app)
+    }
+
+    private func configureAnswerImages(_ app: AppModel) {
+        ui.answerImageProvider.chatID = id
+        ui.answerImages.configure(loader: app.answerImageLoader, settings: { [weak app] in
+            app?.permissionSettings ?? PermissionSettings.defaults(home: FileManager.default.homeDirectoryForCurrentUser)
+        })
+    }
+
+    /// The running web tool queued behind another chat (or got the browser at last): its block says so.
+    func browserWaiting(_ waiting: Bool) {
+        guard let blockID = runningToolBlockID else { return }
+        log.updateTool(blockID) { record in
+            if waiting, record.status == .running { record.status = .waitingForBrowser }
+            if !waiting, record.status == .waitingForBrowser { record.status = .running }
+        }
+    }
+
+    // MARK: - ChatHost
+
+    public var thinking: Bool {
+        get { app?.currentSettings?.thinking ?? fallbackThinking }
+        set {
+            guard let app, let model = app.currentModel else { fallbackThinking = newValue; return }
+            var settings = app.modelSettings(for: model)
+            settings.thinking = newValue
+            app.updateSettings(settings, for: model)
+        }
+    }
+
+    public func send(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isGenerating, !trimmed.isEmpty else { return }
+        log.appendUser(trimmed)
+        // The message is on disk before the engine is involved.
+        app?.persist(self)
+        startReply()
+    }
+
+    public var attachmentTarget: AttachmentTarget? {
+        guard let app else { return nil }
+        return AttachmentTarget(chatID: id, store: app.attachmentStore, networkAllowed: { [weak app] in
+            guard let app else { return false }
+            return await app.networkAllowed()
+        })
+    }
+
+    /// Sends the message with its images. Returns the refusal line (and sends nothing) when the images can't fit this
+    /// model's context.
+    public func send(_ text: String, images: [ImageAttachment]) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isGenerating, !trimmed.isEmpty || !images.isEmpty else { return nil }
+        if !images.isEmpty, let app {
+            let length = app.imageContextLength
+            if length > 0, !ImagePolicy.fits(images: images, contextLength: length, canSee: app.loadedCanSeeImages) { return Self.imagesTooBig }
+        }
+        log.appendUser(trimmed, images: images)
+        app?.persist(self)
+        startReply()
+        return nil
+    }
+
+    public func imageNotice() -> String? { app?.imageNotice() }
+
+    static let imagesTooBig = "These images don't fit in this model's context. Remove some, or use a model with a longer context."
+
+    public func stop() {
+        guard isGenerating else { return }
+        stopRequested = true
+        isStopping = true
+        queuedCompaction = nil
+        let waiting = approvals
+        approvals = [:]
+        for continuation in waiting.values { continuation.resume(returning: .stopped) }
+        toolTask?.cancel()
+        // A chat still waiting for its turn leaves the line; one holding the engine keeps it until its generate ends.
+        if !holdsTurn { app?.turnLine.withdraw(turnID) }
+        if let requestID, let engine = app?.engine {
+            Task { await engine.cancel(requestID: requestID) }
+        }
+    }
+
+    /// Lets a call that asked first run; `always` also remembers the choice for that tool.
+    public func approve(_ blockID: String, always: Bool) {
+        approvals.removeValue(forKey: blockID)?.resume(returning: always ? .allowAlways : .allowOnce)
+    }
+
+    /// Refuses a call that asked first; the model is told the user denied it.
+    public func deny(_ blockID: String) {
+        approvals.removeValue(forKey: blockID)?.resume(returning: .deny)
+    }
+
+    public func rerunLast() {
+        guard !isGenerating, let last = lastUserBlockID else { return }
+        log.truncate(after: last)
+        promptBaseline = nil
+        rollBackCard()
+        app?.persist(self)
+        startReply()
+    }
+
+    public func edit(_ userBlockID: String, newText: String) {
+        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isGenerating, !trimmed.isEmpty else { return }
+        log.replaceUserText(userBlockID, with: trimmed)
+        log.truncate(after: userBlockID)
+        promptBaseline = nil
+        rollBackCard()
+        app?.persist(self)
+        startReply()
+    }
+
+    // MARK: - Task card
+
+    private func refreshCardFacts() {
+        guard log.toolRevision != factsRevision else { return }
+        factsRevision = log.toolRevision
+        chatFacts = TaskFacts.facts(from: log.blocks, covering: nil)
+        let rows = CardFactRows.rows(facts: chatFacts)
+        if rows != cardFacts { cardFacts = rows }
+    }
+
+    /// Brings the card back to its state at the last block still in the chat.
+    private func rollBackCard() {
+        guard !cardState.history.isEmpty else { return }
+        cardState.rollBack(keeping: Set(log.blocks.map(\.id)))
+    }
+
+    public func updateCard(_ change: (inout TaskCard) -> Void) {
+        let before = cardState.current
+        var card = before
+        change(&card)
+        guard card != before else { return }
+        func owned(_ line: CardLine?, _ old: CardLine?) -> CardLine? {
+            guard var line, line != old else { return line }
+            line.by = .user
+            return line
+        }
+        card.goal = owned(card.goal, before.goal)
+        card.now = owned(card.now, before.now)
+        card.next = owned(card.next, before.next)
+        if card.plan != before.plan { card.planBy = .user }
+        card.decisions = card.decisions.map { owned($0, before.decisions.contains($0) ? $0 : nil) ?? $0 }
+        card.updatedAt = Date()
+        card.updatedBy = .user
+        cardState.record(card, after: log.blocks.last?.id)
+        app?.persist(self)
+    }
+
+    public func clearTask() {
+        guard !cardState.current.isEmpty else { return }
+        clearedState = cardState.clear(after: log.blocks.last?.id)
+        stateAfterClear = cardState
+        app?.persist(self)
+    }
+
+    public func undoClearTask() {
+        guard canUndoClearTask, let state = clearedState else { return }
+        cardState = state
+        clearedState = nil
+        stateAfterClear = nil
+        rollBackCard()
+        app?.persist(self)
+    }
+
+    /// True until the card changes again after the clear (a model update, a user edit, or a rollback past the clear):
+    /// restoring then would discard those changes.
+    public var canUndoClearTask: Bool { clearedState != nil && cardState == stateAfterClear }
+
+    /// The card's pinned part: the record of the compacted steps and the earlier goals, from the card as it stood when the newest
+    /// compaction was made. Nil without a compaction. It is built once per compaction, so it never changes between compactions.
+    private func pinnedText(contextLength: Int) -> String? {
+        guard case .compaction(let compactionID, let record)? = log.blocks.last(where: { if case .compaction = $0 { true } else { false } })
+        else { return nil }
+        let key = PinnedKey(compactionID: compactionID, contextLength: contextLength)
+        if let cache = pinnedCache, cache.key == key { return cache.text }
+        var position: [String: Int] = [:]
+        for (index, block) in log.blocks.enumerated() { position[block.id] = index }
+        let at = position[compactionID] ?? log.blocks.count
+        // The newest snapshot taken before the compaction block.
+        let card = cardState.history.last { snapshot in
+            guard let id = snapshot.afterBlockID else { return true }
+            return (position[id] ?? Int.max) < at
+        }?.card ?? TaskCard()
+        let facts = TaskFacts.facts(from: log.blocks, covering: record.covered)
+        let text = TaskCardRenderer.renderPinned(card, facts: facts, contextLength: contextLength,
+                                                 toolsInUse: MCPToolsInUse.names(log.blocks, ranges: record.covered, inside: true))
+        pinnedCache = (key, text)
+        return text
+    }
+
+    // MARK: - Replies
+
+    private var lastUserBlockID: String? {
+        for block in log.blocks.reversed() { if case .user(let id, _, _) = block { return id } }
+        return nil
+    }
+
+    /// Stops a running reply and waits until it has ended, its partial text kept.
+    func stopAndWait() async {
+        stop()
+        await replyTask?.value
+    }
+
+    func saveSucceeded() {
+        saveFailure = nil
+        saveNoticeShown = false
+        saveNoticePending = false
+    }
+
+    /// A save failed: the chat stays open, and the chat says so (once per streak of failures; held until a running reply ends).
+    func saveFailed(reason: String) {
+        saveFailure = reason
+        guard !saveNoticeShown else { return }
+        saveNoticeShown = true
+        if isGenerating { saveNoticePending = true } else { appendSaveNotice() }
+    }
+
+    private func appendSaveNotice() {
+        guard let reason = saveFailure else { return }
+        log.appendNotice(.error, "Couldn't save this chat: \(reason). It's still open \u{2014} try again or check disk space.")
+    }
+
+    func noteTemplateFallback() {
+        log.appendNotice(.info, "This model's chat format isn't recognised; using a generic one.")
+    }
+
+    /// What `chat.generate` is sent: the system prompt first (when set), then the whole history, with this model's sampling.
+    /// Images of a model that can see go as scaled copies, made here off the main actor before the messages are built.
+    func generateParams(requestID: String, tools: [ToolSpec] = []) async -> GenerateParams {
+        if let delay = paramsDelay { try? await Task.sleep(for: delay) }
+        let s = app?.currentSettings ?? ModelSettings.defaults(for: nil)
+        let length = app?.imageContextLength ?? 0
+        let canSee = app?.loadedCanSeeImages ?? false
+        let (paths, lookPaths): ([UUID: String], [String: String]) = canSee
+            ? await Self.resolveImages(blocks: log.blocks, length: length, chatID: id,
+                                       attachments: app?.attachmentStore, snapshots: app?.snapshotStore)
+            : ([:], [:])
+        let resolvedPaths = paths
+        let resolvedLooks = lookPaths
+        let context = ImageSendContext(canSee: canSee, contextLength: length, path: { resolvedPaths[$0.id] },
+                                       lookPath: { resolvedLooks[$0] })
+        // The badges on the thumbnails say what this send carries.
+        log.recordImageDelivery(canSee: canSee, contextLength: length, available: { ImagePolicy.isSendable($0, context) })
+        let contextLength = length
+        return GenerateParams(requestID: requestID,
+                              messages: log.wireMessages(systemPrompt: effectiveSystemPrompt(s.systemPrompt), images: context,
+                                                         pinned: pinnedText(contextLength: contextLength)),
+                              sampling: s.sampling, thinking: s.thinking,
+                              tools: tools.isEmpty ? nil : tools, toolGrammar: tools.isEmpty ? nil : true,
+                              taskCard: liveCardText(contextLength: contextLength),
+                              grammarToolNames: lookupGrammarNames(tools))
+    }
+
+    /// The live card as the next step sends it.
+    func liveCardText(contextLength: Int) -> String? {
+        TaskCardRenderer.renderLive(cardState.current, contextLength: contextLength, toolCallsThisRun: toolCallsThisRun,
+                                    recent: chatFacts, toolsInUse: liveToolsInUse)
+    }
+
+    /// In lookup mode, the MCP tools used or looked up in the part of the chat that is still shown in full.
+    private var liveToolsInUse: [String] {
+        guard currentOffer?.mode == .lookup else { return [] }
+        if let record = newestRecord {
+            return MCPToolsInUse.names(log.blocks, ranges: record.covered, inside: false)
+        }
+        return MCPToolsInUse.names(log.blocks)
+    }
+
+    /// In lookup mode the grammar also accepts every switched-on MCP tool's name, so the model can call one it didn't look up.
+    private func lookupGrammarNames(_ tools: [ToolSpec]) -> [String]? {
+        guard !tools.isEmpty, let offer = currentOffer, offer.mode == .lookup else { return nil }
+        return offer.mcpSpecs.map(\.name)
+    }
+
+    /// Tool calls made since the newest user message: the current run's.
+    private var toolCallsThisRun: Int {
+        var count = 0
+        for block in log.blocks.reversed() {
+            switch block {
+            case .user: return count
+            case .tool: count += 1
+            default: break
+            }
+        }
+        return count
+    }
+
+    /// Finds the file each image of the two newest sendable messages goes as, off the main actor: a scaled copy, or the
+    /// original when it fits. Nothing resolves for an image whose files are gone. Returns user-image paths by ID and
+    /// look-image paths by snapshot file name.
+    private nonisolated static func resolveImages(blocks: [ChatBlock], length: Int, chatID: UUID,
+                                                  attachments: AttachmentStore?, snapshots: SnapshotStore?) async
+        -> ([UUID: String], [String: String]) {
+        let fm = FileManager.default
+        var paths: [UUID: String] = [:]
+        var lookPaths: [String: String] = [:]
+        // Newest first, until two messages have an image that can be sent: a message whose files are gone takes no slot.
+        var taken = 0
+        for block in blocks.reversed() where taken < ImagePolicy.imageMessageCount {
+            switch block {
+            case .user(_, _, let images) where !images.isEmpty:
+                guard let attachments else { continue }
+                var any = false
+                for image in images {
+                    let original = attachments.url(chatID: chatID, file: image.file)
+                    let side = ImagePolicy.sendLongestSide(image, contextLength: length)
+                    let copy = try? await ImageScaling.modelCopy(of: original, longestSide: side)
+                    // The copy, or the original when it fits; nothing when both are gone.
+                    if let found = [copy, original].compactMap({ $0 }).first(where: { fm.fileExists(atPath: $0.path) }) {
+                        paths[image.id] = found.path
+                        any = true
+                    }
+                }
+                if any { taken += 1 }
+            case .tool(_, let record) where record.hasModelImage:
+                guard let snapshots, let file = record.snapshotFile else { continue }
+                let original = snapshots.url(chatID: chatID, file: file)
+                guard fm.fileExists(atPath: original.path) else { continue }
+                var path = original.path
+                if let (w, h) = ImageScaling.displayedPixelSize(of: original) {
+                    let probe = ImageAttachment(name: "", file: file, pixelWidth: w, pixelHeight: h, byteCount: 0)
+                    let side = ImagePolicy.sendLongestSide(probe, contextLength: length)
+                    if let copy = try? await ImageScaling.modelCopy(of: original, longestSide: side),
+                       fm.fileExists(atPath: copy.path) { path = copy.path }
+                }
+                lookPaths[file] = path
+                taken += 1
+            default: break
+            }
+        }
+        return (paths, lookPaths)
+    }
+
+    private func startReply() { startRun { await $0.runReply() } }
+
+    /// Starts a run (a reply, or a compaction on its own): the chat is generating until `body` returns.
+    func startRun(_ body: @escaping @MainActor (ChatSession) async -> Void) {
+        isGenerating = true
+        stopRequested = false
+        isStopping = false
+        turnID = UUID()
+        holdsTurn = false
+        app?.replyStarted()
+        startAutosave()
+        replyTask = Task { [weak self] in if let self { await body(self) } }
+    }
+
+    func finishReply() {
+        if markedFirstToken { FrameMarkers.shared.mark(FrameMarker.replyEnd) }
+        markedFirstToken = false
+        isGenerating = false
+        isStopping = false
+        currentOffer = nil
+        toolSteps = 0
+        autosave?.cancel()
+        autosave = nil
+        requestID = nil
+        replyTask = nil
+        claimPaused = false
+        holdsTurn = false
+        app?.turnLine.withdraw(turnID)
+        approvals = [:]
+        if saveNoticePending {
+            saveNoticePending = false
+            appendSaveNotice()
+        }
+        if let app {
+            app.replyEnded(id)
+            app.persist(self)
+        }
+    }
+
+    /// While a reply streams, the partial text is saved about every 2 s (never per token; the app coalesces and writes off-main).
+    private func startAutosave() {
+        autosave?.cancel()
+        let interval = app?.autosaveInterval ?? .seconds(2)
+        autosave = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self else { return }
+                self.app?.persist(self)
+            }
+        }
+    }
+
+    private func runReply() async {
+        defer { finishReply() }
+        guard let app else { return }
+        _ = await takeEngineTurn(app)
+        // Web text already in the history keeps the chat tainted across messages (ruling R19).
+        var turn = ToolTurn()
+        turn.taintedByWeb = historyHasResult(from: [.web], app: app)
+        turn.tainted = turn.taintedByWeb || historyHasOutsideMCPResult()
+        turn.readLocalData = historyHasResult(from: [.files, .shell, .mcp], app: app)
+        while await runStep(turn: &turn, app: app) {}
+        await runQueuedCompactionAfterRun(app: app)
+    }
+
+    /// One generate and, when it made tool calls, their runs. Returns true when the loop goes on with another generate.
+    /// The model is resolved again for every step, so a switch made meanwhile applies to the next generate.
+    private func runStep(turn: inout ToolTurn, app: AppModel) async -> Bool {
+        turn.steps += 1
+        toolSteps = turn.steps
+        let settings = await app.currentPermissions()
+        let level = permissionLevel ?? settings.level
+        if stopRequested {
+            log.appendNotice(.info, "Stopped.")
+            return false
+        }
+        guard let chosen = app.currentModel else {
+            log.failReply("Choose a model first.")
+            return false
+        }
+        if let reason = app.unavailableReason(chosen) {
+            log.failReply(reason)
+            return false
+        }
+        if let failure = await app.ensureLoaded(chosen, notify: self) {
+            log.failReply(failure)
+            return false
+        }
+        // A switch may have changed the model while this waited: the reply uses whatever ended up loaded.
+        let model = app.currentModel ?? chosen
+        if stopRequested {
+            log.appendNotice(.info, "Stopped.")
+            return false
+        }
+        // The first step of a run decides how the MCP tools are offered; the run keeps that choice and those specs, less
+        // any tool switched off since.
+        if currentOffer == nil {
+            currentOffer = makeOffer(app: app, settings: settings, level: level)
+        } else {
+            currentOffer?.keepOnly(Set(app.tools.specs.lazy.filter { $0.group == .mcp }.map(\.name)))
+        }
+        let offer = currentOffer ?? .none
+        let builtins = PermissionPolicy.offeredTools(app.tools.specs.filter { $0.group != .mcp }, settings: settings, level: level,
+                                                     canSeeImages: app.loadedCanSeeImages)
+        let offered = builtins + (offer.mode == .direct ? offer.mcpSpecs : [])
+        var sent = ChatTools.specs(offered: offered, hasCompaction: log.blocks.contains { if case .compaction = $0 { true } else { false } },
+                                   findTools: offer.mode == .lookup)
+        requestCounter += 1
+        let request = "\(id.uuidString.prefix(8))-\(requestCounter)"
+        requestID = request
+        var params = await generateParams(requestID: request, tools: sent)
+        // A Stop during the scaling above had no request to cancel at the engine yet: it ends the reply here.
+        if stopRequested || Task.isCancelled {
+            requestID = nil
+            log.appendNotice(.info, "Stopped.")
+            return false
+        }
+        generateSteps += 1
+        // A `/compact` typed during the run goes first, then the check that this step fits.
+        if let queued = takeQueuedCompaction() {
+            let outcome = await prepareContext(turn: &turn, tools: &sent, trigger: .manual, hint: queued.hint, params: &params,
+                                               app: app, model: model)
+            if let ended = contextEnd(outcome) { return ended }
+        }
+        let outcome = await prepareContext(turn: &turn, tools: &sent, trigger: .auto, params: &params, app: app, model: model)
+        if let ended = contextEnd(outcome) { return ended }
+        // `recall` joins the list with the first compaction; the parser must know it too.
+        sentToolNames = Set(sent.map(\.name))
+        // The parser knows every switched-on MCP tool, so a call to one the model didn't look up still parses and coerces.
+        let parser = sent.isEmpty ? nil : ToolCallParser(format: app.loadedToolFormat,
+                                                         specs: offer.mode == .lookup ? sent + offer.mcpSpecs : sent,
+                                                         acceptsUnknownNames: offer.mode == .lookup)
+        let blocksSent = log.blocks.count
+        let compactionSent = newestCompactionID
+        log.beginReply(modelName: model.displayName, parser: parser,
+                       failedBlocksAllowed: max(0, 1 - turn.malformedCount))
+        lastReplyModelID = model.id
+        var result: GenerateResult?
+        do {
+            for try await event in await app.engine.generate(params) {
+                switch event {
+                case .text(let piece):
+                    if !markedFirstToken { markedFirstToken = true; FrameMarkers.shared.mark(FrameMarker.replyStart) }
+                    log.applyPiece(piece)
+                case .finished(let finished): result = finished
+                }
+            }
+            log.finishReply(result)
+            noteBaseline(result, params: params, tools: sent, model: model, blockCount: blocksSent, compactionID: compactionSent)
+        } catch {
+            // The projector failed to load on the first image: the model is text-only now, and with no Stop pending
+            // the images go as recognised text, on one retry (which cannot meet this error again).
+            if case .rpc(let rpc)? = error as? EngineError, rpc.code == EngineErrorCode.projectorLoadFailed {
+                app.projectorFailedToLoad()
+                if stopRequested {
+                    log.finishReply(nil)
+                    log.appendNotice(.info, "Stopped.")
+                } else {
+                    log.finishReply(nil)
+                    log.appendNotice(.info, "This model's image support couldn't be loaded, so the images went as text.")
+                    requestID = nil
+                    _ = log.takeToolCalls()
+                    _ = log.takeMalformedReasons()
+                    return true
+                }
+            } else {
+                fail(error, app: app)
+            }
+        }
+        requestID = nil
+        // The context was full although the estimate said it fit: compact and take this step again, once.
+        if result?.stopReason == .contextFull, !stopRequested, !turn.contextFullRetried {
+            log.discardReply()
+            let outcome = await prepareContext(turn: &turn, tools: &sent, trigger: .contextFull, params: &params, app: app, model: model)
+            if let ended = contextEnd(outcome) { return ended }
+            turn.contextFullRetried = true
+            // The retry is the same step: it does not count toward the step limit.
+            turn.steps -= 1
+            toolSteps = turn.steps
+            return true
+        }
+        let calls = log.takeToolCalls()
+        let malformed = log.takeMalformedReasons()
+        // A reply that ended any way but normally (error, Stop, full context) runs nothing.
+        guard let result, result.stopReason == .endOfText || result.stopReason == .maxTokens, !stopRequested else {
+            settle(calls, as: stopRequested ? .stopped : .notRun)
+            return false
+        }
+        guard !calls.isEmpty || !malformed.isEmpty else { return false }
+        return await runToolCalls(calls, malformed: malformed, turn: &turn, app: app)
+    }
+
+    private func fail(_ error: any Error, app: AppModel) {
+        switch error as? EngineError {
+        case .crashed(let reason)?:
+            app.engineDidStop()
+            let why = reason.isEmpty ? "unexpectedly" : reason
+            log.failReply("The engine stopped: \(why). Send again to restart it.")
+        case .stopped?:
+            log.finishReply(nil)
+        case .restartLimit?:
+            app.engineDidStop()
+            log.failReply("The engine keeps stopping. Bismuth will try again in a few minutes; check the model file or settings meanwhile.")
+        case .rpc(let rpc)?:
+            log.failReply("The model couldn't answer: \(rpc.message)")
+        default:
+            log.failReply("The reply failed: \(error)")
+        }
+    }
+}

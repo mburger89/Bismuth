@@ -1,0 +1,90 @@
+import Testing
+@testable import BismuthCore
+
+private let gib: Int64 = 1 << 30
+
+private func info(layers: Int = 32, kv: [Int] = [8], fileSize: Int64 = 4 * gib,
+                  experts: Int? = nil) -> GGUFInfo {
+    GGUFInfo(architecture: "llama", blockCount: layers, contextLength: 8192, embeddingLength: 4096,
+             headCount: 32, headCountKV: kv, expertCount: experts, fileSize: fileSize)
+}
+
+@Suite struct FitEstimatorTests {
+    @Test func kvForUniformModel() {
+        let e = FitEstimator.estimate(info(), contextLength: 8192, kvCache: .f16)
+        #expect(e.kvBytes == UInt64(gib))
+        #expect(e.weightsBytes == UInt64(4 * gib))
+    }
+
+    @Test func kvForPerLayerArrayMatchesUniform() {
+        let e = FitEstimator.estimate(info(kv: Array(repeating: 8, count: 32)), contextLength: 8192, kvCache: .f16)
+        #expect(e.kvBytes == UInt64(gib))
+    }
+
+    @Test func kvSkipsNonAttentionLayers() {
+        let e = FitEstimator.estimate(info(layers: 4, kv: [0, 8, 0, 8]), contextLength: 8192, kvCache: .f16)
+        // 2 layers × 8 heads × 256 × 2 bytes × 8192 = 64 MiB
+        #expect(e.kvBytes == UInt64(64 << 20))
+    }
+
+    @Test func quantizedKVIsSmaller() {
+        let f16 = FitEstimator.estimate(info(), contextLength: 8192, kvCache: .f16)
+        let q8 = FitEstimator.estimate(info(), contextLength: 8192, kvCache: .q8_0)
+        #expect(Double(q8.kvBytes) == Double(f16.kvBytes) * 0.53125)
+    }
+
+    @Test func moeAddsComputeHeadroom() {
+        let dense = FitEstimator.estimate(info(), contextLength: 4096, kvCache: .f16)
+        let moe = FitEstimator.estimate(info(experts: 8), contextLength: 4096, kvCache: .f16)
+        #expect(dense.computeBytes == UInt64(512 << 20))
+        #expect(moe.computeBytes == UInt64(768 << 20))
+        #expect(dense.slackBytes == UInt64(512 << 20))
+    }
+
+    private let budget = MemoryBudget(physicalBytes: UInt64(32 * gib),
+                                      gpuWorkingSetBytes: UInt64(Double(gib) * 21.3))
+
+    @Test func verdictFits() {
+        let e = FitEstimator.estimate(info(fileSize: 4 * gib), contextLength: 4096, kvCache: .f16)
+        #expect(FitEstimator.verdict(e, budget: budget) == .fits)
+    }
+
+    @Test func verdictNeedsRaisedLimit() {
+        let e = FitEstimator.estimate(info(fileSize: 22 * gib), contextLength: 4096, kvCache: .f16)
+        guard case .fitsIfLimitRaised(let mb) = FitEstimator.verdict(e, budget: budget) else {
+            Issue.record("expected fitsIfLimitRaised"); return
+        }
+        #expect(mb == Int((e.totalBytes + (1 << 20) - 1) >> 20) + 1024)
+    }
+
+    @Test func verdictTooBig() {
+        let e = FitEstimator.estimate(info(fileSize: 40 * gib), contextLength: 4096, kvCache: .f16)
+        #expect(FitEstimator.verdict(e, budget: budget) == .tooBig)
+    }
+
+    @Test func absurdContextLengthDoesNotTrap() {
+        let e = FitEstimator.estimate(info(), contextLength: Int.max, kvCache: .f16)
+        #expect(e.kvBytes == UInt64.max / 4)
+        #expect(FitEstimator.verdict(e, budget: budget) == .tooBig)
+    }
+
+    @Test func totalEqualToWorkingSetFits() {
+        let e = MemoryEstimate(weightsBytes: 10 << 20, kvBytes: 0, computeBytes: 0, slackBytes: 0)
+        let b = MemoryBudget(physicalBytes: 64 << 30, gpuWorkingSetBytes: 10 << 20)
+        #expect(FitEstimator.verdict(e, budget: b) == .fits)
+    }
+
+    @Test func totalEqualToPhysicalMinusReservedFitsIfRaised() {
+        let b = MemoryBudget(physicalBytes: 16 << 30, gpuWorkingSetBytes: 8 << 30, reservedForSystemBytes: 4 << 30)
+        let e = MemoryEstimate(weightsBytes: 12 << 30, kvBytes: 0, computeBytes: 0, slackBytes: 0)
+        #expect(FitEstimator.verdict(e, budget: b) == .fitsIfLimitRaised(requiredMB: 12 * 1024 + 1024))
+        let over = MemoryEstimate(weightsBytes: (12 << 30) + 1, kvBytes: 0, computeBytes: 0, slackBytes: 0)
+        #expect(FitEstimator.verdict(over, budget: b) == .tooBig)
+    }
+
+    @Test func reserveLargerThanPhysicalIsTooBig() {
+        let b = MemoryBudget(physicalBytes: 4 << 30, gpuWorkingSetBytes: 1 << 30, reservedForSystemBytes: 8 << 30)
+        let e = MemoryEstimate(weightsBytes: 2 << 30, kvBytes: 0, computeBytes: 0, slackBytes: 0)
+        #expect(FitEstimator.verdict(e, budget: b) == .tooBig)
+    }
+}
