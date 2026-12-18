@@ -19,6 +19,24 @@ A native macOS chat app for local LLMs, built on MetalUI. Models run in a separa
 - Stage 1 plan: `docs/superpowers/plans/2026-12-07-stage-1-chat-on-gguf.md`
 - Bismuth never censors or steers what a model says: any model you pick runs as it is, and `NoContentSteeringTests` guards it.
 
+## Releasing
+
+One-time setup on the release Mac:
+
+- Install a Developer ID Application certificate in the login Keychain.
+- Store notarisation credentials: `xcrun notarytool store-credentials <profile-name>`.
+- Create the Sparkle signing key: `.build/artifacts/sparkle/Sparkle/bin/generate_keys --account bismuth` (run `swift package resolve` first). It prints the public key.
+
+Then, from a clean `master` that is pushed and published (`tools/publish-public.sh`), with `docs/releases/<version>.md` written:
+
+    export BISMUTH_SIGN_IDENTITY="Developer ID Application: ..."
+    export BISMUTH_NOTARY_PROFILE=<profile-name>
+    export BISMUTH_SPARKLE_PUBLIC_KEY=<public key from generate_keys>
+    scripts/release-macos.sh 0.1.0 --dry-run    # ad hoc, publishes nothing
+    scripts/release-macos.sh 0.1.0              # signs, notarises, asks "Publish v0.1.0? [y/N]"
+
+The script writes `build/release/<version>/Bismuth.dmg` and `Bismuth-<version>.dmg`, creates the GitHub Release on `mburger89/Bismuth`, and updates `site/appcast.xml` (commit and publish the site afterwards). If only the appcast step failed, rerun with `--appcast-only`.
+
 ## Build
 
 Requires macOS 14, Swift 6.1 and a sibling checkout of MetalUI at `../MetalUI`.

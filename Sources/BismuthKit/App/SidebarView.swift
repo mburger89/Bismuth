@@ -16,6 +16,8 @@ struct SidebarView: Component {
             if let id { Task { await app.open(id) } }
         })
         VStack(alignment: .leading, spacing: 0) {
+            // Only the banner child reads the update state, so the sidebar does not re-run when it changes.
+            if let updates = app.updates { VStack(spacing: 0) { UpdateBanner(model: updates).equatable() }.padding(inset(10, 6)) }
             HStack(spacing: Pixels(6)) {
                 TextField("Search chats", text: search)
                     .padding(inset(8, 5))

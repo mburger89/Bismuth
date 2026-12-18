@@ -60,14 +60,31 @@ struct ChatPane: Component {
 
     var content: some ElementGroup {
         let app = app
-        VStack(spacing: 0) {
-            if let session = app.current {
-                ChatColumn(host: session, style: app.appearance).equatable().id(session.id.uuidString)
-            } else {
-                Spacer()
+        // The release notes of a waiting update open over the chat. The overlay's ZStack exists only while the notes are open:
+        // an always-present wrapper would add nodes to every keystroke's path (ComposerKeystrokeCostTests).
+        if let updates = app.updates, updates.showingNotes {
+            ZStack {
+                VStack(spacing: 0) {
+                    if let session = app.current {
+                        ChatColumn(host: session, style: app.appearance).equatable().id(session.id.uuidString)
+                    } else {
+                        Spacer()
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                UpdateNotesOverlay(model: updates)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack(spacing: 0) {
+                if let session = app.current {
+                    ChatColumn(host: session, style: app.appearance).equatable().id(session.id.uuidString)
+                } else {
+                    Spacer()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

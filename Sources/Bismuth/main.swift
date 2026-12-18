@@ -34,14 +34,6 @@ let settingsWindow = SettingsWindowController { title, size, minSize, root in
     try app.openWindow(title: title, size: size, minSize: minSize, windowStyle: .hiddenTitleBar) { settingsWindowElement(root) }
 }
 model.openSettingsWindow = { settingsWindow.open(app: model) }
-app.commands {
-    CommandGroup(replacing: .appSettings) {
-        Button("Settings\u{2026}") { model.openSettingsWindow?() }
-            .keyboardShortcut(",")
-            .accessibilityIdentifier("menu-settings")
-    }
-}
-
 // The benchmark reads MetalUI's frame timing, written on SIGTERM. Without the flag nothing is installed.
 var frameTimingTerm: DispatchSourceSignal?
 var frameTimingDump: URL?
@@ -50,12 +42,53 @@ var mainWindow: Window?
 var windowClosedWhileServing = false
 var gate = TerminationGate()
 
+// The updater starts only in a real bundled app that has an https feed and a public key (never under `swift run` or in tests).
+// An update installs only on quit or through the banner's "Restart to update", both after the normal shutdown below
+// (`runShutdown`, through the same `gate` as a quit) has stopped the helper.
+let updateModel = UpdateModel()
+let sparkleDriver = SparkleDriver()
+/// Callers of the update path waiting for the one shutdown to finish.
+var shutdownWaiters: [CheckedContinuation<Void, Never>] = []
+let updateController = UpdateController(driver: sparkleDriver, model: updateModel, busySessions: {
+    model.runningChatIDs.union(model.awaitingApprovalChatIDs).count
+}, shutdown: {
+    await withCheckedContinuation { continuation in
+        switch gate.prepareForUpdate() {
+        case .startShutdown: shutdownWaiters.append(continuation); runShutdown()
+        case .wait: shutdownWaiters.append(continuation)
+        case .endNow: continuation.resume()
+        }
+    }
+})
+sparkleDriver.controller = updateController
+sparkleDriver.feedURLOverride = UpdateFeedPolicy.override(info: Bundle.main.infoDictionary ?? [:], environment: environment)
+let updatesEnabled = updateController.start(bundleURL: Bundle.main.bundleURL, info: Bundle.main.infoDictionary ?? [:], environment: environment)
+model.updates = updatesEnabled ? updateModel : nil
+
+app.commands {
+    if updatesEnabled {
+        CommandGroup(after: .appInfo) {
+            Button("Check for Updates\u{2026}") { updateController.checkForUpdates() }
+                .disabled(updateModel.isBusy)
+                .accessibilityIdentifier("menu-check-updates")
+        }
+    }
+    CommandGroup(replacing: .appSettings) {
+        Button("Settings\u{2026}") { model.openSettingsWindow?() }
+            .keyboardShortcut(",")
+            .accessibilityIdentifier("menu-settings")
+    }
+}
+
 /// Stops the helper and everything else, once. A quit or a close that arrives meanwhile waits for it (`TerminationGate`).
 @MainActor func runShutdown() {
     settingsWindow.close()
     Task { @MainActor in
         await model.shutdown()
         let done = gate.finished()
+        for waiter in shutdownWaiters { waiter.resume() }
+        shutdownWaiters = []
+        updateController.applicationWillQuit()
         if done.replyToQuit { app.replyToTerminateRequest(true) } else if done.closeWindow { mainWindow?.close() }
     }
 }

@@ -11,5 +11,11 @@
     <key>CFBundleIconFile</key>           <string>Bismuth</string>
     <key>LSMinimumSystemVersion</key>     <string>14.0</string>
     <key>NSHighResolutionCapable</key>    <true/>
+    <key>SUFeedURL</key>                  <string>https://mburger89.github.io/Bismuth/appcast.xml</string>
+    <key>SUEnableSystemProfiling</key>    <false/>
+    <key>SUEnableAutomaticChecks</key>    <true/>
+    <key>SUScheduledCheckInterval</key>   <integer>86400</integer>
+    <!-- Placeholder: scripts/bundle-macos.sh replaces it from BISMUTH_SPARKLE_PUBLIC_KEY (required for identity-signed builds). -->
+    <key>SUPublicEDKey</key>              <string>REPLACE_AT_BUNDLE_TIME</string>
 </dict>
 </plist>

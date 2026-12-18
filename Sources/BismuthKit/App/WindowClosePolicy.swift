@@ -42,6 +42,7 @@ public struct TerminationGate: Equatable, Sendable {
     private enum Phase: Equatable, Sendable { case idle, running, done }
     private var phase = Phase.idle
     private var quitRequested = false
+    private var updateRequested = false
 
     public init() {}
 
@@ -57,6 +58,14 @@ public struct TerminationGate: Equatable, Sendable {
     /// The window's close while serving is off.
     public mutating func close() -> Action { advance() }
 
+    /// An update is about to install: the same one shutdown as a quit, but it answers nothing when it finishes (no quit is
+    /// pending and the window stays), because the updater ends the app itself right after. A quit that arrives meanwhile still
+    /// gets its answer.
+    public mutating func prepareForUpdate() -> Action {
+        updateRequested = true
+        return advance()
+    }
+
     private mutating func advance() -> Action {
         switch phase {
         case .idle: phase = .running; return .startShutdown
@@ -68,6 +77,6 @@ public struct TerminationGate: Equatable, Sendable {
     /// The shutdown finished.
     public mutating func finished() -> Completion {
         phase = .done
-        return Completion(replyToQuit: quitRequested, closeWindow: !quitRequested)
+        return Completion(replyToQuit: quitRequested, closeWindow: !quitRequested && !updateRequested)
     }
 }

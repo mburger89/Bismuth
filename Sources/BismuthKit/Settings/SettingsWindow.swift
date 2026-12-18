@@ -2,7 +2,7 @@
 import MetalUI
 
 /// The tabs of the Settings window.
-enum SettingsTab: Hashable, Sendable { case models, permissions, mcp, serve, phone, appearance }
+enum SettingsTab: Hashable, Sendable { case models, permissions, mcp, serve, phone, appearance, updates }
 
 /// The root of the Settings window: a title island over one content island holding a tab strip and the permissions, MCP servers, Serve or Appearance view, and an Esc shortcut that closes the window wherever the focus is.
 public struct SettingsWindowRoot: Component {
@@ -26,7 +26,7 @@ public struct SettingsWindowRoot: Component {
                 SettingsTitleIsland(style: style).equatable()
                 VStack(spacing: Pixels(0)) {
                   VStack(spacing: Pixels(0)) {
-                    TabStrip(selection: selection, tabs: [
+                    TabStrip(selection: selection, tabs: ([
                         TabStripItem(id: SettingsTab.models, title: "Models", isClosable: false,
                                      accessibilityIdentifier: "settings.tab.models"),
                         TabStripItem(id: SettingsTab.permissions, title: "Permissions", isClosable: false,
@@ -39,7 +39,11 @@ public struct SettingsWindowRoot: Component {
                                      accessibilityIdentifier: "settings.tab.phone"),
                         TabStripItem(id: SettingsTab.appearance, title: "Appearance", isClosable: false,
                                      accessibilityIdentifier: "settings.tab.appearance"),
-                    ])
+                    ] + (app.updates == nil ? [] : [
+                        // Last, and only when this build has an updater.
+                        TabStripItem(id: SettingsTab.updates, title: "Updates", isClosable: false,
+                                     accessibilityIdentifier: "settings.tab.updates"),
+                    ])))
                     .stripBackground(.clear)
                     .selectedTabShape(.capsule)
                     .selectedTabFill(.color(.glassRim))
@@ -50,6 +54,7 @@ public struct SettingsWindowRoot: Component {
                     case .serve: ServeSettingsView(app: app)
                     case .phone: PhoneSettingsView(app: app)
                     case .appearance: AppearanceSettingsView(app: app)
+                    case .updates: if let updates = app.updates { UpdatesSection(model: updates) }
                     }
                   }
                   .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -21,6 +21,8 @@ let package = Package(
         .package(url: "https://github.com/ml-explore/mlx-swift", .upToNextMinor(from: "0.33.0")),
         .package(url: "https://github.com/ml-explore/mlx-swift-lm", .upToNextMinor(from: "3.33.0")),
         .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.0"),
+        // Sparkle 2 updater (binary xcframework). Linked into BismuthKit only; the helpers never see it. Exact pin.
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1"),
     ],
     targets: [
         // llama.cpp prebuilt XCFramework. Only BismuthEngine (and so bismuth-engine) links it.
@@ -58,9 +60,14 @@ let package = Package(
                 "BismuthBrowse",
                 .product(name: "MetalUI", package: "MetalUI"),
                 .product(name: "MetalUIMarkdown", package: "MetalUI"),
+                .product(name: "Sparkle", package: "Sparkle"),
             ]
         ),
-        .executableTarget(name: "Bismuth", dependencies: ["BismuthKit"]),
+        // Sparkle.framework lives in Bismuth.app/Contents/Frameworks (scripts/bundle-macos.sh).
+        .executableTarget(
+            name: "Bismuth", dependencies: ["BismuthKit"],
+            linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
+        ),
         // The terminal client's rendering. Depends on BismuthCore only: no UI libraries.
         .target(name: "BismuthTerminal", dependencies: ["BismuthCore"]),
         .executableTarget(name: "bismuth-cli", dependencies: ["BismuthTerminal", "BismuthCore"]),

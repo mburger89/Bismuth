@@ -4,14 +4,20 @@
 # bundles in Contents/Resources. mlx-swift_Cmlx.bundle (default.metallib) also lands in Contents/Resources: bismuth-engine-mlx
 # finds it from Contents/Helpers through MLX's colocated ../Resources/mlx-swift_Cmlx.bundle lookup.
 # Bismuth_BismuthBrowse.bundle (the browser's page scripts) rides along with the other bundles.
-# Everything is signed inside-out (framework, helper, app) without --deep.
+# Sparkle.framework (the updater, linked by the UI executable only) is embedded in Contents/Frameworks too.
+# Everything is signed inside-out (frameworks, helpers, app) without --deep.
 #
 # Usage: scripts/bundle-macos.sh [--version X.Y.Z] [--build N]
 #   --version  CFBundleShortVersionString (default: the value in Info.plist)
 #   --build    CFBundleVersion, a monotonically increasing integer
 #
 # Signing: with BISMUTH_SIGN_IDENTITY set the app is signed with the hardened runtime, a secure timestamp and
-# Packaging/macOS/Bismuth.entitlements; otherwise it is signed ad hoc. No notarisation, no DMG in stage 1.
+# Packaging/macOS/Bismuth.entitlements; otherwise it is signed ad hoc. Notarisation and the DMG are scripts/release-macos.sh.
+#
+# Sparkle: BISMUTH_SPARKLE_PUBLIC_KEY (the base64 EdDSA public key printed by Sparkle's generate_keys) replaces the
+# SUPublicEDKey placeholder in Info.plist. It is required when signing with an identity (a release build); without it
+# the key is removed from the bundled plist and the app never starts the updater. Identity-signed builds also get
+# BismuthReleaseBuild=true, which makes the app ignore the BISMUTH_UPDATE_FEED_URL test-feed override.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -38,6 +44,11 @@ MLX_HELPER=bismuth-engine-mlx
 # The terminal command (Settings links ~/.local/bin/bismuth to it). It links only BismuthCore: no llama, no MetalUI.
 CLI=bismuth-cli
 IDENTITY="${BISMUTH_SIGN_IDENTITY:-}"
+SPARKLE_KEY="${BISMUTH_SPARKLE_PUBLIC_KEY:-}"
+if [ -n "$IDENTITY" ] && [ -z "$SPARKLE_KEY" ]; then
+    echo "error: BISMUTH_SPARKLE_PUBLIC_KEY is not set; a release build needs the Sparkle EdDSA public key (run Sparkle's generate_keys)" >&2
+    exit 1
+fi
 # BISMUTH_BUILD_PATH selects a separate SwiftPM scratch path. The bundle test sets it: `swift test` holds the lock on
 # .build, so a nested build in the same directory would wait forever.
 set -- -c release --arch arm64
@@ -63,6 +74,14 @@ if [ ! -d "$FW" ]; then
 fi
 [ -d "$FW" ] || { echo "bundle-macos: llama.framework not found" >&2; exit 1; }
 ditto "$FW" "$APP/Contents/Frameworks/llama.framework"
+
+# Sparkle.framework, the same way: the build dir's copy, else the SwiftPM binary artifact (macOS slice).
+SPARKLE_FW="$BIN/Sparkle.framework"
+if [ ! -d "$SPARKLE_FW" ]; then
+    SPARKLE_FW=$(find "${BISMUTH_BUILD_PATH:-.build}/artifacts" -type d -path '*macos-arm64*' -name Sparkle.framework -prune -print | head -n 1 || true)
+fi
+[ -d "$SPARKLE_FW" ] || { echo "bundle-macos: Sparkle.framework not found" >&2; exit 1; }
+ditto "$SPARKLE_FW" "$APP/Contents/Frameworks/Sparkle.framework"
 
 # The linker leaves absolute build-machine paths (the Xcode toolchain, the build directory) as LC_RPATH entries.
 # They are useless in a shipped app and leak local paths, so they are deleted; @executable_path and @loader_path
@@ -118,6 +137,16 @@ done
 }
 cp -R "$BIN/swift-transformers_Hub.bundle" "$APP/Contents/Helpers/"
 cp Packaging/macOS/Info.plist "$APP/Contents/Info.plist"
+# Without a key (dev / ad hoc builds) the key is removed rather than shipping the invalid placeholder.
+if [ -n "$SPARKLE_KEY" ]; then
+    plutil -replace SUPublicEDKey -string "$SPARKLE_KEY" "$APP/Contents/Info.plist"
+else
+    plutil -remove SUPublicEDKey "$APP/Contents/Info.plist"
+fi
+# Identity-signed builds are release builds: this flag makes the app ignore BISMUTH_UPDATE_FEED_URL.
+if [ -n "$IDENTITY" ]; then
+    plutil -insert BismuthReleaseBuild -bool YES "$APP/Contents/Info.plist"
+fi
 [ -z "$VERSION" ] || plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
 [ -z "$BUILD" ] || plutil -replace CFBundleVersion -string "$BUILD" "$APP/Contents/Info.plist"
 
@@ -144,12 +173,30 @@ else
     sign_app() { sign "$@"; }
 fi
 
-# Inside-out, no --deep: the framework, then the helpers (the engine links it), then the app that seals both.
+# Inside-out, no --deep. Sparkle first: its XPC services and helper apps (deepest paths first), its own executables, then the
+# framework. Lists are captured first and looped over without a pipe, so a failing codesign stops the script.
+SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
+nested_list=$(find "$SPARKLE" -type d \( -name '*.xpc' -o -name '*.app' \) -prune -print | awk '{ print length($0) " " $0 }' | sort -rn | cut -d' ' -f2-)
+while IFS= read -r nested; do
+    [ -n "$nested" ] || continue
+    sign --preserve-metadata=entitlements "$nested" || { echo "error: codesign failed for $nested" >&2; exit 1; }
+done <<EOF
+$nested_list
+EOF
+exe_list=$(cd "$SPARKLE" && find Versions -maxdepth 2 -type f -perm -u+x ! -path '*.xpc/*' ! -path '*.app/*')
+while IFS= read -r exe; do
+    [ -n "$exe" ] || continue
+    sign "$SPARKLE/$exe" || { echo "error: codesign failed for $SPARKLE/$exe" >&2; exit 1; }
+done <<EOF
+$exe_list
+EOF
+sign "$SPARKLE" || { echo "error: codesign failed for Sparkle.framework" >&2; exit 1; }
+# Then llama.framework, the helpers (the engine links llama), and the app that seals everything.
 sign "$APP/Contents/Frameworks/llama.framework" || { echo "error: codesign failed for llama.framework" >&2; exit 1; }
 sign "$APP/Contents/Helpers/swift-transformers_Hub.bundle" || { echo "error: codesign failed for swift-transformers_Hub.bundle" >&2; exit 1; }
 sign "$APP/Contents/Helpers/$CLI" || { echo "error: codesign failed for $CLI" >&2; exit 1; }
 sign "$APP/Contents/Helpers/$MLX_HELPER" || { echo "error: codesign failed for $MLX_HELPER" >&2; exit 1; }
 sign "$APP/Contents/Helpers/$HELPER" || { echo "error: codesign failed for $HELPER" >&2; exit 1; }
 sign_app "$APP" || { echo "error: codesign failed for $APP" >&2; exit 1; }
-codesign --verify --strict "$APP"
+codesign --verify --strict --deep "$APP"
 echo "$APP"

@@ -248,6 +248,9 @@ public final class AppModel {
     public private(set) var browserDataStatus: String?
     /// Opens the Settings window, or fronts it when open; the app sets it (the gear and the menu call it).
     @ObservationIgnored public var openSettingsWindow: (@MainActor () -> Void)?
+    /// The updater's state; nil when this build has no updater (`swift run`, tests, a bundle without a key). The app sets it
+    /// once, before the window opens. The sidebar banner and the Updates tab exist only when it is set.
+    @ObservationIgnored public var updates: UpdateModel?
     /// How long after the last permission edit the file is written (a drag through a list changes many times).
     @ObservationIgnored var permissionsDebounceDelay: Duration = .milliseconds(300)
     @ObservationIgnored private var pendingPermissions: PermissionSettings?
