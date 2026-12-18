@@ -137,6 +137,23 @@ public final class ChatSession: ChatHost {
     public internal(set) var isCompacting = false
     /// How far the running compaction is, 0 to 1, in steps of at least 0.01; nil when none runs.
     public internal(set) var compactionProgress: Double?
+    /// How full the model's window was at the last generate, in whole percent; nil until one reports it and after a compaction.
+    public internal(set) var contextPercent: Int?
+    /// The last finished reply's decode speed in tokens per second; nil before the first reply of this session.
+    public internal(set) var replySpeed: Int?
+    /// The running reply's speed so far, over its generates.
+    @ObservationIgnored var replyMeter = ReplyMeter()
+    /// The status line: the chosen model's name (the title bar's), the window's fill and the reply speed.
+    public var status: ChatStatus {
+        ChatStatus(modelName: app?.currentModel?.displayName, contextPercent: contextPercent, tokensPerSecond: replySpeed)
+    }
+
+    /// The status line's model item does what the title bar's button does on open.
+    public func openModelPicker() {
+        guard let app else { return }
+        app.pickerOpen = true
+        Task { await app.refreshModels() }
+    }
     /// The finer value behind `compactionProgress`; not observed, so a token never re-renders anything.
     @ObservationIgnored var rawCompactionProgress = 0.0
     /// What the engine reported for the last finished generate, and how many messages that prompt held.
@@ -708,6 +725,7 @@ public final class ChatSession: ChatHost {
     /// Starts a run (a reply, or a compaction on its own): the chat is generating until `body` returns.
     func startRun(pushes: Bool = true, _ body: @escaping @MainActor (ChatSession) async -> Void) {
         isGenerating = true
+        replyMeter = ReplyMeter()
         runModel = app?.currentModel
         stopRequested = false
         isStopping = false
@@ -894,6 +912,7 @@ public final class ChatSession: ChatHost {
             }
             log.finishReply(result, stoppedText: steerCutRequested && !stopRequested ? nil : stoppedNotice)
             noteBaseline(result, params: params, tools: sent, model: model, blockCount: blocksSent, compactionID: compactionSent)
+            noteStatus(result)
         } catch {
             // The projector failed to load on the first image: the model is text-only now, and with no Stop pending
             // the images go as recognised text, on one retry (which cannot meet this error again).

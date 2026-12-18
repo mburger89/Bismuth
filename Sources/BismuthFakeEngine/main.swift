@@ -12,6 +12,8 @@
 //   and takes no entry of `replies`, so a script need not know when the app compacts.
 // `summaryFailFrom`: summary request n (counting from 0) and every later one ends `contextFull` with no tokens.
 // `failLoadPathContaining`: a load whose model path contains this text fails with an engine error.
+// `reportPromptTokens`, `reportTokensPerSecond`: chat generate call n reports promptTokens / tokensPerSecond of entry n (the last
+//   repeats) instead of the measured ones. Summary generates are untouched.
 // `failImages`: a generate whose messages carry imagePaths fails with the projector-load error (after being recorded).
 // It exits when stdin closes, so a dropped client never leaks it.
 import BismuthCore
@@ -38,6 +40,8 @@ struct Script: Decodable {
     var summaryTokens: [String]?
     var summaryFailFrom: Int?
     var failLoadPathContaining: String?
+    var reportPromptTokens: [Int] = []
+    var reportTokensPerSecond: [Double] = []
 
     init() {}
 
@@ -63,10 +67,12 @@ struct Script: Decodable {
         contextFullOverTokens = try c.decodeIfPresent(Int.self, forKey: .contextFullOverTokens) ?? 0
         summaryTokens = try c.decodeIfPresent([String].self, forKey: .summaryTokens)
         summaryFailFrom = try c.decodeIfPresent(Int.self, forKey: .summaryFailFrom)
+        reportPromptTokens = try c.decodeIfPresent([Int].self, forKey: .reportPromptTokens) ?? []
+        reportTokensPerSecond = try c.decodeIfPresent([Double].self, forKey: .reportTokensPerSecond) ?? []
     }
 
     enum Key: String, CodingKey {
-        case tokens, delayMs, crashAfter, ignoreCancel, stopReason, templateFallback, loadDelayMs, helloBuild, helloDelayMs, replies, recordParamsTo, canSeeImages, opensThinking, failImages, failDelayMs, replyStopReasons, contextFullOverTokens, summaryTokens, summaryFailFrom, failLoadPathContaining
+        case tokens, delayMs, crashAfter, ignoreCancel, stopReason, templateFallback, loadDelayMs, helloBuild, helloDelayMs, replies, recordParamsTo, canSeeImages, opensThinking, failImages, failDelayMs, replyStopReasons, contextFullOverTokens, summaryTokens, summaryFailFrom, failLoadPathContaining, reportPromptTokens, reportTokensPerSecond
     }
 }
 
@@ -253,8 +259,14 @@ func generate(_ p: GenerateParams, call: Int, tokens given: [String]? = nil) asy
         exit(1)
     }
     let elapsed = max(0.001, start.duration(to: .now).seconds)
-    return GenerateResult(stopReason: reason, promptTokens: promptChars(p) / 4, generatedTokens: emitted,
-                          timeToFirstTokenMs: 1, tokensPerSecond: Double(emitted) / elapsed, promptTokensPerSecond: 1000)
+    var promptTokens = promptChars(p) / 4
+    var rate = Double(emitted) / elapsed
+    if given == nil {
+        if !script.reportPromptTokens.isEmpty { promptTokens = script.reportPromptTokens[min(call, script.reportPromptTokens.count - 1)] }
+        if !script.reportTokensPerSecond.isEmpty { rate = script.reportTokensPerSecond[min(call, script.reportTokensPerSecond.count - 1)] }
+    }
+    return GenerateResult(stopReason: reason, promptTokens: promptTokens, generatedTokens: emitted,
+                          timeToFirstTokenMs: 1, tokensPerSecond: rate, promptTokensPerSecond: 1000)
 }
 
 extension Duration {

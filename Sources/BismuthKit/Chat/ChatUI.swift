@@ -1,5 +1,6 @@
 import BismuthCore
 import AppKit
+import BismuthWire
 import Foundation
 import Observation
 
@@ -58,6 +59,10 @@ public protocol ChatHost: AnyObject, Observable {
     var compactionProgress: Double? { get }
     /// Compacts the chat now (`/compact`). Returns the line to show when nothing was done, nil when it ran.
     func compact(hint: String?) -> String?
+    /// The status line under the prompt box: the chosen model, the window's fill and the reply speed.
+    var status: ChatStatus { get }
+    /// Opens the model picker (the status line's model item).
+    func openModelPicker()
 }
 
 /// What the composer needs to turn an image into an attachment of this chat.
@@ -104,6 +109,8 @@ extension ChatHost {
     public var isCompacting: Bool { false }
     public var compactionProgress: Double? { nil }
     public func compact(hint: String?) -> String? { "Nothing to compact yet." }
+    public var status: ChatStatus { ChatStatus() }
+    public func openModelPicker() {}
 }
 
 /// UI state that must outlive the lazy rows: collapse overrides and the inline editor are held here, not in `@State`

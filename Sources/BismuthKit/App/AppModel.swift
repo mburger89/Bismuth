@@ -74,7 +74,9 @@ public final class AppModel {
     /// watches this, not `chatList`, which a search filters.
     public private(set) var chatsRevision = 0
     public private(set) var current: ChatSession?
-    public private(set) var selectedModelID: String?
+    public private(set) var selectedModelID: String? {
+        didSet { if selectedModelID != oldValue { clearStatusFigures() } }
+    }
     /// Chat files the store skipped at launch because they could not be read (they stay on disk).
     public private(set) var unreadableChatCount = 0
     /// Chats whose last save failed (cleared by the next good save). The sidebar shows a warning for them.
@@ -339,7 +341,18 @@ public final class AppModel {
     @ObservationIgnored let toolHome: URL
     /// How the loaded model writes tool calls, and its context length; set by each load.
     @ObservationIgnored private(set) var loadedToolFormat: ToolFormat = .generic
-    @ObservationIgnored private(set) var loadedContextLength = 0
+    @ObservationIgnored private(set) var loadedContextLength = 0 {
+        didSet { if loadedContextLength != oldValue { clearStatusFigures() } }
+    }
+
+    /// The one place the status line's figures are cleared: a different model, or a reloaded window, makes the old
+    /// context percent and reply speed wrong for every open chat. Writes are guarded so equal values never notify.
+    private func clearStatusFigures() {
+        for session in registry.sessions {
+            if session.contextPercent != nil { session.contextPercent = nil }
+            if session.replySpeed != nil { session.replySpeed = nil }
+        }
+    }
     /// Whether the loaded model's generation prompt already opens a `<think>` block (its load result).
     @ObservationIgnored private(set) var loadedOpensThinking = false
     /// Whether the loaded model can see images (its load result). False until a load says so; every image goes as text then.

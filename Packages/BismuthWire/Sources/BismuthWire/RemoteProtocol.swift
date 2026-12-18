@@ -321,9 +321,19 @@ public struct RemoteFlags: Codable, Sendable, Equatable {
     public var thinking: Bool
     /// 0...1 while compacting. Absent from older servers, which decode as nil.
     public var compactionProgress: Double?
+    /// The model's display name. Absent from older servers, which decode as nil.
+    public var modelName: String?
+    /// Share of the context window the last prompt filled, 0...100. Absent from older servers.
+    public var contextPercent: Int?
+    /// Whole tokens per second of the last reply. Absent from older servers.
+    public var tokensPerSecond: Int?
 
     public init(generating: Bool = false, stopping: Bool = false, compacting: Bool = false, thinking: Bool = false,
-                compactionProgress: Double? = nil) {
+                compactionProgress: Double? = nil, modelName: String? = nil, contextPercent: Int? = nil,
+                tokensPerSecond: Int? = nil) {
+        self.modelName = modelName
+        self.contextPercent = contextPercent
+        self.tokensPerSecond = tokensPerSecond
         self.compactionProgress = compactionProgress
         self.generating = generating
         self.stopping = stopping

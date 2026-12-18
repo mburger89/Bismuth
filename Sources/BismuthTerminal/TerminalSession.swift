@@ -73,6 +73,8 @@ public final class TerminalSession {
     var title = ""
     var mirror = RemoteMirror()
     var flags = RemoteFlags()
+    /// The snapshot's model name: the status line's fallback when the flags carry none.
+    var modelName: String?
     var pendingApproval: String?
     var streaming: Streaming?
     var column = 0

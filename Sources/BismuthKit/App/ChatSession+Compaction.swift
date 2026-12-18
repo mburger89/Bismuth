@@ -234,6 +234,18 @@ extension ChatSession {
         }.value
     }
 
+    /// Updates the status line's figures after a chat generate: the window's fill, and the reply's speed so far. Each is set
+    /// only when it changes, so the line redraws only when a shown value does.
+    func noteStatus(_ result: GenerateResult?) {
+        guard let result else { return }
+        if let percent = ReplyMeter.contextPercent(promptTokens: result.promptTokens, contextLength: app?.imageContextLength ?? 0),
+           percent != contextPercent {
+            contextPercent = percent
+        }
+        replyMeter.add(result)
+        if let speed = replyMeter.tokensPerSecond, speed != replySpeed { replySpeed = speed }
+    }
+
     /// Keeps what the engine counted for a finished generate, for the next estimate.
     func noteBaseline(_ result: GenerateResult?, params: GenerateParams, tools: [ToolSpec], model: ModelEntry, blockCount: Int,
                       compactionID: String?) {
@@ -327,6 +339,7 @@ extension ChatSession {
         promptBaseline = nil
         app.persist(self)
         noteCompaction(model: model, app: app)
+        if contextPercent != nil { contextPercent = nil }
         return .done
     }
 

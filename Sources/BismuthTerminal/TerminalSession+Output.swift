@@ -239,6 +239,7 @@ extension TerminalSession {
                 holdPrompt = false
                 finishLine()
                 stopRequested = false
+                if let line = statusLine() { rawLines([line]) }
             }
         case .loadChanged(let line):
             if let line { printLines([style.apply(.dim, to: Wrap.sanitizedLine(line))]) }
@@ -263,6 +264,38 @@ extension TerminalSession {
         }
     }
 
+    // MARK: - Status line
+
+    /// `model · Ctx ▇▇▇░░░░ 42% · 38 tok/s`, dim (the context part amber or red when it fills up); nil with no figures.
+    /// The model name gives way first on a narrow terminal.
+    func statusLine() -> String? {
+        let status = ChatStatus(flags: flags, fallbackModelName: modelName)
+        guard status.isMeasured else { return nil }
+        let separator = ChatStatus.separator
+        var tail = ""
+        if let context = status.contextText { tail += separator + context }
+        if let speed = status.speedText { tail += separator + speed }
+        var modelText: String?
+        if let name = status.modelName {
+            let clean = Wrap.sanitizedLine(name)
+            modelText = Wrap.truncated(clean, to: max(4, width() - displayWidth(tail)))
+        }
+        // Without a model the first separator is not wanted.
+        var parts: [String] = []
+        if let modelText { parts.append(style.apply(.dim, to: modelText)) }
+        if let context = status.contextText {
+            var attrs: TextAttrs = .dim
+            switch status.contextLevel {
+            case .amber: attrs.insert(.yellow)
+            case .red: attrs.insert(.red)
+            default: break
+            }
+            parts.append(style.apply(attrs, to: context))
+        }
+        if let speed = status.speedText { parts.append(style.apply(.dim, to: speed)) }
+        return parts.joined(separator: style.apply(.dim, to: separator))
+    }
+
     // MARK: - Snapshot
 
     func show(_ snapshot: RemoteSnapshot) {
@@ -276,6 +309,7 @@ extension TerminalSession {
         title = snapshot.title
         mirror = RemoteMirror(blocks: snapshot.blocks)
         flags = snapshot.flags
+        modelName = snapshot.modelName
         stopRequested = false
         toolPrinted = [:]
         sentEchoes = []

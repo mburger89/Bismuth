@@ -46,6 +46,8 @@ struct ComposerView<Host: ChatHost>: Component {
         let clipboard = clipboard, scale = displayScale
         // Read once, so a queue change (and only that) re-runs the composer; the draft is not read here.
         let queued = host.queue.items
+        // Read once, like the queue: the status changes only when a shown figure does, never per streamed token.
+        let status = host.status
         let compacting = host.isCompacting
         let progress = compacting ? host.compactionProgress ?? 0 : 0
         VStack(alignment: .leading, spacing: Pixels(6)) {
@@ -102,6 +104,7 @@ struct ComposerView<Host: ChatHost>: Component {
                 }
                 SendButton(host: host, model: model, style: style, generating: generating, stopping: host.isStopping).equatable()
             }
+            StatusLine(host: host, status: status, style: style).equatable()
             Toggle("Thinking", isOn: thinking)
                 .accessibilityIdentifier("thinking-toggle")
             if let message = model.error {

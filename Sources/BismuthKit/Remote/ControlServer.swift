@@ -781,7 +781,9 @@ public final class ControlServer {
     private func flags(of session: ChatSession) -> RemoteFlags {
         RemoteFlags(generating: session.isGenerating, stopping: session.isStopping, compacting: session.isCompacting,
                     thinking: session.thinking,
-                    compactionProgress: session.isCompacting ? Self.quantized(session.compactionProgress ?? 0) : nil)
+                    compactionProgress: session.isCompacting ? Self.quantized(session.compactionProgress ?? 0) : nil,
+                    modelName: app.currentModel?.displayName, contextPercent: session.contextPercent,
+                    tokensPerSecond: session.replySpeed)
     }
 
     /// Progress rounded down to a multiple of 0.05, so the phones hear of it in 5% steps.
@@ -913,12 +915,15 @@ public final class ControlServer {
             _ = app.saveFailedChatIDs
             _ = app.runningChatIDs
             _ = app.awaitingApprovalChatIDs
+            _ = app.currentModel
             for feed in phoneFeeds {
                 _ = feed.session.isGenerating
                 _ = feed.session.isStopping
                 _ = feed.session.isCompacting
                 _ = feed.session.compactionProgress
                 _ = feed.session.thinking
+                _ = feed.session.contextPercent
+                _ = feed.session.replySpeed
                 _ = feed.session.queue
                 _ = feed.session.cardState
             }
@@ -928,6 +933,8 @@ public final class ControlServer {
                 _ = session.isCompacting
                 _ = session.compactionProgress
                 _ = session.thinking
+                _ = session.contextPercent
+                _ = session.replySpeed
                 _ = session.queue
                 _ = session.cardState
             }

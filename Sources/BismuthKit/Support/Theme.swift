@@ -16,6 +16,10 @@ struct ErrorTint: ThemeColorKey {
 struct ErrorInk: ThemeColorKey {
     static let defaultValue = Color(light: Color(hex: 0xB81D28), dark: Color(hex: 0xFF7B72))
 }
+/// The context figure from 70% full: dark amber on light, yellow on dark; held to 4.5:1 on the chat fills.
+struct WarningInk: ThemeColorKey {
+    static let defaultValue = Color(light: Color(hex: 0x9A6700), dark: Color(hex: 0xE3B341))
+}
 struct SidebarFillKey: ThemeColorKey {
     static let defaultValue = Color(light: Color(hex: 0xEFF0F3), dark: Color(hex: 0x1D2027))
 }
@@ -42,6 +46,7 @@ extension Color {
     static let thinkingInk = Color(ThinkingInk.self)
     static let errorTint = Color(ErrorTint.self)
     static let errorInk = Color(ErrorInk.self)
+    static let warningInk = Color(WarningInk.self)
     static let sidebarFill = Color(SidebarFillKey.self)
     static let chatFill = Color(ChatFillKey.self)
     static let markdownCodeFill = Color(MarkdownCodeFill.self)

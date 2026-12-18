@@ -120,12 +120,12 @@ struct Harness {
     let task: Task<Int32, Never>
 
     init(_ connection: FakeConnection, command: Command = .attachCurrent, width: Int = 60, finishRunAtEnd: Bool = false,
-         interactive: Bool = true, assumeYes: Bool = false, reconnect: TerminalSession.Reconnect? = nil) {
+         interactive: Bool = true, assumeYes: Bool = false, color: Bool = false, reconnect: TerminalSession.Reconnect? = nil) {
         self.connection = connection
         let input = self.input
         let output = self.output
         let session = TerminalSession(connection: connection, input: input, output: output, width: { width },
-                                      style: Style(color: false), command: command,
+                                      style: Style(color: color), command: command,
                                       interactive: interactive, assumeYes: assumeYes, finishRunAtEnd: finishRunAtEnd, reconnect: reconnect)
         self.session = session
         task = Task { await session.run() }
