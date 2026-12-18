@@ -166,8 +166,12 @@ if [ "$DRY" = 0 ]; then
     find_generate_appcast
     [ -z "$(git status --porcelain)" ] || die "working tree is not clean"
     [ "$(git rev-parse --abbrev-ref HEAD)" = "master" ] || die "current branch is not master"
-    git fetch -q origin || die "git fetch origin failed"
-    [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || die "master != origin/main; push first"
+    # A private remote is optional (Bismuth's private repo has none; the public repo is fed by tools/publish-public.sh).
+    # With one, master must already be pushed there.
+    if git remote get-url origin >/dev/null 2>&1; then
+        git fetch -q origin || die "git fetch origin failed"
+        [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || die "master != origin/main; push first"
+    fi
     MAIN_REPO="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
     STATE_FILE="$MAIN_REPO/.superpowers/public-sync-state"
     if [ ! -f "$STATE_FILE" ] || [ "$(tr -d '[:space:]' < "$STATE_FILE")" != "$(git rev-parse HEAD)" ]; then

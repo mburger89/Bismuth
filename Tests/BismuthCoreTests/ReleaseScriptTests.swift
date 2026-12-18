@@ -16,7 +16,7 @@ import Testing
         let tmp: URL, repo: URL, stubs: URL, log: URL, volumes: URL
         var sparkleBin: URL { tmp.appendingPathComponent("sparkle-bin") }
         var feed: URL { repo.appendingPathComponent("site/appcast.xml") }
-        init(withNotes: Bool = true, notes: String = "# Bismuth 0.1.0\nNotes.\n", synced: Bool = true, fail: String = "", existingFeed: String? = nil, helper: Bool = true) throws {
+        init(withNotes: Bool = true, notes: String = "# Bismuth 0.1.0\nNotes.\n", synced: Bool = true, fail: String = "", existingFeed: String? = nil, helper: Bool = true, originRemote: Bool = true) throws {
             tmp = fm.temporaryDirectory.appendingPathComponent("bismuth-rel-\(UUID().uuidString)")
             repo = tmp.appendingPathComponent("repo"); stubs = tmp.appendingPathComponent("stubs")
             log = tmp.appendingPathComponent("calls.log"); volumes = tmp.appendingPathComponent("volumes")
@@ -34,9 +34,11 @@ import Testing
             try write("/build\n/.superpowers/\n", to: repo.appendingPathComponent(".gitignore"))
             try git(["init", "-q", "-b", "master"])
             try git(["add", "-A"]); try git(["commit", "-q", "-m", "init"])
-            _ = try sh(["git", "init", "-q", "--bare", origin.path], in: tmp)
-            try git(["remote", "add", "origin", origin.path])
-            try git(["push", "-q", "origin", "master:main"])
+            if originRemote {
+                _ = try sh(["git", "init", "-q", "--bare", origin.path], in: tmp)
+                try git(["remote", "add", "origin", origin.path])
+                try git(["push", "-q", "origin", "master:main"])
+            }
             if synced {
                 let (_, head) = try sh(["git", "rev-parse", "HEAD"], in: repo)
                 try write(head, to: repo.appendingPathComponent(".superpowers/public-sync-state"))
@@ -287,6 +289,25 @@ import Testing
         #expect(r.status != 0)
         #expect(r.output.contains("publish-public.sh"), "\(r.output)")
         #expect(r.output.contains("already up to date"), "message explains the stale-marker case: \(r.output)")
+        #expect(r.calls.isEmpty && r.tags.isEmpty)
+    }
+
+    @Test func aRepoWithoutAPrivateRemoteCanRelease() throws {
+        let r = try Fixture(originRemote: false).run(answer: "n\n")
+        #expect(r.status == 0, "\(r.output)")
+        #expect(r.output.contains("Publish v0.1.0? [y/N]"))
+        #expect(r.tags.isEmpty)
+    }
+
+    @Test func masterNotPushedToTheRemoteStopsRelease() throws {
+        let f = try Fixture()
+        try f.write("more\n", to: f.repo.appendingPathComponent("extra.txt"))
+        try f.git(["add", "-A"]); try f.git(["commit", "-q", "-m", "unpushed"])
+        let (_, head) = try f.sh(["git", "rev-parse", "HEAD"], in: f.repo)
+        try f.write(head, to: f.repo.appendingPathComponent(".superpowers/public-sync-state"))
+        let r = try f.run(answer: "n\n")
+        #expect(r.status != 0)
+        #expect(r.output.contains("push first"), "\(r.output)")
         #expect(r.calls.isEmpty && r.tags.isEmpty)
     }
 
