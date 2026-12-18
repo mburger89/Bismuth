@@ -138,9 +138,9 @@ public final class ComposerModel {
         replaceDraft(updated, caret: range.lowerBound + 1)
     }
 
-    /// Sends the trimmed draft and the attachments, then clears them. Nothing to send, or a reply still streaming, does
-    /// nothing (the draft stays). Intake still running is waited for, and text recognition for at most 3 s (an image
-    /// that is not read by then goes with no text).
+    /// Sends the trimmed draft and the attachments, then clears them; while a reply streams the message goes to the
+    /// queue instead. Nothing to send does nothing (the draft stays). Intake still running is waited for, and text
+    /// recognition for at most 3 s (an image that is not read by then goes with no text).
     func send() {
         guard let host, !sending else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -151,7 +151,6 @@ public final class ComposerModel {
             if let line = command.run(argument, commandHost) { showError(line) }
             return
         }
-        guard !host.isGenerating else { return }
         guard !text.isEmpty || !attachments.isEmpty || pending > 0 else { return }
         guard isBusy else { dispatch(); return }
         sending = true
@@ -166,21 +165,42 @@ public final class ComposerModel {
     }
 
     private func dispatch() {
-        guard let host, !host.isGenerating else { return }
+        guard let host else { return }
         var text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         // `//` at the start sends a literal `/`.
         if commandHost != nil, case .message(let message) = SlashParse.parse(text, registry: commands) { text = message }
         let images = attachments
         guard !text.isEmpty || !images.isEmpty else { return }
-        // A refused send keeps the draft and the chips.
-        if let refusal = host.send(text, images: images) {
-            showError(refusal)
+        // A refused send keeps the draft and the chips. A queued message's images now belong to the queue, so the chips
+        // clear without discarding their files.
+        if case .refused(let line) = host.submit(text, images: images) {
+            showError(line)
             return
         }
         replaceDraft("", caret: 0)
         attachments = []
         thumbnails = [:]
         imageNotice = nil
+    }
+
+    // MARK: Queue
+
+    /// Takes a queued message back into the box: its text after a line break when the box has text, its images as chips.
+    /// Over 8 images the message stays queued and a line says why.
+    func pullBack(_ id: String) {
+        guard let host, let item = host.queue.items.first(where: { $0.id == id }) else { return }
+        guard attachments.count + pending + item.images.count <= Self.imagesPerMessage else {
+            showError(ImageIntakeError.tooMany.userMessage)
+            return
+        }
+        guard let taken = host.takeQueued(id) else { return }
+        if !taken.text.isEmpty {
+            let text = draft.isEmpty ? taken.text : draft + "\n" + taken.text
+            replaceDraft(text, caret: text.count)
+        }
+        guard !taken.images.isEmpty else { return }
+        attachments.append(contentsOf: taken.images)
+        if let target = host.attachmentTarget { for image in taken.images { loadThumbnail(image, target: target) } }
     }
 
     // MARK: Images
@@ -304,13 +324,18 @@ public final class ComposerModel {
                 noticeShown = true
                 imageNotice = notice
             }
-            let url = target.store.url(chatID: target.chatID, file: attachment.file)
-            recognize(attachment.id, url)
-            Task { [weak self] in
-                let bitmap = await Task.detached(priority: .utility) { SnapshotThumbnails.decode(url, maxPixels: 96) }.value
-                if let bitmap, self?.attachments.contains(where: { $0.id == attachment.id }) == true {
-                    self?.thumbnails[attachment.id] = bitmap
-                }
+            recognize(attachment.id, target.store.url(chatID: target.chatID, file: attachment.file))
+            loadThumbnail(attachment, target: target)
+        }
+    }
+
+    /// Decodes a chip's thumbnail off the main actor, if the attachment is still a chip when it is ready.
+    private func loadThumbnail(_ attachment: ImageAttachment, target: AttachmentTarget) {
+        let url = target.store.url(chatID: target.chatID, file: attachment.file)
+        Task { [weak self] in
+            let bitmap = await Task.detached(priority: .utility) { SnapshotThumbnails.decode(url, maxPixels: 96) }.value
+            if let bitmap, self?.attachments.contains(where: { $0.id == attachment.id }) == true {
+                self?.thumbnails[attachment.id] = bitmap
             }
         }
     }

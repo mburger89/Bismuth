@@ -91,6 +91,10 @@ public final class TerminalSession {
     var hasMoreBefore = false
     var sentEchoes: [String] = []
     var pendingImages: [String] = []
+    /// The chat's queued messages, in order.
+    var queuedItems: [RemoteQueueItem] = []
+    /// The image paths this terminal sent with each queued message, by item id.
+    var ownImages: [String: [String]] = [:]
     var stopRequested = false
     var serverCommands: [RemoteCommandInfo] = []
     /// The rows of the model list last printed, which `/model N` picks from.

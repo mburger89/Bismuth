@@ -811,7 +811,20 @@ public final class AppModel {
     /// Unloads what is loaded and loads `model` with its settings. The chat stays; the next reply uses this model.
     /// Every reply that is generating, in any chat, is stopped first (partial text kept, and a "Stopped: the model changed."
     /// notice in each). An offline or too-big model is refused.
+    /// Idle chats with a queue send it when the last switch in flight ends.
     public func select(model: ModelEntry) async {
+        activeSwitches += 1
+        await switchTo(model)
+        activeSwitches -= 1
+        // The run stops of the switches held back the queues; once the last one is over, loaded or not, they send.
+        guard activeSwitches == 0 else { return }
+        for session in registry.sessions { session.drainAfterModelSwitch() }
+    }
+
+    /// Model picks that have not finished yet (a newer pick may supersede an older one while it waits).
+    @ObservationIgnored private var activeSwitches = 0
+
+    private func switchTo(_ model: ModelEntry) async {
         guard row(for: model).disabledReason == nil else { return }
         selectedModelID = model.id
         // Already loaded with the settings it would load with now, and nothing pending: nothing to do (and a reply that is
@@ -1201,6 +1214,15 @@ public final class AppModel {
         dropIfUnneeded(session)
     }
 
+    /// Puts back in the queue what `holder` took to edit, in every live chat (its connection went away).
+    func releaseTaken(by holder: SessionHolder) {
+        for session in registry.sessions where session.queue.items.contains(where: {
+            if case .taken(let taker, _) = $0.state { taker == holder } else { false }
+        }) {
+            session.releaseTaken(by: holder)
+        }
+    }
+
     /// Releases every chat `holder` has open (a phone disconnected).
     func releaseAll(heldBy holder: SessionHolder) {
         for id in registry.releaseAll(heldBy: holder) {
@@ -1210,10 +1232,14 @@ public final class AppModel {
 
     /// A session nobody holds and that is not generating is dropped; a chat with nothing sent leaves nothing behind.
     private func dropIfUnneeded(_ session: ChatSession) {
-        guard !registry.isHeld(session.id), !session.isGenerating, registry.session(session.id) === session else { return }
+        // A queue with messages in it keeps the session live: it still has them to send.
+        guard !registry.isHeld(session.id), !session.isGenerating, session.queue.isEmpty, registry.session(session.id) === session else { return }
         registry.remove(session.id)
         discardIfUnsaved(session)
     }
+
+    /// A session's queue changed or was drained: one nobody holds goes once its queue is empty and it is idle.
+    func queueChanged(_ session: ChatSession) { dropIfUnneeded(session) }
 
     /// What a Stop in a chat list does: stops the chat's reply, wherever the chat is open.
     func stopReply(in chatID: UUID) { registry.session(chatID)?.stop() }
@@ -1233,11 +1259,21 @@ public final class AppModel {
         ChatRowState(id, running: runningChatIDs, awaitingApproval: awaitingApprovalChatIDs)
     }
 
+    /// Queued messages are numbered across all chats, since a request names the item but not its chat.
+    private var queueIDCounter = 0
+
+    func nextQueueID() -> String {
+        queueIDCounter += 1
+        return "q\(queueIDCounter)"
+    }
+
     /// Deletes a chat for good: its reply (if one is running) is stopped and waited for first, and nothing saves it afterwards.
     public func delete(_ id: UUID) async {
         discarded.insert(id)
         queuedRecords[id] = nil
         let running = registry.session(id)
+        // Nothing waiting in the queue may send as the stopped reply ends.
+        running?.dropQueue()
         if current?.id == id { current = newSession(by: .window) }
         await running?.stopAndWait()
         registry.remove(id)
@@ -1323,6 +1359,7 @@ public final class AppModel {
         record.permissionLevel = session.permissionLevel
         // A chat that never had a card writes none, so older builds see the same file as before.
         record.taskCard = session.cardState.history.isEmpty ? nil : session.cardState
+        record.steeredUserIDs = session.log.steeredUserIDs.isEmpty ? nil : session.log.steeredUserIDs.sorted()
         queuedRecords[session.id] = record
         guard writers[session.id] == nil else { return }
         let id = session.id

@@ -2,9 +2,9 @@ import Foundation
 
 public enum RemoteProtocol {
     /// The terminal client requires an exact match.
-    public static let version = 2
+    public static let version = 3
     /// The protocol versions a phone may speak; `negotiate` picks the highest both sides share.
-    public static let phoneVersions: ClosedRange<Int> = 2...2
+    public static let phoneVersions: ClosedRange<Int> = 2...3
 
     /// The highest version both sides speak, or which side must update.
     public static func negotiate(phone: ClosedRange<Int>, mac: ClosedRange<Int>) -> Result<Int, VersionGap> {
@@ -70,6 +70,29 @@ public enum RemoteRequest: Codable, Sendable, Equatable {
     case switchModel(name: String, stopRunning: Bool)
     /// The phone is being unpaired on its side: the Mac removes this device (key revoked, connections closed) and replies .ok.
     case forgetThisPhone
+    // Queue requests (protocol v3).
+    case steerQueued(itemID: String), deleteQueued(itemID: String), takeQueued(itemID: String), confirmTaken(itemID: String)
+}
+
+/// Where a queued message stands.
+public enum QueueItemState: String, Codable, Sendable { case queued, steering, taken }
+
+/// One message waiting in a chat's queue.
+public struct RemoteQueueItem: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var text: String
+    public var imageCount: Int
+    public var state: QueueItemState
+    /// "iPhone" or "Terminal" while another client has taken the message to edit it.
+    public var takenBy: String?
+
+    public init(id: String, text: String, imageCount: Int, state: QueueItemState, takenBy: String? = nil) {
+        self.id = id
+        self.text = text
+        self.imageCount = imageCount
+        self.state = state
+        self.takenBy = takenBy
+    }
 }
 
 public enum VersionGap: Error, Equatable, Sendable { case updatePhone, updateMac }
@@ -158,12 +181,17 @@ public enum RemoteReply: Codable, Sendable, Equatable {
     /// `updatePhone` is true when the phone's max version is below the Mac's min.
     case versionMismatch(updatePhone: Bool)
     case wouldStop(count: Int)
+    // Queue replies (protocol v3).
+    /// The sent message was queued behind the running turn.
+    case queued(itemID: String)
+    /// A queued message handed over for editing.
+    case takenMessage(itemID: String, text: String, imageCount: Int)
     /// Decoding fallback for a case this build does not know; never sent.
     case unknown
 
     static let knownCases: Set<String> = [
         "ok", "refused", "line", "hello", "chats", "models", "snapshot", "blocks", "card",
-        "paired", "helloPhone", "versionMismatch", "wouldStop", "unknown",
+        "paired", "helloPhone", "versionMismatch", "wouldStop", "queued", "takenMessage", "unknown",
     ]
 }
 
@@ -182,10 +210,13 @@ public struct RemoteCommandInfo: Codable, Sendable, Equatable {
 public struct RemoteBlock: Codable, Sendable, Equatable {
     public var block: StoredBlock
     public var resultClipped: Bool
+    /// True for a user message sent while the turn ran. Absent from older servers, which decode as nil.
+    public var steered: Bool?
 
-    public init(block: StoredBlock, resultClipped: Bool = false) {
+    public init(block: StoredBlock, resultClipped: Bool = false, steered: Bool? = nil) {
         self.block = block
         self.resultClipped = resultClipped
+        self.steered = steered
     }
 
     /// Cuts only a tool block's result to its first `lines` lines.
@@ -288,8 +319,12 @@ public struct RemoteFlags: Codable, Sendable, Equatable {
     public var stopping: Bool
     public var compacting: Bool
     public var thinking: Bool
+    /// 0...1 while compacting. Absent from older servers, which decode as nil.
+    public var compactionProgress: Double?
 
-    public init(generating: Bool = false, stopping: Bool = false, compacting: Bool = false, thinking: Bool = false) {
+    public init(generating: Bool = false, stopping: Bool = false, compacting: Bool = false, thinking: Bool = false,
+                compactionProgress: Double? = nil) {
+        self.compactionProgress = compactionProgress
         self.generating = generating
         self.stopping = stopping
         self.compacting = compacting
@@ -309,10 +344,13 @@ public struct RemoteSnapshot: Codable, Sendable, Equatable {
     public var loadLine: String?
     /// True while the global sandbox switch is off. Absent from older servers, which decode as nil.
     public var sandboxOff: Bool?
+    /// The chat's queued messages. Absent from older servers, which decode as nil.
+    public var queue: [RemoteQueueItem]?
 
     public init(chatID: UUID, title: String, modelName: String?, card: TaskCard, blocks: [RemoteBlock],
                 hasMoreBefore: Bool, flags: RemoteFlags, permissionLevel: PermissionLevel?, loadLine: String?,
-                sandboxOff: Bool? = nil) {
+                sandboxOff: Bool? = nil, queue: [RemoteQueueItem]? = nil) {
+        self.queue = queue
         self.chatID = chatID
         self.title = title
         self.modelName = modelName
@@ -339,11 +377,13 @@ public enum RemoteEvent: Codable, Sendable, Equatable {
     case chatSwitched(chatID: UUID, title: String)
     case chatListChanged
     case fellBehind
+    /// The chat's queue changed (protocol v3).
+    case queueChanged([RemoteQueueItem])
     /// Decoding fallback for a case this build does not know; never sent.
     case unknown
 
     static let knownCases: Set<String> = [
         "blockAppended", "textAppended", "blockChanged", "blocksTruncated", "blockRemoved", "cardChanged",
-        "flagsChanged", "loadChanged", "approvalNeeded", "chatSwitched", "chatListChanged", "fellBehind", "unknown",
+        "flagsChanged", "loadChanged", "approvalNeeded", "chatSwitched", "chatListChanged", "fellBehind", "queueChanged", "unknown",
     ]
 }

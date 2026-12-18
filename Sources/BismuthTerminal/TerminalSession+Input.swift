@@ -57,6 +57,13 @@ extension TerminalSession {
             case .ok: say("Task card restored.")
             case let reply: showReplyContent(reply)
             }
+        case .queue:
+            printLines(queuedItems.isEmpty ? [style.apply(.dim, to: "Nothing is queued.")] : queueLines())
+        case .steer(let number):
+            if let item = queueItem(number, newest: false) { showReplyContent(try await request(.steerQueued(itemID: item.id))) }
+        case .drop(let number):
+            if let item = queueItem(number, newest: true) { showReplyContent(try await request(.deleteQueued(itemID: item.id))) }
+        case .pull(let number): try await pull(number)
         case .model(let number): try await model(number)
         case .usage(let line): printLines([style.apply(.dim, to: line)])
         case .exit: return 0
@@ -78,12 +85,57 @@ extension TerminalSession {
             holdPrompt = true
             return
         }
+        if case .queued(let id) = reply {
+            if let echo = sentEchoes.lastIndex(of: stored) { sentEchoes.remove(at: echo) }
+            if !pendingImages.isEmpty { ownImages[id] = pendingImages }
+            pendingImages = []
+            holdPrompt = true
+            printLines([style.apply(.dim, to: "Queued.")])
+            return
+        }
         if case .refused = reply { lastSendRefused = true }
         if let echo = sentEchoes.lastIndex(of: stored) { sentEchoes.remove(at: echo) }
         let dropped = pendingImages.count
         if case .refused = reply { pendingImages = [] }  // a bad path must not block every later message
         showReplyContent(reply)
         if case .refused = reply, dropped > 0 { say("The \(dropped == 1 ? "image was" : "\(dropped) images were") not attached.") }
+    }
+
+    /// The queued message a command names (1-based; the oldest or the newest when none is given), or says why not.
+    func queueItem(_ number: Int?, newest: Bool) -> RemoteQueueItem? {
+        guard !queuedItems.isEmpty else {
+            printLines([style.apply(.dim, to: "Nothing is queued.")])
+            return nil
+        }
+        let n = number ?? (newest ? queuedItems.count : 1)
+        guard queuedItems.indices.contains(n - 1) else {
+            printLines([style.apply(.dim, to: "There is no queued message \(n).")])
+            return nil
+        }
+        return queuedItems[n - 1]
+    }
+
+    /// Takes a queued message back. The terminal has no line editor, so the text is printed to retype, and the
+    /// terminal's own images for it go back into the pending ones.
+    func pull(_ number: Int?) async throws {
+        guard let item = queueItem(number, newest: true) else { return }
+        if item.imageCount > 0, ownImages[item.id] == nil {
+            printLines([style.apply(.dim, to: "Has pictures — edit it on the Mac")])
+            return
+        }
+        switch try await request(.takeQueued(itemID: item.id)) {
+        case .takenMessage(let id, let text, _):
+            printLines(["Pulled back. Your message was:"] + wrapPlain(text))
+            if let images = ownImages.removeValue(forKey: id), !images.isEmpty {
+                pendingImages += images
+                say("Its images will attach to your next message.")
+            }
+            showReplyContent(try await request(.confirmTaken(itemID: id)))
+        case .ok:
+            printLines([style.apply(.dim, to: "That message is no longer queued.")])
+        case let reply:
+            showReplyContent(reply)
+        }
     }
 
     func answerApproval(always: Bool, deny: Bool) async throws {

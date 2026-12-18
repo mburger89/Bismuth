@@ -185,7 +185,7 @@ extension TerminalSession {
         switch event {
         case .blockAppended(let new) where { if case .user = new.block { true } else { false } }():
             break
-        case .flagsChanged, .cardChanged, .chatListChanged, .loadChanged:
+        case .flagsChanged, .cardChanged, .chatListChanged, .loadChanged, .queueChanged:
             break
         default:
             holdPrompt = false
@@ -251,6 +251,10 @@ extension TerminalSession {
             if id == chatID { break }
             printLines(["Switched to \"\(Wrap.sanitizedLine(newTitle))\"."])
             action = .reattach
+        case .queueChanged(let items):
+            let changed = items != queuedItems
+            setQueue(items)
+            if changed, !items.isEmpty { printLines(queueLines()) }
         case .chatListChanged, .unknown:
             break
         case .fellBehind:
@@ -281,7 +285,8 @@ extension TerminalSession {
         // Events held while the request waited predate this snapshot; it already shows them (or they are the old
         // chat's). Typed lines and interrupts stay.
         backlog.removeAll { if case .server = $0 { true } else { false } }
-        if snapshot.chatID != previous { pendingImages = [] }
+        if snapshot.chatID != previous { pendingImages = []; ownImages = [:] }
+        setQueue(snapshot.queue ?? [])
 
         var head = Wrap.sanitizedLine(snapshot.title)
         if let model = snapshot.modelName { head += " · " + Wrap.sanitizedLine(model) }
@@ -303,6 +308,31 @@ extension TerminalSession {
             pendingApproval = awaiting.id
             lines.append(renderer.approvalLine(tool: awaiting.tool, arguments: awaiting.arguments, origin: awaiting.origin))
         }
+        if !queuedItems.isEmpty { lines += queueLines() }
         rawLines(lines)
+    }
+
+    // MARK: - Queue
+
+    /// Takes a new queue, forgetting the images of messages that left it.
+    func setQueue(_ items: [RemoteQueueItem]) {
+        queuedItems = items
+        let present = Set(items.map(\.id))
+        ownImages = ownImages.filter { present.contains($0.key) }
+    }
+
+    /// `Queued: 1 first · 2 second (2 images) · steering…`, wrapped to the width and dim.
+    func queueLines() -> [String] {
+        let parts = queuedItems.enumerated().map { index, item -> String in
+            var part = "\(index + 1) " + Wrap.sanitizedLine(item.text)
+            if item.imageCount > 0 { part += " (\(item.imageCount) image\(item.imageCount == 1 ? "" : "s"))" }
+            switch item.state {
+            case .queued: break
+            case .steering: part += " · steering…"
+            case .taken: part += " · editing " + (item.takenBy.map { $0 == "Terminal" ? "in Terminal" : "on \($0)" } ?? "elsewhere")
+            }
+            return part
+        }
+        return wrapPlain("Queued: " + parts.joined(separator: " · ")).map { style.apply(.dim, to: $0) }
     }
 }

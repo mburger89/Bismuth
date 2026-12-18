@@ -18,6 +18,18 @@ public protocol ChatHost: AnyObject, Observable {
     func send(_ text: String)
     /// Sends `text` with `images`. Returns the line to show when the send is refused (nothing was sent), nil when sent.
     func send(_ text: String, images: [ImageAttachment]) -> String?
+    /// The messages waiting behind the running reply.
+    var queue: MessageQueue { get }
+    /// Sends the message, or queues it while a reply runs. With a queue waiting and no reply, the queue goes first, in one message.
+    func submit(_ text: String, images: [ImageAttachment]) -> SubmitOutcome
+    /// Sends the queued messages now as one message. Returns the refusal line, nil when sent or nothing was waiting.
+    func sendQueue() -> String?
+    /// Steers the running reply with a queued message; with no reply running, sends the queue.
+    func steerQueued(_ id: String) -> SteerOutcome
+    /// Removes a queued message and discards its images.
+    func deleteQueued(_ id: String)
+    /// Removes a queued message and hands it (and its images) to the caller, to edit.
+    func takeQueued(_ id: String) -> QueuedMessage?
     /// Where this chat keeps attached images and what intake needs; nil when the host takes no images.
     var attachmentTarget: AttachmentTarget? { get }
     /// The line to show when an image is attached and the current model can't see it; nil when it can (or none is chosen).
@@ -42,6 +54,8 @@ public protocol ChatHost: AnyObject, Observable {
     var canUndoClearTask: Bool { get }
     /// True while a compaction runs.
     var isCompacting: Bool { get }
+    /// How far the compaction is, 0 to 1; nil when none runs.
+    var compactionProgress: Double? { get }
     /// Compacts the chat now (`/compact`). Returns the line to show when nothing was done, nil when it ran.
     func compact(hint: String?) -> String?
 }
@@ -66,6 +80,15 @@ extension ChatHost {
         send(text)
         return nil
     }
+    public var queue: MessageQueue { MessageQueue() }
+    public func submit(_ text: String, images: [ImageAttachment]) -> SubmitOutcome {
+        if let refusal = send(text, images: images) { return .refused(refusal) }
+        return .sent
+    }
+    public func sendQueue() -> String? { nil }
+    public func steerQueued(_ id: String) -> SteerOutcome { .gone }
+    public func deleteQueued(_ id: String) {}
+    public func takeQueued(_ id: String) -> QueuedMessage? { nil }
     public var attachmentTarget: AttachmentTarget? { nil }
     public func imageNotice() -> String? { nil }
     public func approve(_ blockID: String, always: Bool) {}
@@ -79,6 +102,7 @@ extension ChatHost {
     public func undoClearTask() {}
     public var canUndoClearTask: Bool { false }
     public var isCompacting: Bool { false }
+    public var compactionProgress: Double? { nil }
     public func compact(hint: String?) -> String? { "Nothing to compact yet." }
 }
 

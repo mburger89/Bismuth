@@ -87,6 +87,7 @@ struct TranscriptView<Host: ChatHost>: Component {
 
     var content: some ElementGroup {
         let blocks = host.log.blocks
+        let steeredIDs = host.log.steeredUserIDs
         let defaults = Self.defaults(blocks)
         let ui = host.ui
         let overrides = Binding(get: { ui.overrides }, set: { ui.overrides = $0 })
@@ -111,7 +112,8 @@ struct TranscriptView<Host: ChatHost>: Component {
                                       onApprove: { id, always in host.approve(id, always: always) },
                                       onDeny: { id in host.deny(id) },
                                       defaultCollapsed: defaults[block.id],
-                                      steps: block.isCompaction ? ui.compactionSteps(for: block.id, in: blocks) : 0).equatable()
+                                      steps: block.isCompaction ? ui.compactionSteps(for: block.id, in: blocks) : 0,
+                                      steered: steeredIDs.contains(block.id)).equatable()
                     case .replyPiece(let blockID, let block):
                         ReplyPiece(blockID: blockID, block: block, imageProvider: imageProvider).equatable()
                     case .rerun(let blockID):

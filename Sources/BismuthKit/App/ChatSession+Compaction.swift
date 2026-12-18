@@ -259,9 +259,12 @@ extension ChatSession {
     private func compactNow(trigger: CompactionTrigger, hint: String?, tools: [ToolSpec], app: AppModel, model: ModelEntry,
                             contextLength: Int) async -> CompactionResult {
         isCompacting = true
+        rawCompactionProgress = 0
+        compactionProgress = 0
         let mainRequest = requestID
         defer {
             isCompacting = false
+            compactionProgress = nil
             requestID = mainRequest
         }
         let settings = resolvedSettings(app) ?? ModelSettings.defaults(for: nil)
@@ -280,7 +283,8 @@ extension ChatSession {
         let cap = CompactionPlanner.summaryCapTokens(contextLength: length)
         var summary = input.previousSummary
         var failed = input.chunks.isEmpty
-        for chunk in input.chunks {
+        let pieces = Double(max(1, input.chunks.count))
+        for (done, chunk) in input.chunks.enumerated() {
             if stopRequested { return .stopped }
             summaryCounter += 1
             let request = "\(id.uuidString.prefix(8))-c\(summaryCounter)"
@@ -293,7 +297,10 @@ extension ChatSession {
             do {
                 for try await event in await app.engine.generate(params) {
                     switch event {
-                    case .text(let piece): raw += piece
+                    case .text(let piece):
+                        raw += piece
+                        let written = Double(CompactionPlanner.tokens(chars: raw.utf8.count)) / Double(max(1, cap))
+                        noteCompactionProgress((Double(done) + min(1, written)) / pieces)
                     case .finished(let result): finished = result
                     }
                 }
@@ -309,6 +316,7 @@ extension ChatSession {
                 break
             }
             summary = accepted
+            noteCompactionProgress(Double(done + 1) / pieces)
         }
 
         let record = CompactionRecord(summary: failed ? SummaryRequest.failedSummary(keeping: summary) : (summary ?? SummaryRequest.standIn),
@@ -320,6 +328,14 @@ extension ChatSession {
         app.persist(self)
         noteCompaction(model: model, app: app)
         return .done
+    }
+
+    /// Takes the compaction's finer progress: it never goes back, and the observed value moves only when it gained 0.01.
+    private func noteCompactionProgress(_ value: Double) {
+        rawCompactionProgress = max(rawCompactionProgress, min(1, value))
+        if rawCompactionProgress - (compactionProgress ?? 0) >= 0.01 || (rawCompactionProgress >= 1 && compactionProgress != 1) {
+            compactionProgress = rawCompactionProgress
+        }
     }
 
     /// The plan and what the summary request is built from. A pure function of the chat, run off the main actor.

@@ -44,7 +44,14 @@ struct ComposerView<Host: ChatHost>: Component {
         let caret = Binding<Range<Int>?>(get: { model.caret }, set: { if model.caret != $0 { model.caret = $0 } })
         let thinking = Binding<Bool>(get: { host.thinking }, set: { host.thinking = $0 })
         let clipboard = clipboard, scale = displayScale
+        // Read once, so a queue change (and only that) re-runs the composer; the draft is not read here.
+        let queued = host.queue.items
+        let compacting = host.isCompacting
+        let progress = compacting ? host.compactionProgress ?? 0 : 0
         VStack(alignment: .leading, spacing: Pixels(6)) {
+            if !queued.isEmpty {
+                QueueList(items: queued, generating: generating, host: host, model: model, style: style).equatable()
+            }
             if let notice = model.imageNotice {
                 Text(notice).font(size: 12).foregroundColor(.mutedInk)
                     .accessibilityIdentifier("image-notice")
@@ -59,6 +66,9 @@ struct ComposerView<Host: ChatHost>: Component {
                         AttachmentChip(attachment: attachment, bitmap: model.thumbnails[attachment.id]) { model.remove(attachment.id) }
                     }
                 }
+            }
+            if compacting {
+                CompactingBar(progress: progress).equatable()
             }
             HStack(alignment: .bottom, spacing: Pixels(8)) {
                 TextField("Message", text: draft, selectedOffsets: caret, prompt: Text("Message").foregroundColor(.mutedInk), axis: .vertical)
@@ -86,10 +96,6 @@ struct ComposerView<Host: ChatHost>: Component {
                         SlashList(model: model, style: style)
                     }
                 AttachButton(model: model, style: style).equatable()
-                if host.isCompacting {
-                    Text("Compacting\u{2026}").foregroundColor(.mutedInk)
-                        .accessibilityIdentifier("compacting")
-                }
                 if let client = host.waitingFor {
                     Text(verbatim: "Waiting for \(client)\u{2026}").foregroundColor(.mutedInk)
                         .accessibilityIdentifier("waiting-for-client")
@@ -150,15 +156,21 @@ struct SendButton<Host: ChatHost>: Component, @MainActor Equatable {
     var content: some ElementGroup {
         let host = host, model = model
         if generating {
-            if stopping {
-                Button("Stopping\u{2026}") {}
+            HStack(spacing: Pixels(8)) {
+                // Send queues the message; with nothing in the box it does nothing, as when idle.
+                Button("Send") { model.send() }
                     .buttonStyle(PillButtonStyle(style: style))
-                    .disabled(true)
-                    .accessibilityIdentifier("stopping")
-            } else {
-                Button("Stop") { host.stop() }
-                    .buttonStyle(PillButtonStyle(style: style))
-                    .accessibilityIdentifier("stop")
+                    .accessibilityIdentifier("send")
+                if stopping {
+                    Button("Stopping\u{2026}") {}
+                        .buttonStyle(PillButtonStyle(style: style))
+                        .disabled(true)
+                        .accessibilityIdentifier("stopping")
+                } else {
+                    Button("Stop") { host.stop() }
+                        .buttonStyle(PillButtonStyle(style: style))
+                        .accessibilityIdentifier("stop")
+                }
             }
         } else {
             Button("Send") { model.send() }

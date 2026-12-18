@@ -46,6 +46,33 @@ import Testing
         }
     }
 
+    /// Two queued messages above the box: a keystroke costs the same, since the queue list does not read the draft.
+    @Test func typingWithQueueStaysInBudget() async throws {
+        try await withFixture(script: ["tokens": (0..<400).map { "w\($0) " }, "delayMs": 50], withModels: true) { f in
+            await f.app.refreshModels()
+            await f.app.select(model: try f.model(AppFixture.small))
+            let window = try TestWindow(size: Size(width: Pixels(1100), height: Pixels(750))) { rootView(app: f.app) }
+            window.tick(); window.tick()
+            let session = try #require(f.app.current)
+            session.send("go")
+            #expect(await waitUntil { session.isGenerating })
+            _ = session.submit("one", images: [])
+            _ = session.submit("two", images: [])
+            for _ in 0..<20 { window.tick(); try? await Task.sleep(for: .milliseconds(5)) }
+            try window.typeText("a", into: window.element(identifier: "composer"))
+            let first = window.lastFrameWork.elementRequests
+            var later: [Int] = []
+            for ch in ["b", "c", "d"] {
+                window.typeText(ch)
+                later.append(window.lastFrameWork.elementRequests)
+            }
+            print("KEYSTROKE-QUEUE first=\(first) later=\(later)")
+            #expect(first <= Self.firstKeyBudget, "first key: \(first)")
+            #expect(later.allSatisfy { $0 <= Self.laterKeyBudget }, "later keys: \(later)")
+            session.stop()
+        }
+    }
+
     static let firstKeyBudget = 47
     static let laterKeyBudget = 47
 }

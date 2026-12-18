@@ -4,6 +4,8 @@ import Foundation
 /// What the user chose for a tool call that asked first.
 enum ToolApproval: Sendable {
     case allowOnce, allowAlways, deny, stopped
+    /// A queued message was chosen to steer: the call is declined and the reply moves on to that message.
+    case steered
 }
 
 /// State of one user turn's tool loop, and the loop's fixed strings and limits.
@@ -107,7 +109,14 @@ extension ChatSession {
             for (index, entry) in calls.enumerated() {
                 let carryOn = await processCall(entry.blockID, entry.call, turn: &turn, app: app)
                 markFinished(entry.blockID)
-                if carryOn { continue }
+                if carryOn {
+                    // A steer waits for the step boundary: later calls are not run, and a running call is never cut.
+                    if queue.hasSteering, index + 1 < calls.count {
+                        settle(Array(calls[(index + 1)...]), as: .notRun)
+                        break
+                    }
+                    continue
+                }
                 settle(Array(calls[(index + 1)...]), as: .stopped)
                 return false
             }
@@ -117,17 +126,22 @@ extension ChatSession {
         turn.contextFullRetried = false
         app.persist(self)
         // Read every step, so a change in Settings applies from the next step of a running turn. 0 is no limit.
-        let limit = await app.currentPermissions().maxToolSteps
-        if limit > 0, turn.steps >= limit {
-            log.appendNotice(.info, ToolTurn.stepCapNotice(limit))
-            endedOnLimit = true
-            return false
-        }
+        if await reachedStepLimit(turn: turn, app: app) { return false }
         if claimPaused {
             claimPaused = false
             _ = await takeEngineTurn(app, atFront: true)
         }
         return !stopRequested
+    }
+
+    /// Whether this turn has used its steps. Read every step, so a change in Settings applies at once. Says so in the chat
+    /// when it has, and the run ends on the limit.
+    func reachedStepLimit(turn: ToolTurn, app: AppModel) async -> Bool {
+        let limit = await app.currentPermissions().maxToolSteps
+        guard limit > 0, turn.steps >= limit else { return false }
+        log.appendNotice(.info, ToolTurn.stepCapNotice(limit))
+        endedOnLimit = true
+        return true
     }
 
     /// Decides, asks if needed and runs one call. Returns false when Stop ended the turn.
@@ -164,9 +178,13 @@ extension ChatSession {
             log.updateTool(blockID) { $0.status = .awaitingApproval; $0.askReason = reason }
             app.persist(self)
             var waited = false
+            beforeApproval?()
             let choice = await withCheckedContinuation { (c: CheckedContinuation<ToolApproval, Never>) in
                 if stopRequested {
                     c.resume(returning: .stopped)
+                } else if queue.hasSteering {
+                    // A steer that came while the permissions were read waits for no answer.
+                    c.resume(returning: .steered)
                 } else {
                     approvals[blockID] = c
                     app.sleepGuard.approvalWaitStarted()
@@ -180,7 +198,7 @@ extension ChatSession {
             case .stopped:
                 log.updateTool(blockID) { $0.status = .stopped }
                 return false
-            case .deny:
+            case .deny, .steered:
                 finish(blockID, .denied, ToolTurn.denied)
                 return true
             case .allowAlways:

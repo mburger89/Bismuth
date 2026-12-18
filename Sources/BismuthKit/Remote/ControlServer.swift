@@ -31,6 +31,8 @@ public final class ControlServer {
         /// Accepted from the network listener, so it must be a phone.
         let viaNetwork: Bool
         var kind = ClientKind.terminal
+        /// The protocol version this connection speaks: the terminal's must match exactly, a phone's is negotiated.
+        var version = RemoteProtocol.version
         var greeted = false
         /// Sent `attach` and not `detach`: it gets the app-wide events, and `chatSwitched` when the open chat changes.
         var attached = false
@@ -51,6 +53,10 @@ public final class ControlServer {
         var isPhone: Bool { if case .phone = kind { true } else { false } }
         var deviceID: UUID? { if case .phone(let id) = kind { id } else { nil } }
         var holder: SessionHolder { isPhone ? .connection(id) : .window }
+        /// Who takes a queued message to edit it: every connection, the terminal too, so a take is a confirmed hand-off.
+        var queueHolder: SessionHolder { .connection(id) }
+        /// Knows the queue (protocol v3): the terminal, or a phone that negotiated 3 or more.
+        var hasQueue: Bool { version >= 3 }
     }
 
     private let app: AppModel
@@ -72,6 +78,7 @@ public final class ControlServer {
     private var observationGeneration = 0
     private var trackedChatID: UUID?
     private var lastFlags = RemoteFlags()
+    private var lastQueue: [RemoteQueueItem] = []
     private var lastCard = TaskCard()
     private var lastLoad: String?
     private var lastChatsRevision = 0
@@ -111,6 +118,7 @@ public final class ControlServer {
         for client in clients.values {
             client.feed = nil
             client.attached = false
+            app.releaseTaken(by: client.queueHolder)
             if client.isPhone { app.releaseAll(heldBy: client.holder) }
         }
         clients = [:]
@@ -181,6 +189,8 @@ public final class ControlServer {
         client.attached = false
         client.chat = nil
         clients[client.id] = nil
+        // Whatever it took to edit goes back in the queue before its chats are released.
+        app.releaseTaken(by: client.queueHolder)
         if client.isPhone { app.releaseAll(heldBy: client.holder) }
         updateObservation()
     }
@@ -309,6 +319,8 @@ public final class ControlServer {
             } else {
                 reply(client, id, runCommand("model", argument: name, in: session(of: client), for: client))
             }
+        case .steerQueued, .deleteQueued, .takeQueued, .confirmTaken:
+            reply(client, id, queueRequest(client, message.request))
         case .registerPush, .foreground, .sendImages, .stopChat, .switchModel, .forgetThisPhone:
             guard phone else {
                 reply(client, id, .refused("Not supported yet."))
@@ -343,10 +355,12 @@ public final class ControlServer {
                 return
             }
             // The version is settled before the code is spent, so a phone that must update can pair again afterwards.
-            if case .failure(let gap) = RemoteProtocol.negotiate(phone: minVersion...maxVersion, mac: RemoteProtocol.phoneVersions) {
+            let negotiated = RemoteProtocol.negotiate(phone: minVersion...maxVersion, mac: RemoteProtocol.phoneVersions)
+            if case .failure(let gap) = negotiated {
                 finish(client, id: id, .versionMismatch(updatePhone: gap == .updatePhone))
                 return
             }
+            if case .success(let version) = negotiated { client.version = version }
             guard pairing.redeem(code) else {
                 finish(client, id: id, .refused("That pairing code isn't valid."))
                 return
@@ -374,6 +388,7 @@ public final class ControlServer {
             switch RemoteProtocol.negotiate(phone: minVersion...maxVersion, mac: RemoteProtocol.phoneVersions) {
             case .failure(let gap): finish(client, id: id, .versionMismatch(updatePhone: gap == .updatePhone))
             case .success(let version):
+                client.version = version
                 becomePhone(client, deviceID: deviceID)
                 reply(client, id, .helloPhone(version: version, appVersion: Self.appVersion, macName: Self.macName,
                                               commands: Self.commandInfos))
@@ -517,7 +532,8 @@ public final class ControlServer {
         case .message(let parsed):
             message = parsed
         }
-        guard !session.isGenerating else { return .refused(Self.stillRunning) }
+        // A v3 client may send into a running reply: it is queued.
+        guard client.hasQueue || !session.isGenerating else { return .refused(Self.stillRunning) }
         guard !message.isEmpty || !imagePaths.isEmpty || !uploads.isEmpty else { return .refused("Nothing to send.") }
         guard !client.isPhone || imagePaths.isEmpty else { return .refused("Photos aren't supported yet.") }
         var images: [ImageAttachment] = []
@@ -551,6 +567,15 @@ public final class ControlServer {
             if let target = session.attachmentTarget { for image in images { ComposerModel.discard(image, target: target) } }
             return .refused("The chat changed; send again.")
         }
+        if client.hasQueue {
+            switch session.submit(message, images: images, by: client.holder) {
+            case .sent: return .ok
+            case .queued(let itemID): return .queued(itemID: itemID)
+            case .refused(let refusal):
+                if let target = session.attachmentTarget { for image in images { ComposerModel.discard(image, target: target) } }
+                return .refused(refusal)
+            }
+        }
         guard !session.isGenerating else {
             if let target = session.attachmentTarget { for image in images { ComposerModel.discard(image, target: target) } }
             return .refused(Self.stillRunning)
@@ -560,6 +585,49 @@ public final class ControlServer {
             return .refused(refusal)
         }
         return .ok
+    }
+
+    /// `steerQueued`, `deleteQueued`, `takeQueued` and `confirmTaken`: the queue requests of a v3 client.
+    private func queueRequest(_ client: Client, _ request: RemoteRequest) -> RemoteReply {
+        guard client.hasQueue else { return .refused("Not supported.") }
+        guard let session = session(of: client) else { return .refused("No chat is open.") }
+        switch request {
+        case .steerQueued(let itemID):
+            switch session.steerQueued(itemID, by: client.holder) {
+            case .steering, .gone: return .ok
+            case .sentQueue: return .line("Nothing is running; sending the queue.")
+            case .refused(let line): return .refused(line)
+            }
+        case .deleteQueued(let itemID):
+            session.deleteQueued(itemID)
+            return .ok
+        case .takeQueued(let itemID):
+            let label = client.isPhone ? "iPhone" : "Terminal"
+            guard let taken = session.takeQueued(itemID, by: client.queueHolder, label: label) else { return .ok }
+            return .takenMessage(itemID: taken.id, text: taken.text, imageCount: taken.images.count)
+        case .confirmTaken(let itemID):
+            session.confirmTaken(itemID, by: client.queueHolder)
+            return .ok
+        default:
+            return .refused("Not supported.")
+        }
+    }
+
+    private func queueItems(of session: ChatSession) -> [RemoteQueueItem] {
+        session.queue.items.map { item in
+            switch item.state {
+            case .queued: RemoteQueueItem(id: item.id, text: item.text, imageCount: item.images.count, state: .queued)
+            case .steering: RemoteQueueItem(id: item.id, text: item.text, imageCount: item.images.count, state: .steering)
+            case .taken(_, let label):
+                RemoteQueueItem(id: item.id, text: item.text, imageCount: item.images.count, state: .taken, takenBy: label)
+            }
+        }
+    }
+
+    private func remoteBlock(_ block: ChatBlock, in session: ChatSession, clipped: Bool = true) -> RemoteBlock {
+        var remote = clipped ? RemoteBlock.clipped(StoredBlock(block)) : RemoteBlock(block: StoredBlock(block))
+        if session.log.steeredUserIDs.contains(block.id) { remote.steered = true }
+        return remote
     }
 
     /// Runs a registry command through the terminal's host and turns what it did into the reply.
@@ -712,7 +780,13 @@ public final class ControlServer {
 
     private func flags(of session: ChatSession) -> RemoteFlags {
         RemoteFlags(generating: session.isGenerating, stopping: session.isStopping, compacting: session.isCompacting,
-                    thinking: session.thinking)
+                    thinking: session.thinking,
+                    compactionProgress: session.isCompacting ? Self.quantized(session.compactionProgress ?? 0) : nil)
+    }
+
+    /// Progress rounded down to a multiple of 0.05, so the phones hear of it in 5% steps.
+    static func quantized(_ progress: Double) -> Double {
+        (progress * 20 + 1e-9).rounded(.down) / 20
     }
 
     private func title(of session: ChatSession) -> String {
@@ -728,6 +802,7 @@ public final class ControlServer {
         let feed = feeds[session.id] ?? makeFeed(for: session)
         if client.isPhone, !clients.values.contains(where: { $0.isPhone && $0.feed === feed }) {
             feed.phoneFlags = flags(of: session)
+            feed.phoneQueue = queueItems(of: session)
             feed.phoneCard = session.cardState.current
         }
         feed.add(clientID: client.id, connection: client.connection)
@@ -737,11 +812,12 @@ public final class ControlServer {
         if client.isPhone { rearm() }
         let blocks = session.log.blocks
         let count = max(0, min(lastBlocks, blocks.count))
-        let tail = blocks.suffix(count).map { RemoteBlock.clipped(StoredBlock($0)) }
+        let tail = blocks.suffix(count).map { remoteBlock($0, in: session) }
         return RemoteSnapshot(chatID: session.id, title: title(of: session), modelName: app.currentModel?.displayName,
                               card: session.cardState.current, blocks: tail, hasMoreBefore: blocks.count > count,
                               flags: flags(of: session), permissionLevel: session.permissionLevel ?? app.permissionSettings.level,
-                              loadLine: loadLine, sandboxOff: app.permissionSettings.scopes.sandbox ? nil : true)
+                              loadLine: loadLine, sandboxOff: app.permissionSettings.scopes.sandbox ? nil : true,
+                              queue: client.hasQueue ? queueItems(of: session) : nil)
     }
 
     private func makeFeed(for session: ChatSession) -> ChatFeed {
@@ -775,13 +851,13 @@ public final class ControlServer {
         let blocks = session.log.blocks
         guard let index = blocks.firstIndex(where: { $0.id == before }) else { return .refused("No such block.") }
         let start = max(0, index - max(0, count))
-        return .blocks(blocks[start..<index].map { RemoteBlock.clipped(StoredBlock($0)) }, hasMoreBefore: start > 0)
+        return .blocks(blocks[start..<index].map { remoteBlock($0, in: session) }, hasMoreBefore: start > 0)
     }
 
     private func fullBlock(_ client: Client, blockID: String) -> RemoteReply {
         guard let session = session(of: client) else { return .refused("No chat is open.") }
         guard let block = session.log.blocks.first(where: { $0.id == blockID }) else { return .refused("No such block.") }
-        return .blocks([RemoteBlock(block: StoredBlock(block))], hasMoreBefore: false)
+        return .blocks([remoteBlock(block, in: session, clipped: false)], hasMoreBefore: false)
     }
 
     // MARK: - App-wide changes
@@ -820,6 +896,7 @@ public final class ControlServer {
         let session = app.current
         trackedChatID = session?.id
         lastFlags = session.map(flags(of:)) ?? RemoteFlags()
+        lastQueue = session.map(queueItems(of:)) ?? []
         lastCard = session?.cardState.current ?? TaskCard()
         lastLoad = loadLine
         lastChatsRevision = app.chatsRevision
@@ -840,14 +917,18 @@ public final class ControlServer {
                 _ = feed.session.isGenerating
                 _ = feed.session.isStopping
                 _ = feed.session.isCompacting
+                _ = feed.session.compactionProgress
                 _ = feed.session.thinking
+                _ = feed.session.queue
                 _ = feed.session.cardState
             }
             if let session = app.current {
                 _ = session.isGenerating
                 _ = session.isStopping
                 _ = session.isCompacting
+                _ = session.compactionProgress
                 _ = session.thinking
+                _ = session.queue
                 _ = session.cardState
             }
         } onChange: { [weak self, generation = observationGeneration] in
@@ -878,6 +959,7 @@ public final class ControlServer {
         if session?.id != trackedChatID {
             trackedChatID = session?.id
             lastFlags = session.map(flags(of:)) ?? RemoteFlags()
+            lastQueue = session.map(queueItems(of:)) ?? []
             lastCard = session?.cardState.current ?? TaskCard()
             // The clients' journals follow the window's chat only when they attach again (the snapshot comes with it).
             if let session {
@@ -891,6 +973,11 @@ public final class ControlServer {
             if flags != lastFlags {
                 lastFlags = flags
                 post(.flagsChanged(flags), to: followingClients)
+            }
+            let queue = queueItems(of: session)
+            if queue != lastQueue {
+                lastQueue = queue
+                post(.queueChanged(queue), to: followingClients)
             }
             let card = session.cardState.current
             if card != lastCard {
@@ -935,6 +1022,11 @@ public final class ControlServer {
             if flags != feed.phoneFlags {
                 feed.phoneFlags = flags
                 post(.flagsChanged(flags), to: followers)
+            }
+            let queue = queueItems(of: feed.session)
+            if queue != feed.phoneQueue {
+                feed.phoneQueue = queue
+                post(.queueChanged(queue), to: followers.filter(\.hasQueue))
             }
             let card = feed.session.cardState.current
             if card != feed.phoneCard {

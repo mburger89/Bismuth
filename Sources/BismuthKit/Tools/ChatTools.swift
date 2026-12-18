@@ -68,7 +68,7 @@ extension ChatSession {
     /// the goal, plan and decisions stay. Model- and user-set goals stay.
     func seedGoalFromRequest(after blockID: String) {
         guard let request = log.blocks.reversed().lazy.compactMap({ block -> String? in
-            if case .user(_, let text, _) = block { text } else { nil }
+            if case .user(let id, let text, _) = block, !self.log.steeredUserIDs.contains(id) { text } else { nil }
         }).first, let text = TaskCard.goalText(fromRequest: request) else { return }
         var card = cardState.current
         if let old = card.goal {
@@ -90,7 +90,9 @@ extension ChatSession {
     /// True when the newest block before the latest request is the model's answer (compaction dividers do not count).
     /// A notice, a tool block or a request there means the earlier run was cut short.
     private func previousRunEndedWithAnswer() -> Bool {
-        guard let requestIndex = log.blocks.lastIndex(where: { if case .user = $0 { true } else { false } }) else { return false }
+        guard let requestIndex = log.blocks.lastIndex(where: {
+            if case .user(let id, _, _) = $0 { !self.log.steeredUserIDs.contains(id) } else { false }
+        }) else { return false }
         for block in log.blocks[..<requestIndex].reversed() {
             switch block {
             case .compaction: continue

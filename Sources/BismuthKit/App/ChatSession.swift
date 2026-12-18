@@ -37,6 +37,8 @@ public final class ChatSession: ChatHost {
     /// is a repeat while the file is unchanged.
     @ObservationIgnored var wholeFileReads: [String: (blockID: String, stamp: RepeatRead.Stamp)] = [:]
     public private(set) var isGenerating = false
+    /// The messages waiting behind the running reply; sent as one message when it ends.
+    public private(set) var queue = MessageQueue()
     /// True from Stop until the reply has settled (a load or a cancel can take a moment).
     public private(set) var isStopping = false
     /// Who started the reply that is running (or ran last): the window, or a phone connection.
@@ -88,12 +90,26 @@ public final class ChatSession: ChatHost {
     @ObservationIgnored private(set) var startedFromPhone = false
     /// Whether the current run's ending is pushed; a compaction on its own is not.
     @ObservationIgnored private var pushesOnEnd = true
+    /// How the run that just ended is pushed; held until the queue has had its turn (no push when it starts the next reply).
+    @ObservationIgnored private var pendingPush: ReplyOutcome?
     /// The running tool, so Stop can cancel it.
     @ObservationIgnored var toolTask: Task<ToolOutput, any Error>?
     /// The tool block that is running now. Calls in one chat run one at a time, so a queue for the browser belongs to it.
     @ObservationIgnored var runningToolBlockID: String?
     /// True while this reply has given up the engine for a tool call.
     @ObservationIgnored var claimPaused = false
+    /// True while the step's generate is streaming, so a steer can cut it.
+    @ObservationIgnored private var streamingGenerate = false
+    /// A steer asked to cut the streaming generate; it is not a Stop.
+    @ObservationIgnored private var steerCutRequested = false
+    /// True once the chat is being deleted: nothing may be queued or sent from here on.
+    @ObservationIgnored private var discarding = false
+    /// Test hook: runs just before a call that must ask opens its approval prompt.
+    @ObservationIgnored var beforeApproval: (@MainActor () -> Void)?
+    /// Test hook: runs after the step is marked streaming and before the generate is asked for.
+    @ObservationIgnored var beforeGenerate: (@MainActor () -> Void)?
+    /// An id no other chat of the app has used for a queued message (nil without an app: the queue numbers its own).
+    private func nextQueueID() -> String? { app?.nextQueueID() }
     /// This run's place in the engine turn line, and whether it has the turn now.
     @ObservationIgnored var turnID = UUID()
     @ObservationIgnored var holdsTurn = false
@@ -119,6 +135,10 @@ public final class ChatSession: ChatHost {
     }
     /// True while a compaction runs (its summary is being written); the status line reads "Compacting…".
     public internal(set) var isCompacting = false
+    /// How far the running compaction is, 0 to 1, in steps of at least 0.01; nil when none runs.
+    public internal(set) var compactionProgress: Double?
+    /// The finer value behind `compactionProgress`; not observed, so a token never re-renders anything.
+    @ObservationIgnored var rawCompactionProgress = 0.0
     /// What the engine reported for the last finished generate, and how many messages that prompt held.
     @ObservationIgnored var promptBaseline: (baseline: PromptBaseline, messageCount: Int)?
     /// A `/compact` typed during a run: it runs before the next generate, or right after the run.
@@ -158,6 +178,7 @@ public final class ChatSession: ChatHost {
         createdAt = record.createdAt
         log = ChatLog(blocks: record.blocks.map(\.chatBlock))
         log.settleInterruptedTools()
+        log.restoreSteered(Set(record.steeredUserIDs ?? []))
         lastReplyModelID = record.modelID
         permissionLevel = record.permissionLevel
         cardState = record.taskCard ?? TaskCardState()
@@ -223,15 +244,182 @@ public final class ChatSession: ChatHost {
     public func send(_ text: String, images: [ImageAttachment], by holder: SessionHolder) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isGenerating, !trimmed.isEmpty || !images.isEmpty else { return nil }
-        if !images.isEmpty, let app {
-            let length = app.imageContextLength
-            if length > 0, !ImagePolicy.fits(images: images, contextLength: length, canSee: app.loadedCanSeeImages) { return Self.imagesTooBig }
-        }
+        if !imagesFit(images) { return Self.imagesTooBig }
         startedBy = holder
         log.appendUser(trimmed, images: images)
         app?.persist(self)
         startReply()
         return nil
+    }
+
+    /// The check `send` makes: whether `images` fit the model's context.
+    private func imagesFit(_ images: [ImageAttachment]) -> Bool {
+        guard !images.isEmpty, let app else { return true }
+        let length = app.imageContextLength
+        return length <= 0 || ImagePolicy.fits(images: images, contextLength: length, canSee: app.loadedCanSeeImages)
+    }
+
+    // MARK: - Queue
+
+    public func submit(_ text: String, images: [ImageAttachment]) -> SubmitOutcome { submit(text, images: images, by: .window) }
+    public func sendQueue() -> String? { sendQueue(by: .window) }
+    public func steerQueued(_ id: String) -> SteerOutcome { steerQueued(id, by: .window) }
+    public func takeQueued(_ id: String) -> QueuedMessage? { takeQueued(id, by: .window, label: "") }
+
+    static let nothingToSend = "Nothing to send."
+
+    /// Sends the message, or queues it while a reply runs. With a queue waiting and no reply, the queued messages go first and
+    /// this one last, as one message.
+    public func submit(_ text: String, images: [ImageAttachment], by holder: SessionHolder) -> SubmitOutcome {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let empty = trimmed.isEmpty && images.isEmpty
+        guard !discarding else { return .refused(Self.nothingToSend) }
+        if isGenerating {
+            guard !empty else { return .refused(Self.nothingToSend) }
+            return .queued(queue.add(text: trimmed, images: images, holder: holder, id: nextQueueID()))
+        }
+        guard !empty || !queue.isEmpty else { return .refused(Self.nothingToSend) }
+        let batch = nextBatch()
+        if batch.isEmpty {
+            guard !empty else { return .refused(Self.nothingToSend) }
+            if let refusal = send(trimmed, images: images, by: holder) { return .refused(refusal) }
+            return .sent
+        }
+        // Leftovers whose pictures leave no room for this message's go on their own; the message waits behind them.
+        let joinedImages = batch.flatMap(\.images) + images
+        if !images.isEmpty, joinedImages.count > ComposerModel.imagesPerMessage || !imagesFit(joinedImages) {
+            if let refusal = start(batch, adding: [], startedBy: holder) { return .refused(refusal) }
+            return .queued(queue.add(text: trimmed, images: images, holder: holder, id: nextQueueID()))
+        }
+        let last = empty ? [] : [QueuedMessage(id: "", text: trimmed, images: images, state: .queued, holder: holder)]
+        if let refusal = start(batch, adding: last, startedBy: holder) { return .refused(refusal) }
+        return .sent
+    }
+
+    /// Sends the queued messages now as one message. Returns the refusal line (the queue stays as it was), nil when sent or
+    /// when nothing was waiting (or a reply is running).
+    public func sendQueue(by holder: SessionHolder) -> String? {
+        guard !isGenerating else { return nil }
+        let batch = nextBatch()
+        guard !batch.isEmpty else { return nil }
+        return start(batch, adding: [], startedBy: holder)
+    }
+
+    /// Steers with a queued message. While a reply runs it is marked to steer (the reply loop acts on that); with none running
+    /// the queue is sent instead.
+    public func steerQueued(_ id: String, by holder: SessionHolder) -> SteerOutcome {
+        if isGenerating {
+            guard queue.markSteering(id) else { return .gone }
+            if !approvals.isEmpty {
+                let waiting = approvals
+                approvals = [:]
+                for continuation in waiting.values { continuation.resume(returning: .steered) }
+            } else if streamingGenerate { requestSteerCut() }
+            return .steering
+        }
+        // A message another connection has taken is not sendable, so nothing would go.
+        guard queue.items.contains(where: { item in
+            if case .taken = item.state { return false }
+            return item.id == id
+        }) else { return .gone }
+        if let refusal = sendQueue(by: holder) { return .refused(refusal) }
+        return .sentQueue
+    }
+
+    /// Cuts the streaming generate so the steering message goes in at once. Not a Stop.
+    private func requestSteerCut() {
+        guard !steerCutRequested, let requestID, let engine = app?.engine else { return }
+        steerCutRequested = true
+        Task { await engine.cancel(requestID: requestID) }
+    }
+
+    /// Removes a queued message and discards its image files. Does nothing when it is missing or taken.
+    public func deleteQueued(_ id: String) {
+        guard let removed = queue.remove(id) else { return }
+        discard(removed.images)
+        queueChanged()
+    }
+
+    /// The window's take removes the message at once, its images moving to the caller. A connection's take marks it taken
+    /// (hand-off) until `confirmTaken` or `releaseTaken`.
+    public func takeQueued(_ id: String, by holder: SessionHolder, label: String) -> QueuedMessage? {
+        let taken: QueuedMessage?
+        if holder == .window {
+            taken = queue.remove(id)
+        } else {
+            taken = queue.markTaken(id, by: holder, label: label)
+        }
+        if taken != nil { queueChanged() }
+        return taken
+    }
+
+    /// Removes a message its taker has sent on, and discards the Mac's copies of its images.
+    public func confirmTaken(_ id: String, by holder: SessionHolder) {
+        guard let removed = queue.confirmTaken(id, by: holder) else { return }
+        discard(removed.images)
+        queueChanged()
+    }
+
+    /// Puts everything `holder` took back in the queue.
+    public func releaseTaken(by holder: SessionHolder) {
+        queue.releaseTaken(by: holder)
+        queueChanged()
+    }
+
+    /// Empties the queue and discards its image files (the chat is going).
+    func dropQueue() {
+        discarding = true
+        let images = queue.items.flatMap(\.images)
+        queue = MessageQueue()
+        discard(images)
+    }
+
+    private func discard(_ images: [ImageAttachment]) {
+        guard !images.isEmpty, let target = attachmentTarget else { return }
+        for image in images { ComposerModel.discard(image, target: target) }
+    }
+
+    /// Tells the app the queue changed, so a session nobody holds can go once its queue is empty.
+    private func queueChanged() { app?.queueChanged(self) }
+
+    private func nextBatch() -> [QueuedMessage] {
+        queue.nextBatch(maxImages: ComposerModel.imagesPerMessage, fits: { [self] in imagesFit($0) })
+    }
+
+    /// Sends `batch` and `extra` (the message being submitted) as one message and starts the reply. A refusal puts the batch
+    /// back at the front and returns the line.
+    private func start(_ batch: [QueuedMessage], adding extra: [QueuedMessage], startedBy holder: SessionHolder) -> String? {
+        let (text, images) = MessageQueue.join(batch + extra)
+        let tooMany = images.count > ComposerModel.imagesPerMessage
+        if tooMany || !imagesFit(images) {
+            queue.restoreToFront(batch)
+            return tooMany ? ImageIntakeError.tooMany.userMessage : Self.imagesTooBig
+        }
+        startedBy = holder
+        log.appendUser(text, images: images)
+        app?.persist(self)
+        startReply()
+        queueChanged()
+        return nil
+    }
+
+    /// A model switch is over: a queue its stop left behind sends now, to the model that is loaded.
+    func drainAfterModelSwitch() { if !isGenerating, !queue.isEmpty { drainQueue(afterSwitch: true) } }
+
+    /// After a run: steering messages that were never used go back first, then the queue sends as the next reply. The run's
+    /// push waits for this, and goes only when no queued reply started. Nothing sends while the app shuts down or a model
+    /// switch stops the run.
+    private func drainQueue(afterSwitch: Bool = false) {
+        queue.returnSteersToFront()
+        var started = false
+        let stopAllows = afterSwitch || lastStopOrigin == nil || lastStopOrigin == .user
+        if !queue.isEmpty, !isGenerating, stopAllows, !discarding, app?.isShuttingDown != true {
+            let batch = nextBatch()
+            if let first = batch.first { started = start(batch, adding: [], startedBy: first.holder) == nil }
+        }
+        if !started, let outcome = pendingPush { app?.pushReplyEnded(self, outcome: outcome) }
+        pendingPush = nil
+        if !started { queueChanged() }
     }
 
     public func imageNotice() -> String? { app?.imageNotice() }
@@ -457,11 +645,11 @@ public final class ChatSession: ChatHost {
     }
 
     /// Tool calls made since the newest user message: the current run's.
-    private var toolCallsThisRun: Int {
+    var toolCallsThisRun: Int {
         var count = 0
         for block in log.blocks.reversed() {
             switch block {
-            case .user: return count
+            case .user(let id, _, _): if !log.steeredUserIDs.contains(id) { return count }
             case .tool: count += 1
             default: break
             }
@@ -531,7 +719,11 @@ public final class ChatSession: ChatHost {
         holdsTurn = false
         app?.replyStarted(id)
         startAutosave()
-        replyTask = Task { [weak self] in if let self { await body(self) } }
+        replyTask = Task { [weak self] in
+            guard let self else { return }
+            await body(self)
+            drainQueue()
+        }
     }
 
     /// What a stopped run says: why, when a model switch stopped it (one notice, written with the run's end).
@@ -565,7 +757,8 @@ public final class ChatSession: ChatHost {
         }
         if let app {
             app.replyEnded(id)
-            if pushesOnEnd, let outcome { app.pushReplyEnded(self, outcome: outcome) }
+            // The push waits for the queue: no "finished" push when the queue starts the next reply.
+            pendingPush = pushesOnEnd ? outcome : nil
             app.persist(self)
         }
     }
@@ -607,6 +800,7 @@ public final class ChatSession: ChatHost {
             log.appendNotice(.info, stoppedNotice)
             return false
         }
+        appendSteers()
         guard let chosen = resolvedModel(app) else {
             log.failReply("Choose a model first.")
             return false
@@ -663,14 +857,34 @@ public final class ChatSession: ChatHost {
         let parser = sent.isEmpty ? nil : ToolCallParser(format: app.loadedToolFormat,
                                                          specs: offer.mode == .lookup ? sent + offer.mcpSpecs : sent,
                                                          acceptsUnknownNames: offer.mode == .lookup)
+        // A steer that came while the model loaded, the context was prepared or the parameters were built goes in first: no
+        // reply starts that the steering message would only cut. The step is taken again, and does not count twice.
+        if queue.hasSteering, !stopRequested, !Task.isCancelled {
+            requestID = nil
+            turn.steps -= 1
+            toolSteps = turn.steps
+            return true
+        }
         let blocksSent = log.blocks.count
         let compactionSent = newestCompactionID
         log.beginReply(modelName: model.displayName, parser: parser,
                        failedBlocksAllowed: max(0, 1 - turn.malformedCount))
         lastReplyModelID = model.id
         var result: GenerateResult?
+        var failed = false
+        steerCutRequested = false
+        streamingGenerate = true
+        beforeGenerate?()
         do {
+            var sawEvent = false
             for try await event in await app.engine.generate(params) {
+                // A cut asked for before the engine knew the request may have been lost: ask again, now that it runs.
+                if !sawEvent {
+                    sawEvent = true
+                    if steerCutRequested, let requestID { Task { await app.engine.cancel(requestID: requestID) } }
+                }
+                // A steer that came before the stream did cuts it with its first event.
+                if queue.hasSteering { requestSteerCut() }
                 switch event {
                 case .text(let piece):
                     if !markedFirstToken { markedFirstToken = true; FrameMarkers.shared.mark(FrameMarker.replyStart) }
@@ -678,7 +892,7 @@ public final class ChatSession: ChatHost {
                 case .finished(let finished): result = finished
                 }
             }
-            log.finishReply(result, stoppedText: stoppedNotice)
+            log.finishReply(result, stoppedText: steerCutRequested && !stopRequested ? nil : stoppedNotice)
             noteBaseline(result, params: params, tools: sent, model: model, blockCount: blocksSent, compactionID: compactionSent)
         } catch {
             // The projector failed to load on the first image: the model is text-only now, and with no Stop pending
@@ -692,15 +906,31 @@ public final class ChatSession: ChatHost {
                     log.finishReply(nil)
                     log.appendNotice(.info, "This model's image support couldn't be loaded, so the images went as text.")
                     requestID = nil
+                    streamingGenerate = false
+                    steerCutRequested = false
                     _ = log.takeToolCalls()
                     _ = log.takeMalformedReasons()
                     return true
                 }
             } else {
+                failed = true
                 fail(error, app: app)
             }
         }
         requestID = nil
+        streamingGenerate = false
+        let cut = steerCutRequested
+        steerCutRequested = false
+        // A steer cut the step: whatever calls it had are not run, and the loop goes on to the steering message. The step
+        // limit still applies; the steering message then waits and goes after the run.
+        // If the steering message was deleted or taken after the cut, the next step generates again with nothing new; that is
+        // harmless, and the model continues from the partial text.
+        if cut, !failed {
+            settle(log.takeToolCalls(), as: stopRequested ? .stopped : .notRun)
+            _ = log.takeMalformedReasons()
+            if stopRequested { return false }
+            return !(await reachedStepLimit(turn: turn, app: app))
+        }
         // The context was full although the estimate said it fit: compact and take this step again, once.
         if result?.stopReason == .contextFull, !stopRequested, !turn.contextFullRetried {
             log.discardReply()
@@ -720,8 +950,26 @@ public final class ChatSession: ChatHost {
             settle(calls, as: stopRequested ? .stopped : .notRun)
             return false
         }
+        // A steer always cuts a streaming step, so none is left pending here: a reply with no calls is the final answer.
         guard !calls.isEmpty || !malformed.isEmpty else { return false }
         return await runToolCalls(calls, malformed: malformed, turn: &turn, app: app)
+    }
+
+    static let steerImagesDontFit = "Its pictures don't fit in this reply; it stays queued."
+
+    /// Puts the steering messages into the chat as one message. Images that don't fit send them back to wait in the queue.
+    private func appendSteers() {
+        guard !stopRequested, queue.hasSteering else { return }
+        let steers = queue.takeSteers()
+        let (text, images) = MessageQueue.join(steers)
+        if images.count > ComposerModel.imagesPerMessage || !imagesFit(images) {
+            queue.restoreToFront(steers)
+            ui.composer.showError(Self.steerImagesDontFit)
+        } else {
+            log.appendUser(text, images: images, steered: true)
+            app?.persist(self)
+        }
+        queueChanged()
     }
 
     private func fail(_ error: any Error, app: AppModel) {

@@ -20,6 +20,10 @@ enum LocalCommand: Equatable {
     case now(String)
     case next(String)
     case undoClear
+    case queue
+    case steer(Int?)
+    case drop(Int?)
+    case pull(Int?)
     /// `/model` alone (print the numbered list) or `/model N` (pick from the list last printed); a name goes to the
     /// server like any other command.
     case model(Int?)
@@ -73,6 +77,10 @@ enum LocalCommands {
             let steps = argument.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             return steps.isEmpty ? .usage("Use /plan <step>; <step>; … (one step per semicolon).") : .plan(steps)
         case "/undo-clear": return .undoClear
+        case "/queue": return .queue
+        case "/steer": return optionalNumber(argument).map(LocalCommand.steer) ?? .usage("Use /steer [n].")
+        case "/drop": return optionalNumber(argument).map(LocalCommand.drop) ?? .usage("Use /drop [n].")
+        case "/pull": return optionalNumber(argument).map(LocalCommand.pull) ?? .usage("Use /pull [n].")
         case "/model":
             if argument.isEmpty { return .model(nil) }
             return Int(argument).map { .model($0) }
@@ -80,6 +88,12 @@ enum LocalCommands {
         case "/help": return .help
         default: return nil
         }
+    }
+
+    /// No argument gives `.some(nil)`, a number gives `.some(n)`, anything else gives `nil`.
+    private static func optionalNumber(_ argument: String) -> Int?? {
+        if argument.isEmpty { return .some(nil) }
+        return Int(argument).map { .some($0) }
     }
 
     /// One command as `/help` shows it. The names are what `parse` accepts, so a test keeps the two in step.
@@ -117,6 +131,10 @@ enum LocalCommands {
         Entry(names: ["/now"], argument: "<text>", help: "set what is being done now"),
         Entry(names: ["/next"], argument: "<text>", help: "set what comes next"),
         Entry(names: ["/undo-clear"], argument: "", help: "bring back the card that /clear-task emptied"),
+        Entry(names: ["/queue"], argument: "", help: "list the messages waiting to be sent"),
+        Entry(names: ["/steer"], argument: "[n]", help: "send queued message n now (the oldest), steering the reply"),
+        Entry(names: ["/drop"], argument: "[n]", help: "delete queued message n (the newest)"),
+        Entry(names: ["/pull"], argument: "[n]", help: "take queued message n (the newest) back to edit"),
         Entry(names: ["/model"], argument: "[n|name]", help: "list models, numbered; switch by number or name"),
         Entry(names: ["/exit"], argument: "", help: "leave (Bismuth keeps running)"),
         Entry(names: ["/help"], argument: "", help: "this list"),

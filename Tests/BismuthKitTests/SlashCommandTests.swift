@@ -13,6 +13,7 @@ final class CommandStubHost: ChatHost, SlashCommandHost {
     var isGenerating = false
     var thinking = false
     var isCompacting = false
+    var compactionProgress: Double?
     let ui = ChatUIState()
     var sent: [String] = []
     var stops = 0
@@ -251,8 +252,10 @@ final class CommandStubHost: ChatHost, SlashCommandHost {
         let window = try window(host)
         #expect(!present(window, id: "compacting"))
         host.isCompacting = true
+        host.compactionProgress = 0.4
         try await window.runUntil { present(window, id: "compacting") }
-        _ = try window.element(label: "Compacting\u{2026}")
+        _ = try window.element(identifier: "compacting-bar")
+        #expect(try window.element(label: "Compacting") != nil)
         host.isCompacting = false
         try await window.runUntil { !present(window, id: "compacting") }
     }

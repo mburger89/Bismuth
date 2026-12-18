@@ -209,4 +209,23 @@ private func summary(_ blocks: [ChatBlock]) -> [String] {
             #expect(await terminal.finish() == 0)
         }
     }
+
+    @Test func terminalQueuesDuringReplyAndSteers() async throws {
+        try await withServer(script: ["tokens": Array(repeating: "x", count: 200), "delayMs": 50]) { f, _, path in
+            let session = try #require(f.app.current)
+            let terminal = try Terminal(path: path)
+            terminal.start()
+            #expect(await terminal.waitFor("Small Model"))
+            terminal.input.type("first")
+            #expect(await waitUntil { session.isGenerating })
+            terminal.input.type("later")
+            #expect(await terminal.waitFor("Queued."))
+            #expect(await terminal.waitFor("Queued: 1 later"))
+            #expect(session.queue.items.map(\.text) == ["later"])
+            terminal.input.type("/steer")
+            #expect(await terminal.waitFor("steering…"))
+            session.stop()
+            #expect(await terminal.finish() == 0)
+        }
+    }
 }

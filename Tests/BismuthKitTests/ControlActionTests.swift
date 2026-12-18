@@ -73,12 +73,13 @@ private func isUser(_ block: ChatBlock, _ text: String) -> Bool {
         }
     }
 
-    @Test func sendWhileGeneratingIsRefused() async throws {
+    @Test func sendWhileGeneratingIsQueued() async throws {
         try await withServer(script: ["tokens": Array(repeating: "x", count: 200), "delayMs": 20]) { f, _, path in
             let session = try #require(f.app.current)
             let client = try await attached(path)
             #expect(await client.request(.send(text: "one", imagePaths: [])) == .ok)
-            #expect(await client.request(.send(text: "two", imagePaths: [])) == .refused("A reply is still running \u{2014} /stop first."))
+            // The terminal speaks v3: a send into a running reply is queued, not refused.
+            #expect(await client.request(.send(text: "two", imagePaths: [])) == .queued(itemID: "q1"))
             #expect(!session.log.blocks.contains { isUser($0, "two") })
             #expect(await client.request(.stop) == .ok)
             #expect(await waitUntil { !session.isGenerating })

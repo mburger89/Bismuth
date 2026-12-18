@@ -19,7 +19,12 @@ struct FeedTranslator {
     /// Tool blocks already announced as waiting for approval, so a later update of the same block does not announce again.
     private var announced: Set<String> = []
 
-    mutating func events(from changes: [LogChange]) -> [RemoteEvent] {
+    mutating func events(from changes: [LogChange], steered: Set<String> = []) -> [RemoteEvent] {
+        func remote(_ block: ChatBlock) -> RemoteBlock {
+            var out = RemoteBlock.clipped(StoredBlock(block))
+            if steered.contains(block.id) { out.steered = true }
+            return out
+        }
         var out: [RemoteEvent] = []
         // Consecutive text for one block becomes one event, built without re-copying the text per piece.
         var pending: (id: String, text: String)?
@@ -35,10 +40,10 @@ struct FeedTranslator {
             flush()
             switch change {
             case .appended(let block):
-                out.append(.blockAppended(RemoteBlock.clipped(StoredBlock(block))))
+                out.append(.blockAppended(remote(block)))
                 announce(block, into: &out)
             case .updated(let block):
-                out.append(.blockChanged(RemoteBlock.clipped(StoredBlock(block))))
+                out.append(.blockChanged(remote(block)))
                 announce(block, into: &out)
             case .truncated(let after):
                 announced = []
@@ -97,7 +102,7 @@ struct EventTarget: Sendable {
 /// Everything that goes to the terminals after the main actor has decided it, in the order it was decided.
 enum PumpItem: Sendable {
     /// A feed's drained journal for its subscribers whose `after` is below `sequence`.
-    case changes(feed: Int, subscribers: FeedSubscribers, sequence: Int, [LogChange])
+    case changes(feed: Int, subscribers: FeedSubscribers, sequence: Int, [LogChange], steered: Set<String> = [])
     /// Events for named clients (flags, card, chat switch, load, chat list).
     case events([RemoteEvent], to: [EventTarget])
     /// A reply to one client's request, in line with the events so it never overtakes one decided before it.
@@ -124,8 +129,8 @@ final class EventPump: @unchecked Sendable {
             }
             for await item in stream {
                 switch item {
-                case .changes(let feed, let subscribers, let sequence, let changes):
-                    let events = translators[feed, default: FeedTranslator()].events(from: changes)
+                case .changes(let feed, let subscribers, let sequence, let changes, let steered):
+                    let events = translators[feed, default: FeedTranslator()].events(from: changes, steered: steered)
                     let encoded = lines(events)
                     guard !encoded.isEmpty else { continue }
                     for target in subscribers.snapshot() where sequence > target.after {
@@ -168,6 +173,7 @@ final class ChatFeed {
     /// What the phones following this feed were last told, so `flagsChanged` and `cardChanged` go out only on a change.
     var phoneFlags: RemoteFlags?
     var phoneCard: TaskCard?
+    var phoneQueue: [RemoteQueueItem]?
     private let id: Int
     private let subscribers = FeedSubscribers()
     private let pump: EventPump
@@ -220,7 +226,7 @@ final class ChatFeed {
         draining = false
         guard !changes.isEmpty else { return }
         sequence += 1
-        pump.yield(.changes(feed: id, subscribers: subscribers, sequence: sequence, changes))
+        pump.yield(.changes(feed: id, subscribers: subscribers, sequence: sequence, changes, steered: session.log.steeredUserIDs))
     }
 
     private func logChanged() {

@@ -20,12 +20,14 @@ struct ChatBlockView: Component, @MainActor Equatable {
     var defaultCollapsed: Bool?
     /// A compaction block's divider count (`ChatUIState.compactionSteps`); 0 for any other block.
     var steps = 0
+    /// A user message that was sent into a running reply (`ChatLog.steeredUserIDs`); it gets a caption.
+    var steered = false
 
     /// Equal while every stored input that shapes the output is: the block by value, the class input by identity, the
     /// default collapse, and which bindings and closures are present. A binding's value is not compared: the body
     /// reads it through `@Observable` (`ChatUIState.overrides`), which re-evaluates the row whatever `==` says.
     static func == (l: ChatBlockView, r: ChatBlockView) -> Bool {
-        l.block == r.block && l.steps == r.steps && l.ui === r.ui && l.defaultCollapsed == r.defaultCollapsed
+        l.block == r.block && l.steps == r.steps && l.steered == r.steered && l.ui === r.ui && l.defaultCollapsed == r.defaultCollapsed
             && (l.collapsed == nil) == (r.collapsed == nil) && (l.onEdit == nil) == (r.onEdit == nil)
             && (l.onApprove == nil) == (r.onApprove == nil) && (l.onDeny == nil) == (r.onDeny == nil)
     }
@@ -33,7 +35,7 @@ struct ChatBlockView: Component, @MainActor Equatable {
     var content: some ElementGroup {
         VStack(alignment: .leading, spacing: 0) {
             switch block {
-            case .user(let id, let text, let images): UserBubble(blockID: id, text: text, images: images, ui: ui, onEdit: onEdit).equatable()
+            case .user(let id, let text, let images): UserBubble(blockID: id, text: text, images: images, ui: ui, onEdit: onEdit, steered: steered).equatable()
             case .assistantText: Spacer(minLength: 0).frame(height: 0)   // rendered as `ReplyPiece` rows
             case .thinking(let id, let text): ThinkingRow(id: id, text: text, collapsed: collapsed, defaultCollapsed: defaultCollapsed).equatable()
             case .notice(_, let kind, let text): NoticeRow(id: block.id, kind: kind, text: text).equatable()
@@ -65,10 +67,11 @@ struct UserBubble: Component, @MainActor Equatable {
     var images: [ImageAttachment] = []
     let ui: ChatUIState
     var onEdit: ((String, String) -> Void)?
+    var steered = false
 
     /// Every input but the closure's value: `ui.editingID` and `ui.editDraft` are read through `@Observable`.
     static func == (l: UserBubble, r: UserBubble) -> Bool {
-        l.blockID == r.blockID && l.text == r.text && l.images == r.images && l.ui === r.ui && (l.onEdit == nil) == (r.onEdit == nil)
+        l.blockID == r.blockID && l.text == r.text && l.images == r.images && l.steered == r.steered && l.ui === r.ui && (l.onEdit == nil) == (r.onEdit == nil)
     }
 
     var content: some ElementGroup {
@@ -101,6 +104,10 @@ struct UserBubble: Component, @MainActor Equatable {
                         }
                     }
                     if !text.isEmpty { Text(text).font(size: 13) }
+                    if steered {
+                        Text("Sent while working").font(size: 11).foregroundColor(.mutedInk)
+                            .accessibilityIdentifier("steered-caption")
+                    }
                     if onEdit != nil {
                         Button { ui.editDraft = text; ui.editingID = blockID } label: {
                             Text("Edit").font(size: 11).foregroundColor(.mutedInk)

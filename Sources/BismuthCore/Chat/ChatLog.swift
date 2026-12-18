@@ -12,6 +12,8 @@ public struct ChatLog: Sendable, Equatable {
         didSet { if !journaling { journal = [] } }
     }
     private var journal: [LogChange] = []
+    /// Ids of user messages that were steered into a running reply. Not part of `==`.
+    public private(set) var steeredUserIDs: Set<String> = []
 
     private var indexByID: [String: Int] = [:]
     private var counter = 0
@@ -60,10 +62,20 @@ public struct ChatLog: Sendable, Equatable {
     }
 
     @discardableResult
-    public mutating func appendUser(_ text: String, images: [ImageAttachment] = []) -> String {
+    public mutating func appendUser(_ text: String, images: [ImageAttachment] = [], steered: Bool = false) -> String {
         let id = nextID("u")
         append(.user(id: id, text: text, images: images))
+        if steered { steeredUserIDs.insert(id) }
         return id
+    }
+
+    /// On load: marks the user messages that were steered. Ids with no user block in the chat are ignored.
+    public mutating func restoreSteered(_ ids: Set<String>) {
+        steeredUserIDs = ids.filter { indexByID[$0] != nil }
+    }
+
+    private mutating func dropStaleSteeredIDs() {
+        if !steeredUserIDs.isEmpty { steeredUserIDs = steeredUserIDs.filter { indexByID[$0] != nil } }
     }
 
     /// Adds a tool block for a call the model made, queued for approval or running; returns its block id. Text that
@@ -250,12 +262,12 @@ public struct ChatLog: Sendable, Equatable {
         append(.notice(id: nextID("n"), kind: kind, text: text))
     }
 
-    public mutating func finishReply(_ result: GenerateResult?, stoppedText: String = "Stopped.") {
+    public mutating func finishReply(_ result: GenerateResult?, stoppedText: String? = "Stopped.") {
         flushReply()
         guard let result else { return }
         switch result.stopReason {
         case .cancelled:
-            addNotice(.info, stoppedText)
+            if let stoppedText { addNotice(.info, stoppedText) }
         case .contextFull:
             addNotice(.error, "The conversation is longer than this model's context. "
                 + "Start a new chat or raise the context length in model settings.")
@@ -288,6 +300,7 @@ public struct ChatLog: Sendable, Equatable {
                 if journaling { journal.append(.removed(id: block.id)) }
             }
             blocks.removeSubrange(replyStart...)
+            dropStaleSteeredIDs()
         }
         stepCalls = []
         stepMalformed = []
@@ -305,6 +318,7 @@ public struct ChatLog: Sendable, Equatable {
         guard let i = indexByID[blockID], i + 1 < blocks.count else { return }
         for block in blocks[(i + 1)...] { indexByID[block.id] = nil }
         blocks.removeSubrange((i + 1)...)
+        dropStaleSteeredIDs()
         if journaling { journal.append(.truncated(after: blockID)) }
         toolRevision += 1
         openBlockID = nil
