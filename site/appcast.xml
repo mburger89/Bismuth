@@ -1,0 +1,38 @@
+<?xml version="1.0" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>Bismuth</title>
+        <item>
+            <title>0.1.0</title>
+            <pubDate>Thu, 17 Dec 2026 19:07:10 -0800</pubDate>
+            <link>https://mburger89.github.io/Bismuth/</link>
+            <sparkle:version>440</sparkle:version>
+            <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[# Bismuth 0.1.0
+
+First public release of Bismuth, a native macOS chat app for local language models. Your models run on your Mac, with no account and no cloud service.
+
+## Requirements
+
+- A Mac with Apple silicon, running macOS 14 or later.
+
+## What it does
+
+- Runs GGUF models (llama.cpp) and MLX models, each in its own engine process.
+- Finds the models you already have in LM Studio, Ollama, Hermes and the Hugging Face cache. To use a model somewhere else, choose Add model… in the model picker and pick GGUF files, an MLX model folder, or a folder of models. Bismuth only remembers where they are; it never copies, moves or deletes them.
+- Tools with permission levels, web browsing and MCP servers.
+- Pictures in, and pictures shown in answers.
+- Long chats are summarised so they keep fitting the model's context.
+- A local OpenAI-compatible model server, so other apps can use your models.
+- A `bismuth` terminal command (Settings links it for you).
+- An iPhone companion app that talks to Bismuth on your Mac.
+- Updates: Bismuth checks for new versions once a day and tells you when one is ready; Settings › Updates turns the check off.
+
+Bismuth never censors or steers what a model says. Any model you pick runs as it is.
+]]></description>
+            <enclosure url="https://github.com/mburger89/Bismuth/releases/download/v0.1.0/Bismuth-0.1.0.dmg" length="41111900" type="application/octet-stream" sparkle:edSignature="CJrO3YE7Dr17+bvTutlyaUmWyEQiBUpERvdrTzgmjAIaJr0BFRJ+OpaN06+FDhqEY169liD718Q2oAGOFwULBQ=="/>
+        </item>
+    </channel>
+</rss>

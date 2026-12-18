@@ -1,6 +1,6 @@
 # Bismuth
 
-Private AI chat that runs entirely on your Mac. Use any model you choose; nothing leaves the machine.
+Private AI chat that runs entirely on your Mac. Use any model you choose, with no account and no cloud service.
 
 **Status: in development, not released yet.** Site: https://mburger89.github.io/Bismuth/ . Licence: MIT.
 

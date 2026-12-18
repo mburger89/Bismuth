@@ -10,3 +10,8 @@ What the first signed release left open (2026-12-17).
   updater idle it is unchanged (47 element requests, `ComposerKeystrokeCostTests`).
 - **Install-now after a failed Sparkle install** leaves the app running with its helpers stopped, as in Alloy; quit and
   reopen. Not seen, only read in the code.
+- **The model list is empty while macOS asks about a removable drive.** On the first launch of a newly signed build, if
+  a model folder is on an external drive (for example a symlinked `~/.lmstudio/models`), the scan waits inside
+  `contentsOfDirectory` until the user answers the removable-volume prompt, and the list shows no models meanwhile. A
+  permission given to an earlier signing identity does not carry over. Show "scanning" or "waiting for permission"
+  instead of an empty list.

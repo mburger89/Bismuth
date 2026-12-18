@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Bismuth - private AI chat on your Mac</title>
-<meta name="description" content="Private AI chat that runs entirely on your Mac. Use any model you choose; nothing leaves the machine.">
+<meta name="description" content="Private AI chat that runs entirely on your Mac. Use any model you choose, with no account and no cloud service.">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#0E1015">
 <link rel="icon" href="assets/icon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="assets/icon-256.png">
 <meta property="og:title" content="Bismuth - private AI chat on your Mac">
-<meta property="og:description" content="Runs entirely on your Mac. Any model you choose. Nothing leaves the machine.">
+<meta property="og:description" content="Runs entirely on your Mac. Any model you choose. No account, no cloud service.">
 <meta property="og:image" content="assets/icon-256.png">
 <style>
 :root{
@@ -50,11 +50,12 @@ h1{font-size:clamp(44px,9vw,84px);line-height:1;margin:26px 0 0;letter-spacing:-
 .promise b{color:var(--ink);font-weight:600}
 .cta{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
 .btn{display:inline-flex;align-items:center;min-height:46px;padding:0 22px;border-radius:12px;font-weight:650;font-size:16px;text-decoration:none;font-family:inherit}
-.btn.primary{background:var(--island2);color:var(--mute);border:1px dashed #5B6275;cursor:not-allowed}
+.btn.primary{background:#7C3AED;color:#fff;border:1px solid #7C3AED}
+.btn.primary:hover{background:#6D28D9;border-color:#6D28D9}
 .btn.secondary{color:var(--ink);border:1px solid var(--rim);background:transparent}
 .btn.secondary:hover{border-color:var(--teal);color:var(--teal)}
 .status{font-size:14px;color:var(--mute);margin:16px 0 0}
-.status i{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--gold);margin-right:8px;vertical-align:1px}
+.status i{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--teal);margin-right:8px;vertical-align:1px}
 .rail{display:flex;flex-direction:row;gap:0;border-radius:var(--r);overflow:hidden;border:1px solid var(--rim)}
 .rail span{flex:1;height:6px}
 
@@ -114,12 +115,12 @@ footer a{color:var(--ink)}
     <div class="island lead">
       <img class="icon" src="assets/icon-256.png" width="112" height="112" alt="Bismuth app icon: a tall violet panel beside two small blue and teal panels on a dark ground">
       <h1 id="name">Bismuth</h1>
-      <p class="promise"><b>Private AI chat that runs entirely on your Mac.</b> Any model you choose. Nothing leaves the machine.</p>
+      <p class="promise"><b>Private AI chat that runs entirely on your Mac.</b> Any model you choose. No account, no cloud service.</p>
       <div class="cta">
-        <span class="btn primary" role="button" aria-disabled="true" tabindex="-1">Coming soon</span>
-        <a class="btn secondary" href="https://github.com/mburger89/Bismuth">Follow on GitHub</a>
+        <a class="btn primary" href="https://github.com/mburger89/Bismuth/releases/latest/download/Bismuth.dmg">Download for Mac</a>
+        <a class="btn secondary" href="https://github.com/mburger89/Bismuth">View on GitHub</a>
       </div>
-      <p class="status"><i aria-hidden="true"></i>In development. Not released yet.</p>
+      <p class="status"><i aria-hidden="true"></i>Version 0.1.0 &middot; macOS 14 or later &middot; Apple silicon &middot; <a href="https://github.com/mburger89/Bismuth/releases">Release notes</a></p>
     </div>
     <figure class="island shot" style="margin:0">
       <div class="slot" role="img" aria-label="Placeholder: an app screenshot will go here">
@@ -163,7 +164,7 @@ footer a{color:var(--ink)}
   <section class="principle" style="margin-top:36px;margin-bottom:var(--gap)" aria-label="Principle">
     <div class="island"><blockquote>Your chats stay on your Mac. The model is <em>yours to choose</em>, and nobody edits what it says.</blockquote></div>
     <div class="island"><h2 style="font-size:22px">Open source</h2>
-      <p class="sec-sub" style="margin:8px 0 0">The source is on GitHub under the MIT licence. Watch the repository to hear when the first release lands.</p></div>
+      <p class="sec-sub" style="margin:8px 0 0">The source is on GitHub under the MIT licence. Bismuth checks for new versions once a day and updates itself when you say so.</p></div>
   </section>
 </main>
 
