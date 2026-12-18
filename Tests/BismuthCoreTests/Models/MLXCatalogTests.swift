@@ -58,13 +58,14 @@ import Testing
         #expect(catalog(ModelRoots(huggingFace: hub), in: temp).scan().first?.id == "hf:gpt2")
     }
 
-    @Test func huggingFaceGGUFRepoIsNotListed() throws {
+    @Test func huggingFaceGGUFWithoutAChatTemplateIsNotListed() throws {
         let temp = try makeTemp()
         defer { try? fm.removeItem(at: temp) }
         let hub = temp.appendingPathComponent("hub")
         let snap = hub.appendingPathComponent("models--o--g/snapshots/h")
         try fm.createDirectory(at: snap, withIntermediateDirectories: true)
-        try GGUFFixture.write(to: snap.appendingPathComponent("x.gguf"), kv: GGUFFixture.qwenKV())
+        try GGUFFixture.write(to: snap.appendingPathComponent("x.gguf"),
+                              kv: GGUFFixture.qwenKV().filter { $0.0 != "tokenizer.chat_template" })
         #expect(catalog(ModelRoots(huggingFace: hub), in: temp).scan().isEmpty)
     }
 

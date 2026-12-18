@@ -8,7 +8,7 @@ What the MLX engine leaves out on purpose, what is known to be limited, and the 
 - **A tool-call grammar.** `toolGrammar` in the wire protocol is ignored by the MLX helper. Tool calls are parsed from the model's text only.
 - **Reuse across turns.** `cachedPromptTokens` is 0 and every step re-reads the whole prompt. There is no prompt cache in v1.
 - **Downloads.** Bismuth does not fetch MLX models; use `hf` or LM Studio.
-- **GGUF files in the Hugging Face cache.** Only MLX folders are listed from that cache.
+- **GGUF files in the Hugging Face cache.** Listed since adding models by hand (`docs/add-models-followups.md`).
 
 ## Known limits
 

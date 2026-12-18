@@ -109,7 +109,7 @@ extension ChatSession {
 
     /// The chosen model with the engine ready, for a compaction that is not part of a step. Nil when it cannot be.
     private func modelForCompaction(_ app: AppModel, reportingFailure: Bool) async -> ModelEntry? {
-        guard let chosen = app.currentModel else {
+        guard let chosen = resolvedModel(app) else {
             if reportingFailure { log.failReply("Choose a model first.") }
             return nil
         }
@@ -121,7 +121,7 @@ extension ChatSession {
             if reportingFailure { log.failReply(failure) }
             return nil
         }
-        return app.currentModel ?? chosen
+        return resolvedModel(app) ?? chosen
     }
 
     // MARK: - Before a step
@@ -208,7 +208,7 @@ extension ChatSession {
     /// What the engine's token count included besides the chat: the tools, the system prompt and the model.
     func promptFingerprint(tools: [ToolSpec], toolsChars: Int, model: ModelEntry) -> Int {
         let names = tools.map(\.name).joined(separator: ",") + ":\(toolsChars)"
-        return PromptEstimate.fingerprint(toolsText: names, systemPrompt: effectiveSystemPrompt(app?.currentSettings?.systemPrompt ?? ""), modelID: model.id)
+        return PromptEstimate.fingerprint(toolsText: names, systemPrompt: effectiveSystemPrompt(app.flatMap { resolvedSettings($0) }?.systemPrompt ?? ""), modelID: model.id)
     }
 
     /// The tokens the prompt in `params` will take, plus room for the reply. Cheap work stays here: the engine's last count plus
@@ -264,7 +264,7 @@ extension ChatSession {
             isCompacting = false
             requestID = mainRequest
         }
-        let settings = app.currentSettings ?? ModelSettings.defaults(for: nil)
+        let settings = resolvedSettings(app) ?? ModelSettings.defaults(for: nil)
         let length = contextLength > 0 ? contextLength : settings.contextLength
         let blocks = log.blocks
         let card = cardState.current

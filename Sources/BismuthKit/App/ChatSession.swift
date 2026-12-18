@@ -130,6 +130,18 @@ public final class ChatSession: ChatHost {
     @ObservationIgnored var summaryCounter = 0
     /// Used before any model is chosen (there are no per-model settings to hold the toggle yet).
     private var fallbackThinking = true
+    /// The model chosen when the run started, kept until it ends so removing its place from the list does not end the run.
+    @ObservationIgnored var runModel: ModelEntry?
+
+    /// The model this run uses: the chosen one, or, once its entry left the list while it is still chosen, the one the run started with.
+    func resolvedModel(_ app: AppModel) -> ModelEntry? {
+        if let current = app.currentModel { return current }
+        guard let kept = runModel, app.selectedModelID == kept.id else { return nil }
+        return kept
+    }
+
+    /// The settings of the model this run uses (those of the kept entry too), nil with no model.
+    func resolvedSettings(_ app: AppModel) -> ModelSettings? { resolvedModel(app).map(app.modelSettings(for:)) }
 
     init(app: AppModel) {
         id = UUID()
@@ -400,7 +412,7 @@ public final class ChatSession: ChatHost {
     /// Images of a model that can see go as scaled copies, made here off the main actor before the messages are built.
     func generateParams(requestID: String, tools: [ToolSpec] = []) async -> GenerateParams {
         if let delay = paramsDelay { try? await Task.sleep(for: delay) }
-        let s = app?.currentSettings ?? ModelSettings.defaults(for: nil)
+        let s = app.flatMap { resolvedSettings($0) } ?? ModelSettings.defaults(for: nil)
         let length = app?.imageContextLength ?? 0
         let canSee = app?.loadedCanSeeImages ?? false
         let (paths, lookPaths): ([UUID: String], [String: String]) = canSee
@@ -508,6 +520,7 @@ public final class ChatSession: ChatHost {
     /// Starts a run (a reply, or a compaction on its own): the chat is generating until `body` returns.
     func startRun(pushes: Bool = true, _ body: @escaping @MainActor (ChatSession) async -> Void) {
         isGenerating = true
+        runModel = app?.currentModel
         stopRequested = false
         isStopping = false
         lastStopOrigin = nil
@@ -531,6 +544,7 @@ public final class ChatSession: ChatHost {
         markedFirstToken = false
         isGenerating = false
         isStopping = false
+        runModel = nil
         currentOffer = nil
         toolSteps = 0
         autosave?.cancel()
@@ -593,7 +607,7 @@ public final class ChatSession: ChatHost {
             log.appendNotice(.info, stoppedNotice)
             return false
         }
-        guard let chosen = app.currentModel else {
+        guard let chosen = resolvedModel(app) else {
             log.failReply("Choose a model first.")
             return false
         }
@@ -606,7 +620,7 @@ public final class ChatSession: ChatHost {
             return false
         }
         // A switch may have changed the model while this waited: the reply uses whatever ended up loaded.
-        let model = app.currentModel ?? chosen
+        let model = resolvedModel(app) ?? chosen
         if stopRequested {
             log.appendNotice(.info, stoppedNotice)
             return false

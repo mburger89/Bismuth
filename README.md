@@ -8,6 +8,8 @@ Bismuth is a native macOS app (Swift, on MetalUI) that runs GGUF models you alre
 tools with permission levels, web browsing, MCP servers, image input, long-chat summaries, a local OpenAI-compatible
 server for other apps, and a terminal client.
 
+Models in LM Studio, Ollama, Hermes and the Hugging Face cache are found by themselves. To use a model somewhere else, choose Add model… at the bottom of the model picker (or Add… in Settings › Models) and pick GGUF files, an MLX model folder, or a folder of models. Bismuth only remembers where they are; it never copies, moves or deletes them.
+
 ## For developers
 
 A native macOS chat app for local LLMs, built on MetalUI. Models run in a separate `bismuth-engine` process

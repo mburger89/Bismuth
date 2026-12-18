@@ -97,6 +97,15 @@ public enum MLXFolder {
                              missingWeights: missing.map { "Missing weight file \($0)" })
     }
 
+    /// The `model_type` of `folder` when it is a folder of `.safetensors` weights whose type Bismuth can't run; nil otherwise.
+    public static func unsupportedModelType(_ folder: URL) -> String? {
+        guard let config = json(folder.appendingPathComponent("config.json")),
+              let modelType = config["model_type"] as? String, !supportedModelTypes.contains(modelType),
+              let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path),
+              names.contains(where: { $0.hasSuffix(".safetensors") }) else { return nil }
+        return modelType
+    }
+
     private static func exists(_ url: URL) -> Bool {
         var st = stat()
         return stat(url.path, &st) == 0

@@ -158,6 +158,26 @@ public final class AppModel {
     @ObservationIgnored var serveLoad: Task<Void, Never>?
     @ObservationIgnored var serveLoaded = false
     @ObservationIgnored var serveQueuedEdits: [(inout ServeSettings) -> Void] = []
+    /// Places the user added by hand, in the order added.
+    public internal(set) var addedLocations: [ModelLocation] = []
+    /// What the last scan found at each added place, by `ModelLocation.id`; absent until the first scan after adding.
+    public internal(set) var locationStatus: [String: ModelLocationStatus] = [:]
+    /// Why the last "Add model" left something out, one sentence each; empty when all went in.
+    public internal(set) var addModelProblems: [String] = []
+    /// Shows the file dialog of "Add model" (attached to the title island, as the picker popover closes).
+    public var addingModels = false
+    /// The saved list of added places (read on first use, off the main actor).
+    @ObservationIgnored let locationStore: ModelLocationStore
+    @ObservationIgnored var locationsLoaded = false
+    /// How long `start()` waits for the first scan before opening the terminal socket anyway.
+    @ObservationIgnored var controlServerDelay: Duration = .seconds(5)
+    /// Runs one scan of the built-in places and `added`. Tests replace it to control when a scan ends.
+    @ObservationIgnored var scanOverride: (@Sendable (ModelCatalog, [ModelLocation]) -> ModelScan)?
+    /// Callers of `refreshModels` waiting for a scan that starts after they asked, and whether the scan loop is running.
+    @ObservationIgnored private var scanWaiting: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var scanActive = false
+    /// Add and remove run one at a time, so two of them never save over each other.
+    @ObservationIgnored var locationEditChain: Task<Void, Never>?
     @ObservationIgnored private let catalog: ModelCatalog
     @ObservationIgnored private var chatStore: ChatStore?
     @ObservationIgnored private let chatsLoader: @Sendable () -> ChatStore
@@ -362,6 +382,7 @@ public final class AppModel {
         browseSession = session
         let data = dataDirectory ?? BismuthPaths.dataDirectory()
         self.dataDirectory = data
+        locationStore = ModelLocationStore(file: BismuthPaths.modelLocationsFile(environment: ["BISMUTH_DATA_DIR": data.path]))
         let snapshots = SnapshotStore(root: BismuthPaths.snapshotsDirectory(
             chatID: UUID(), environment: ["BISMUTH_DATA_DIR": data.path]).deletingLastPathComponent())
         snapshotStore = snapshots
@@ -419,9 +440,23 @@ public final class AppModel {
         mcp.load(mcpSettings, scopes: permissionSettings.scopes)
         await refreshChatList()
         sweepLeftovers()
+        // The added places load before the first scan, so their models are listed (or offline) from the start.
+        await loadLocationsIfNeeded()
+        // The terminal client gives up after 15 s: its socket opens when the first scan is done or after `controlServerDelay`,
+        // whichever comes first, and once.
+        var controlServerStarted = false
+        let timer = Task { [self, delay = controlServerDelay] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, !controlServerStarted else { return }
+            controlServerStarted = true
+            startControlServer()
+        }
         await refreshModels()
-        // Before the model reload below, which can take a while: the terminal should not wait for it.
-        startControlServer()
+        timer.cancel()
+        if !controlServerStarted {
+            controlServerStarted = true
+            startControlServer()
+        }
         phoneHost.start()
         await serveLoad?.value
         if serveSettings.enabled { scheduleServeReconcile() }
@@ -546,13 +581,52 @@ public final class AppModel {
 
     // MARK: - Models
 
+    /// Rescans the built-in and added places. Scans run one at a time: a call made during a scan waits for one more scan that
+    /// starts after the call, and calls waiting together share it. When it returns, `models` reflects the state at the call.
     public func refreshModels() async {
+        await withCheckedContinuation { continuation in
+            scanWaiting.append(continuation)
+            guard !scanActive else { return }
+            scanActive = true
+            Task { await self.runScans() }
+        }
+    }
+
+    private func runScans() async {
+        while !scanWaiting.isEmpty {
+            let batch = scanWaiting
+            scanWaiting = []
+            // A scan of places that changed meanwhile is dropped and run again, so the batch gets a current list.
+            while await scanOnce() == false {}
+            for continuation in batch { continuation.resume() }
+        }
+        scanActive = false
+    }
+
+    /// Reads the saved places once, before anything scans or edits them.
+    func loadLocationsIfNeeded() async {
+        guard !locationsLoaded else { return }
+        let loaded = await locationStore.load()
+        if !locationsLoaded {
+            addedLocations = loaded
+            locationsLoaded = true
+        }
+    }
+
+    /// One scan, published only when the places it scanned are still the current ones. Returns whether it was published.
+    private func scanOnce() async -> Bool {
+        await loadLocationsIfNeeded()
+        let added = addedLocations
         let catalog = catalog
-        let found = await Task.detached(priority: .utility) { catalog.scan() }.value
-        for model in found where settingsCache[model.id] == nil {
+        let override = scanOverride
+        let result = await Task.detached(priority: .utility) { override?(catalog, added) ?? catalog.scan(added: added) }.value
+        for model in result.entries where settingsCache[model.id] == nil {
             settingsCache[model.id] = await settings.settings(for: model.id, info: model.info)
         }
-        models = found
+        guard added == addedLocations else { return false }
+        models = result.entries
+        locationStatus = result.locations
+        return true
     }
 
     private func store() async -> ChatStore {
@@ -1462,12 +1536,22 @@ public final class AppModel {
         }
     }
 
-    /// The folders the model scan looks in, shown when no model is found (home shown as `~`).
+    /// The folders the model scan looks in by itself, home shown as `~`.
+    public var builtInFolderLabels: [String] { catalog.searchedFolders.map { Self.homeLabel($0.path) } }
+
+    /// The folders the model scan looks in, shown when no model is found (home shown as `~`): the built-in ones and the added folders.
     public var scannedFolderLabels: [String] {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return catalog.searchedFolders.map { url in
-            url.path.hasPrefix(home + "/") ? "~" + url.path.dropFirst(home.count) : url.path
+        var labels = builtInFolderLabels
+        for location in addedLocations where location.kind == .folder {
+            let label = Self.homeLabel(location.path)
+            if !labels.contains(label) { labels.append(label) }
         }
+        return labels
+    }
+
+    static func homeLabel(_ path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
     }
 }
 

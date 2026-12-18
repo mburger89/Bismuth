@@ -27,8 +27,25 @@ struct ModelPickerView: Component {
                 }
                 .frame(maxHeight: Pixels(360))
             }
+            ForEach(Array(app.addModelProblems.enumerated()), id: \.offset) { index, problem in
+                Text(verbatim: problem).font(size: 11).foregroundColor(.errorInk)
+                    .padding(inset(8, 2))
+                    .accessibilityIdentifier("model-add-problem-\(index)")
+            }
+            Button {
+                app.pickerOpen = false
+                app.addingModels = true
+            } label: {
+                Text("Add model\u{2026}").font(size: 13)
+                    .padding(inset(8, 5))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Add model")
+            .accessibilityIdentifier("model-add")
         }
         .frame(width: Pixels(420))
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("model-picker-list")
     }
 }

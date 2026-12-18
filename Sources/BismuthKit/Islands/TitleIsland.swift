@@ -18,6 +18,7 @@ struct TitleIsland: Component, Equatable {
         let picker = Binding(get: { app.pickerOpen }, set: { app.pickerOpen = $0 })
         let settings = Binding(get: { app.settingsOpen }, set: { app.settingsOpen = $0 })
         let prompt = Binding(get: { app.limitPrompt }, set: { app.limitPrompt = $0 })
+        let adding = Binding(get: { app.addingModels }, set: { app.addingModels = $0 })
         let model = app.currentModel
         HStack(spacing: Pixels(10)) {
             Spacer().frame(width: Pixels(Float(style.titleLightsSpacer(rightEdge: Double(titleBarInsets.left.value)))))
@@ -81,5 +82,14 @@ struct TitleIsland: Component, Equatable {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // The limit explanation is a real sheet; the picker and settings popovers hang from their own buttons.
         .sheet(item: prompt) { prompt in RaiseLimitSheet(app: app, prompt: prompt) }
+        // "Add model\u{2026}" in the picker: GGUF files and folders. The picker closed first; it opens again once they are added.
+        .fileImporter(isPresented: adding, allowedContentTypes: ModelsSettingsView.importTypes, allowsMultipleSelection: true) { result in
+            guard case .success(let urls) = result, !urls.isEmpty else { return }
+            Task {
+                await app.addModels(urls)
+                app.pickerOpen = true
+            }
+        }
+        .fileDialogConfirmationLabel("Add")
     }
 }

@@ -27,15 +27,21 @@ public struct ModelRoots: Sendable {
     }
 }
 
+/// `stat(2)` by path; the type has a member of the same name that would hide the system call.
+private func sysStat(_ path: String, _ info: inout stat) -> Int32 { stat(path, &info) }
+
 /// Discovers GGUF models in the configured roots and remembers them, so models on an unmounted
 /// drive stay listed (offline).
 public struct ModelCatalog: Sendable {
     private let roots: ModelRoots
     private let cacheFile: URL
     private let projectorIndex: ProjectorIndex?
+    private let home: URL
 
     public init(roots: ModelRoots, cacheFile: URL, projectorIndex: ProjectorIndex? = nil,
-                fileManager: FileManager = .default) {
+                fileManager: FileManager = .default,
+                home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        self.home = home
         self.roots = roots
         self.cacheFile = cacheFile
         self.projectorIndex = projectorIndex
@@ -46,7 +52,8 @@ public struct ModelCatalog: Sendable {
         [roots.lmStudio, roots.hermes, roots.ollama, roots.huggingFace].compactMap { $0 } + roots.extraFolders
     }
 
-    public func scan() -> [ModelEntry] {
+    /// Scans the built-in places and the ones the user added.
+    public func scan(added: [ModelLocation]) -> ModelScan {
         let fm = FileManager.default
         let cached = loadCache()
         let cachedByID = Dictionary(cached.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -58,25 +65,70 @@ public struct ModelCatalog: Sendable {
             if result.failed { failedRoots.insert(key) }
         }
         if let root = roots.lmStudio, isDirectory(root, fm) {
-            collect("lmStudio", scanGGUFTree(root: root, source: .lmStudio, cache: cachedByID, fm: fm) { "lmStudio:\($0.relative)" })
+            collect("lmStudio", scanGGUFTree(root: Self.realURL(root), source: .lmStudio, cache: cachedByID, fm: fm) { "lmStudio:\($0.relative)" })
         }
         if let root = roots.hermes, isDirectory(root, fm) {
-            collect("hermes", scanGGUFTree(root: root, source: .hermes, cache: cachedByID, fm: fm) { "hermes:\($0.relative)" })
+            collect("hermes", scanGGUFTree(root: Self.realURL(root), source: .hermes, cache: cachedByID, fm: fm) { "hermes:\($0.relative)" })
         }
         for folder in roots.extraFolders where isDirectory(folder, fm) {
             collect(Self.folderKey(folder),
-                    scanGGUFTree(root: folder, source: .folder, cache: cachedByID, fm: fm) { "folder:\($0.absolute)" })
+                    scanGGUFTree(root: Self.realURL(folder), source: .folder, cache: cachedByID, fm: fm) { "folder:\($0.absolute)" })
         }
         if let root = roots.ollama, isDirectory(root, fm) {
             collect("ollama", scanOllama(root: root, cache: cachedByID, fm: fm))
         }
         if let root = roots.huggingFace, isDirectory(root, fm) {
-            collect("huggingFace", scanHuggingFace(root: root, fm: fm))
+            collect("huggingFace", scanHuggingFace(root: root, cache: cachedByID, fm: fm))
+        }
+
+        // Added places, after the built-in ones: an entry whose real path is already listed is dropped.
+        var statuses: [String: ModelLocationStatus] = [:]
+        var addedEntries: [ModelEntry] = []
+        var missingPlaces: Set<String> = []
+        var failedPlaces: Set<String> = []
+        var droppedIDs: Set<String> = []
+        var seenPaths: Set<String> = []
+        var uniqueAdded: [ModelLocation] = []
+        if !added.isEmpty {
+            for entry in fresh { seenPaths.insert(Self.realPath(entry.fileURL)) }
+            var seenPlaces: Set<String> = []
+            uniqueAdded = added.filter { seenPlaces.insert($0.id).inserted }
+        }
+        for location in uniqueAdded {
+            let result = scanAdded(location, cache: cachedByID, fm: fm)
+            var listed = 0
+            for entry in result.entries {
+                listed += 1
+                if seenPaths.insert(Self.realPath(entry.fileURL)).inserted {
+                    addedEntries.append(entry)
+                } else {
+                    droppedIDs.insert(entry.id)
+                }
+            }
+            if result.missing { missingPlaces.insert(location.id) }
+            if result.failed { failedPlaces.insert(location.id) }
+            if result.missing {
+                statuses[location.id] = .missing
+            } else if listed > 0 {
+                statuses[location.id] = .found(models: listed, leftOut: result.leftOut)
+            } else {
+                statuses[location.id] = .problem(result.problem ?? "No models in this folder.")
+            }
         }
 
         var byID: [String: ModelEntry] = [:]
-        for entry in fresh { byID[entry.id] = entry }
-        for var old in cached where byID[old.id] == nil && (isUnreachable(old, fm) || isInFailedRoot(old, failedRoots)) {
+        for entry in fresh + addedEntries { byID[entry.id] = entry }
+        // Remembered entries: kept (offline) while their place is unreachable, or failed and the file may still be there.
+        // One whose real path is listed already (or kept already) is a stale copy and goes.
+        var listed = Set(byID.values.map { Self.realPath($0.fileURL) })
+        let remembered = cached.sorted { ($0.source == .folder ? 1 : 0, $0.id) < ($1.source == .folder ? 1 : 0, $1.id) }
+        for var old in remembered where byID[old.id] == nil && !droppedIDs.contains(old.id) {
+            let missingPlace = isUnreachable(old, fm)
+                || isOfflineAdded(old, places: uniqueAdded, among: missingPlaces)
+            let failedPlace = isInFailedRoot(old, failedRoots)
+                || isOfflineAdded(old, places: uniqueAdded, among: failedPlaces)
+            guard missingPlace || (failedPlace && !Self.isCertainlyGone(old.fileURL, fm)) else { continue }
+            guard listed.insert(Self.realPath(old.fileURL)).inserted else { continue }
             old.isOffline = true
             byID[old.id] = old
         }
@@ -85,7 +137,37 @@ public struct ModelCatalog: Sendable {
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
         }
         saveCache(result, fm)
-        return result
+        return ModelScan(entries: result, locations: statuses)
+    }
+
+    public func scan() -> [ModelEntry] {
+        scan(added: []).entries
+    }
+
+    /// True when `entry` belongs to one of the added places named in `among`.
+    private func isOfflineAdded(_ entry: ModelEntry, places: [ModelLocation], among: Set<String>) -> Bool {
+        guard entry.source == .folder, !among.isEmpty else { return false }
+        return places.contains { place in
+            guard among.contains(place.id) else { return false }
+            let path = entry.fileURL.path
+            let real = Self.realURL(place.url).path
+            return path == place.path || path == real || path.hasPrefix(place.path + "/") || path.hasPrefix(real + "/")
+        }
+    }
+
+    /// True when the file or folder is certainly not there any more: the nearest folder above it that exists can be
+    /// listed and doesn't hold it. An unreadable folder on the way leaves it uncertain.
+    static func isCertainlyGone(_ url: URL, _ fm: FileManager) -> Bool {
+        var path = url.path
+        while path.count > 1 {
+            let parent = (path as NSString).deletingLastPathComponent
+            let name = (path as NSString).lastPathComponent
+            if let names = try? fm.contentsOfDirectory(atPath: parent) { return !names.contains(name) }
+            var info = Darwin.stat()
+            guard Darwin.lstat(parent, &info) != 0, errno == ENOENT else { return false }
+            path = parent
+        }
+        return false
     }
 
     // MARK: - Scanning
@@ -98,67 +180,186 @@ public struct ModelCatalog: Sendable {
     }
 
     /// `failed` is set when enumeration or a stat error meant the root could not be read completely.
-    private struct ScanResult { var entries: [ModelEntry] = []; var failed = false }
+    /// `rootUnreadable`: the top folder itself could not be listed. `leftOut`: GGUF files skipped by a chat-template filter.
+    private struct ScanResult { var entries: [ModelEntry] = []; var failed = false; var rootUnreadable = false; var leftOut = 0 }
 
     private static func folderKey(_ folder: URL) -> String { "folder:" + folder.path }
 
-    private func scanGGUFTree(root: URL, source: ModelSource, cache: [String: ModelEntry], fm: FileManager,
-                              id: (Location) -> String) -> ScanResult {
-        let resolved = Self.realURL(root)
-        var result = ScanResult()
-        var enumerationFailed = false
-        let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
-        guard let walker = fm.enumerator(at: resolved, includingPropertiesForKeys: keys, options: [],
-                                         errorHandler: { _, _ in enumerationFailed = true; return true })
-        else { result.failed = true; return result }
-        let prefix = resolved.path + "/"
-        for case let url as URL in walker {
-            let name = url.lastPathComponent
-            if name.hasPrefix(".") {
-                walker.skipDescendants()
-                continue
+    /// True for a link target a walk must not follow: the disk root, `/Users`, `/Volumes`, the home folder, one of its
+    /// standard folders themselves, or a folder that holds the root being walked. All paths are real paths.
+    static func isTooBroadToFollow(realTarget: String, realRoot: String, home: String) -> Bool {
+        let standard = ["Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures"]
+        let broad = Set(["/", "/Users", "/Volumes", home] + standard.map { home + "/" + $0 })
+        if broad.contains(realTarget) { return true }
+        return realRoot.hasPrefix(realTarget + "/")
+    }
+
+    /// Walks `root` and everything under it. Linked folders are followed, each real folder once per walk, real paths first and
+    /// links after them in the order found (so a link that points at its own parent ends); a dangling link is skipped. `onFolder` gets each folder with its visible names,
+    /// `onFile` each file (a link to a file included) by the path it was reached through.
+    /// Returns (failed, rootUnreadable).
+    private static func walk(root: URL, home: String, fm: FileManager, onFolder: (URL, [String]) -> Void,
+                             onFile: (URL) -> Void) -> (failed: Bool, rootUnreadable: Bool) {
+        guard let resolved = realpath(root.path, nil) else { return (true, true) }
+        let rootReal = String(cString: resolved)
+        free(resolved)
+        var failed = false
+        var rootUnreadable = false
+        var visited: Set<String> = []
+        // Linked folders wait until every real folder is done, so a link never claims a folder a real path reaches.
+        var queue: [(url: URL, real: String)] = []
+        func visit(_ dir: URL, real: String, isRoot: Bool) {
+            guard visited.insert(real).inserted else { return }
+            guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else {
+                failed = true
+                if isRoot { rootUnreadable = true }
+                return
             }
-            if name == "config.json" {
-                let folder = url.deletingLastPathComponent()
-                if let mlx = MLXFolder.read(folder) {
-                    let relative = folder.path.hasPrefix(prefix) ? String(folder.path.dropFirst(prefix.count)) : folder.lastPathComponent
-                    result.entries.append(ModelEntry(
-                        id: id(Location(relative: relative, absolute: folder.path)), displayName: folder.lastPathComponent,
-                        source: source, fileURL: folder, info: mlx.info, modifiedAt: Self.stat(url)?.modified,
-                        unavailableReason: mlx.missingWeights, format: .mlx))
+            let shown = names.filter { !$0.hasPrefix(".") }.sorted()
+            onFolder(dir, shown)
+            var folders: [(URL, String)] = []
+            for name in shown {
+                let url = dir.appendingPathComponent(name)
+                var info = Darwin.stat()
+                guard Darwin.lstat(url.path, &info) == 0 else { failed = true; continue }
+                switch info.st_mode & S_IFMT {
+                case S_IFDIR:
+                    folders.append((url, real + "/" + name))
+                case S_IFLNK:
+                    var target = Darwin.stat()
+                    guard sysStat(url.path, &target) == 0, let resolved = realpath(url.path, nil) else { continue }
+                    let path = String(cString: resolved)
+                    free(resolved)
+                    if target.st_mode & S_IFMT == S_IFDIR {
+                        if !isTooBroadToFollow(realTarget: path, realRoot: rootReal, home: home) { queue.append((url, path)) }
+                    } else { onFile(url) }
+                default:
+                    onFile(url)
                 }
-                continue
             }
-            guard Self.isListableGGUF(name) else { continue }
+            for (url, path) in folders { visit(url, real: path, isRoot: false) }
+        }
+        visit(root, real: rootReal, isRoot: true)
+        var next = 0
+        while next < queue.count {
+            let item = queue[next]
+            next += 1
+            visit(item.url, real: item.real, isRoot: false)
+        }
+        return (failed, rootUnreadable)
+    }
+
+    /// `requireChatTemplate`: a GGUF whose header doesn't read, or has no chat template, is left out and counted.
+    /// `findMLX`: a folder with a runnable MLX model in it is listed too.
+    private func scanGGUFTree(root: URL, source: ModelSource, cache: [String: ModelEntry], fm: FileManager,
+                              requireChatTemplate: Bool = false, findMLX: Bool = true,
+                              id: (Location) -> String) -> ScanResult {
+        var result = ScanResult()
+        let prefix = root.path + "/"
+        let outcome = Self.walk(root: root, home: Self.realPath(home), fm: fm, onFolder: { folder, names in
+            guard findMLX, names.contains("config.json"), let mlx = MLXFolder.read(folder) else { return }
+            let relative = folder.path.hasPrefix(prefix) ? String(folder.path.dropFirst(prefix.count)) : folder.lastPathComponent
+            result.entries.append(ModelEntry(
+                id: id(Location(relative: relative, absolute: folder.path)), displayName: folder.lastPathComponent,
+                source: source, fileURL: folder, info: mlx.info,
+                modifiedAt: Self.stat(folder.appendingPathComponent("config.json"))?.modified,
+                unavailableReason: mlx.missingWeights, format: .mlx))
+        }, onFile: { url in
+            let name = url.lastPathComponent
+            guard Self.isListableGGUF(name) else { return }
             guard let stat = Self.stat(url), !stat.isDirectory else {
                 result.failed = true
-                continue
+                return
             }
             let relative = url.path.hasPrefix(prefix) ? String(url.path.dropFirst(prefix.count)) : name
             let entryID = id(Location(relative: relative, absolute: url.path))
             let shards = Self.shards(of: url, firstSize: stat.size)
             var info = loadInfo(url, stat: stat, expectedSize: shards.totalSize, cached: cache[entryID])
+            if requireChatTemplate {
+                guard let template = info?.chatTemplate,
+                      !template.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    result.leftOut += 1
+                    return
+                }
+            }
             info?.fileSize = shards.totalSize
             var entry = ModelEntry(id: entryID, displayName: Self.displayName(generalName: info?.name, fileName: name), source: source,
                                    fileURL: url, info: info, modifiedAt: stat.modified,
                                    unavailableReason: shards.missing)
             attachProjector(&entry, siblingFolder: url.deletingLastPathComponent(), ollamaLayer: nil, fm: fm)
             result.entries.append(entry)
-        }
-        result.failed = result.failed || enumerationFailed
+        })
+        result.failed = result.failed || outcome.failed
+        result.rootUnreadable = outcome.rootUnreadable
         return result
     }
 
-    /// `models--<org>--<repo>` directories of a Hugging Face hub cache; only MLX repos are listed.
-    private func scanHuggingFace(root: URL, fm: FileManager) -> ScanResult {
+    private struct AddedResult {
+        var entries: [ModelEntry] = []
+        var leftOut = 0
+        var failed = false
+        var missing = false
+        /// The sentence for a place that gave no model.
+        var problem: String?
+    }
+
+    /// One added place: a file listed whenever its header reads, a folder scanned as a tree.
+    private func scanAdded(_ location: ModelLocation, cache: [String: ModelEntry], fm: FileManager) -> AddedResult {
+        var result = AddedResult()
+        var info = Darwin.stat()
+        guard sysStat(location.path, &info) == 0 else { result.missing = true; return result }
+        let url = URL(fileURLWithPath: location.path)
+        if info.st_mode & S_IFMT != S_IFDIR {
+            let name = url.lastPathComponent
+            let entryID = "folder:" + location.path
+            guard let fileStat = Self.stat(url) else {
+                result.failed = true
+                result.problem = "Bismuth can\u{2019}t read this file as a GGUF model."
+                return result
+            }
+            let shards = Self.shards(of: url, firstSize: fileStat.size)
+            var gguf = loadInfo(url, stat: fileStat, expectedSize: shards.totalSize, cached: cache[entryID])
+            guard gguf != nil else {
+                result.problem = "Bismuth can\u{2019}t read this file as a GGUF model."
+                return result
+            }
+            gguf?.fileSize = shards.totalSize
+            var entry = ModelEntry(id: entryID, displayName: Self.displayName(generalName: gguf?.name, fileName: name),
+                                   source: .folder, fileURL: url, info: gguf, modifiedAt: fileStat.modified,
+                                   unavailableReason: shards.missing)
+            attachProjector(&entry, siblingFolder: url.deletingLastPathComponent(), ollamaLayer: nil, fm: fm)
+            result.entries = [entry]
+            return result
+        }
+        let tree = scanGGUFTree(root: URL(fileURLWithPath: location.path, isDirectory: true), source: .folder, cache: cache,
+                                fm: fm, requireChatTemplate: true) { "folder:\($0.absolute)" }
+        result.entries = tree.entries
+        result.leftOut = tree.leftOut
+        result.failed = tree.failed
+        guard tree.entries.isEmpty else { return result }
+        if tree.failed {
+            result.problem = "Bismuth couldn\u{2019}t read this folder."
+        } else if let type = MLXFolder.unsupportedModelType(URL(fileURLWithPath: location.path, isDirectory: true)) {
+            result.problem = "This MLX model type isn\u{2019}t supported yet: \(type)."
+        } else if tree.leftOut > 0 {
+            let files = tree.leftOut == 1 ? "1 other GGUF file" : "\(tree.leftOut) other GGUF files"
+            result.problem = "No chat models in this folder. \(files) left out; add one directly to use it."
+        } else {
+            result.problem = "No models in this folder."
+        }
+        return result
+    }
+
+    /// `models--<org>--<repo>` directories of a Hugging Face hub cache. A repo's MLX model is listed as `hf:<org>/<repo>`;
+    /// every GGUF file in its current snapshot that has a chat template as `hf:<org>/<repo>/<path in snapshot>`.
+    private func scanHuggingFace(root: URL, cache: [String: ModelEntry], fm: FileManager) -> ScanResult {
         let resolved = Self.realURL(root)
         var result = ScanResult()
         guard let names = try? fm.contentsOfDirectory(atPath: resolved.path) else { result.failed = true; return result }
         for name in names.sorted() where name.hasPrefix("models--") {
             let repoDir = resolved.appendingPathComponent(name, isDirectory: true)
             let snapshots = repoDir.appendingPathComponent("snapshots", isDirectory: true)
-            guard let snapshot = Self.currentSnapshot(repoDir: repoDir, snapshots: snapshots, fm: fm),
-                  let mlx = MLXFolder.read(snapshot) else { continue }
+            guard let snapshot = Self.currentSnapshot(repoDir: repoDir, snapshots: snapshots, fm: fm) else { continue }
             let rest = String(name.dropFirst("models--".count))
             let label: String, repo: String
             if let split = rest.range(of: "--") {
@@ -168,10 +369,16 @@ public struct ModelCatalog: Sendable {
                 repo = rest
                 label = rest
             }
-            result.entries.append(ModelEntry(
-                id: "hf:" + label, displayName: repo, source: .huggingFace, fileURL: snapshot, info: mlx.info,
-                modifiedAt: Self.stat(snapshot.appendingPathComponent("config.json"))?.modified,
-                unavailableReason: mlx.missingWeights, format: .mlx))
+            if let mlx = MLXFolder.read(snapshot) {
+                result.entries.append(ModelEntry(
+                    id: "hf:" + label, displayName: repo, source: .huggingFace, fileURL: snapshot, info: mlx.info,
+                    modifiedAt: Self.stat(snapshot.appendingPathComponent("config.json"))?.modified,
+                    unavailableReason: mlx.missingWeights, format: .mlx))
+            }
+            let ggufs = scanGGUFTree(root: snapshot, source: .huggingFace, cache: cache, fm: fm,
+                                     requireChatTemplate: true, findMLX: false) { "hf:\(label)/\($0.relative)" }
+            result.entries += ggufs.entries
+            if ggufs.failed { result.failed = true }
         }
         return result
     }
@@ -198,10 +405,25 @@ public struct ModelCatalog: Sendable {
 
     private struct FileStat { var size: Int64; var modified: Date; var isDirectory: Bool }
 
+    /// Size, date and kind of the file itself. A link is measured by its target.
     private static func stat(_ url: URL) -> FileStat? {
-        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey]),
-              let size = values.fileSize, let modified = values.contentModificationDate else { return nil }
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey, .isSymbolicLinkKey]
+        guard var values = try? url.resourceValues(forKeys: keys) else { return nil }
+        if values.isSymbolicLink == true {
+            guard let resolved = realpath(url.path, nil) else { return nil }
+            defer { free(resolved) }
+            guard let target = try? URL(fileURLWithPath: String(cString: resolved)).resourceValues(forKeys: keys) else { return nil }
+            values = target
+        }
+        guard let size = values.fileSize, let modified = values.contentModificationDate else { return nil }
         return FileStat(size: Int64(size), modified: modified, isDirectory: values.isDirectory ?? false)
+    }
+
+    /// The path with every link resolved; the path itself when that fails.
+    static func realPath(_ url: URL) -> String {
+        guard let resolved = realpath(url.path, nil) else { return url.path }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 
     /// Symlink-resolved URL via realpath (URL.resolvingSymlinksInPath strips a leading /private).
@@ -337,14 +559,9 @@ public struct ModelCatalog: Sendable {
         let manifests = resolved.appendingPathComponent("manifests", isDirectory: true)
         var result = ScanResult()
         guard isDirectory(manifests, fm) else { return result }
-        var enumerationFailed = false
-        guard let walker = fm.enumerator(at: manifests, includingPropertiesForKeys: [.isRegularFileKey], options: [],
-                                         errorHandler: { _, _ in enumerationFailed = true; return true })
-        else { result.failed = true; return result }
         let prefix = manifests.path + "/"
-        for case let url as URL in walker {
-            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-                  !url.lastPathComponent.hasPrefix("."), url.path.hasPrefix(prefix) else { continue }
+        let outcome = Self.walk(root: manifests, home: Self.realPath(home), fm: fm, onFolder: { _, _ in }, onFile: { url in
+            guard url.path.hasPrefix(prefix) else { return }
             let relative = String(url.path.dropFirst(prefix.count))
             // <host>/<namespace>/<name>/<tag>
             let parts = relative.split(separator: "/").map(String.init)
@@ -352,13 +569,13 @@ public struct ModelCatalog: Sendable {
                   let data = try? Data(contentsOf: url),
                   let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
                   let layer = manifest.layers?.first(where: { $0.mediaType == "application/vnd.ollama.image.model" })
-            else { continue }
+            else { return }
             let projectorLayer = manifest.layers?.first(where: { $0.mediaType == "application/vnd.ollama.image.projector" })
             let blob = resolved.appendingPathComponent("blobs/" + layer.digest.replacingOccurrences(of: ":", with: "-"))
-            guard fm.fileExists(atPath: blob.path) else { continue }
+            guard fm.fileExists(atPath: blob.path) else { return }
             guard let stat = Self.stat(blob) else {
                 result.failed = true
-                continue
+                return
             }
             let namespace = parts[1], name = parts[2], tag = parts[3]
             let label = namespace == "library" ? "\(name):\(tag)" : "\(namespace)/\(name):\(tag)"
@@ -371,8 +588,8 @@ public struct ModelCatalog: Sendable {
             }
             attachProjector(&entry, siblingFolder: nil, ollamaLayer: projectorBlob, fm: fm)
             result.entries.append(entry)
-        }
-        result.failed = result.failed || enumerationFailed
+        })
+        result.failed = result.failed || outcome.failed
         return result
     }
 

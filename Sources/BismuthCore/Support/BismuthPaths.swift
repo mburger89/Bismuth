@@ -32,6 +32,11 @@ public enum BismuthPaths {
         dataDirectory(environment: environment).appendingPathComponent("permissions.json")
     }
 
+    /// `model-locations.json`: the places the user added by hand.
+    public static func modelLocationsFile(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        dataDirectory(environment: environment).appendingPathComponent("model-locations.json")
+    }
+
     public static func mcpFile(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
         dataDirectory(environment: environment).appendingPathComponent("mcp.json")
     }

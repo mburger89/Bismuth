@@ -8,9 +8,9 @@ import Testing
     }
 
     @Test func huggingFaceClashGetsHFSuffix() {
-        let slugs = ServeModelNames.slugs([entry("a", "Same", .lmStudio), entry("b", "Same", .huggingFace)])
-        #expect(slugs["a"] == "same-lmstudio")
-        #expect(slugs["b"] == "same-hf")
+        let slugs = ServeModelNames.slugs([entry("a", "Same", .lmStudio), entry("hf:o/r/m.gguf", "Same", .huggingFace)])
+        #expect(slugs["a"] == "same")
+        #expect(slugs["hf:o/r/m.gguf"] == "same-hf")
     }
 
     @Test func slugsAreReadableAndUnique() {
@@ -22,18 +22,61 @@ import Testing
                                            entry("c", "Same-Name", .hermes), entry("d", "Other", .folder)])
         #expect(clash["a"] == "same-name-lmstudio")
         #expect(clash["b"] == "same-name-ollama")
-        #expect(clash["c"] == "same-name-hermes")
+        #expect(clash["c"] == "same-name-hermes")   // the old rule among the models that existed before
         #expect(clash["d"] == "other")
 
         let folder = ServeModelNames.slugs([entry("a", "Same", .folder), entry("b", "Same", .lmStudio)])
         #expect(folder["a"] == "same-folder")
-        #expect(folder["b"] == "same-lmstudio")
+        #expect(folder["b"] == "same")
 
         let triple = ServeModelNames.slugs([entry("a", "Dup", .folder), entry("b", "Dup", .folder), entry("c", "Dup", .folder)])
         #expect(triple["a"] == "dup-folder")
         #expect(triple["b"] == "dup-folder-2")
         #expect(triple["c"] == "dup-folder-3")
         #expect(Set(triple.values).count == 3)
+    }
+
+    @Test func newModelsNeverRenameOnesAClientAlreadyUses() {
+        let before = [entry("l", "Qwen3.5 9B", .lmStudio), entry("o", "Other", .ollama)]
+        #expect(ServeModelNames.slugs(before) == ["l": "qwen3.5-9b", "o": "other"])
+        let after = ServeModelNames.slugs([entry("l", "Qwen3.5 9B", .lmStudio), entry("hf:org/repo/Qwen3.5-9B.gguf", "Qwen3.5 9B", .huggingFace),
+                                           entry("o", "Other", .ollama), entry("folder:/x/q.gguf", "Qwen3.5 9B", .folder)])
+        #expect(after["l"] == "qwen3.5-9b")
+        #expect(after["o"] == "other")
+        #expect(after["hf:org/repo/Qwen3.5-9B.gguf"] == "qwen3.5-9b-hf")
+        #expect(after["folder:/x/q.gguf"] == "qwen3.5-9b-folder")
+        #expect(Set(after.values).count == 4)
+    }
+
+    @Test func clashingOldModelsKeepTheirOldNamesWhenNewOnesAppear() {
+        let old = [entry("a", "Same", .lmStudio), entry("b", "same", .ollama)]
+        let names = ServeModelNames.slugs(old)
+        #expect(names == ["a": "same-lmstudio", "b": "same-ollama"])
+        let more = ServeModelNames.slugs(old + [entry("c", "Same", .folder), entry("d", "Same", .folder)])
+        #expect(more["a"] == "same-lmstudio")
+        #expect(more["b"] == "same-ollama")
+        #expect(more["c"] == "same-folder")
+        #expect(more["d"] == "same-folder-2")
+    }
+
+    @Test func aNewModelWithAFreeNameKeepsItPlainAndMLXFromHuggingFaceIsOld() {
+        let names = ServeModelNames.slugs([entry("hf:org/repo", "Mlx Model", .huggingFace), entry("folder:/a", "Fresh", .folder),
+                                           entry("folder:/b", "Mlx Model", .folder)])
+        #expect(names["hf:org/repo"] == "mlx-model")
+        #expect(names["folder:/a"] == "fresh")
+        #expect(names["folder:/b"] == "mlx-model-folder")
+    }
+
+    @Test func twoNewModelsWantingTheSameNameBothGetSuffixes() {
+        let names = ServeModelNames.slugs([entry("folder:/a", "Pair", .folder), entry("hf:o/r/p.gguf", "Pair", .huggingFace)])
+        #expect(names["folder:/a"] == "pair-folder")
+        #expect(names["hf:o/r/p.gguf"] == "pair-hf")
+    }
+
+    @Test func aGGUFFromARepoWithoutAnOwnerIsNewToo() {
+        let names = ServeModelNames.slugs([entry("a", "Same", .lmStudio), entry("hf:gpt2/same.gguf", "Same", .huggingFace)])
+        #expect(names["a"] == "same")
+        #expect(names["hf:gpt2/same.gguf"] == "same-hf")
     }
 
     @Test func emptySlugFallsBack() {
