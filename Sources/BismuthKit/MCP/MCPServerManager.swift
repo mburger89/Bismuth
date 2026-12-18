@@ -426,8 +426,11 @@ public final class MCPServerManager {
 
     /// Applies new settings and scopes: restarts a server whose config or scopes changed, stops disabled and removed
     /// ones (their calls fail at once), and follows the network and master switches.
-    public func apply(_ new: MCPSettings, scopes newScopes: Scopes) {
+    /// `adopting`: servers that are new to the manager but were already switched on when the app started (found servers
+    /// the first reading brings in) are taken in like loaded ones: not started, cache read, nothing listed now.
+    public func apply(_ new: MCPSettings, scopes newScopes: Scopes, adopting: Set<UUID> = []) {
         guard !quitting else { return }
+        var adopted = false
         let before = toolSignature()
         let old = settings, oldScopes = scopes
         settings = new
@@ -451,6 +454,12 @@ public final class MCPServerManager {
             guard new.enabled, config.enabled else {
                 if runs[id] != nil || starting[id] != nil { stop(id, status: .notStarted) }
                 else if status[id] != .notStarted { status[id] = .notStarted }
+                continue
+            }
+            if previous == nil, adopting.contains(id) {
+                status[id] = Self.needsNetwork(config, newScopes) && !newScopes.network
+                    ? .disconnected(Self.networkOffMessage) : .notStarted
+                adopted = true
                 continue
             }
             if previous == nil || previous?.enabled == false {
@@ -484,6 +493,7 @@ public final class MCPServerManager {
         if !new.enabled { for config in new.servers where status[config.id] != .notStarted { status[config.id] = .notStarted } }
         if toolSignature() != before || oldScopes.sandbox != newScopes.sandbox { revision += 1 }
         for id in refreshes { Task { await refresh(id) } }
+        if adopted { Task { await preloadCaches() } }
     }
 
     private func toolSignature() -> [String] {

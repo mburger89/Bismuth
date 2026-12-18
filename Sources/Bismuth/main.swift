@@ -34,6 +34,26 @@ let settingsWindow = SettingsWindowController { title, size, minSize, root in
     try app.openWindow(title: title, size: size, minSize: minSize, windowStyle: .hiddenTitleBar) { settingsWindowElement(root) }
 }
 model.openSettingsWindow = { settingsWindow.open(app: model) }
+
+// Found-server notifications: only from a real .app (never under `swift run` or tests). The poster is the notification
+// center's (weak) delegate and holds the notifier weakly, so this owner keeps both alive for the app's lifetime.
+@MainActor final class FoundNotificationOwner {
+    static var poster: UserNotificationPoster?
+    static var notifier: FoundServerNotifier?
+}
+if FoundNotifyPolicy.canNotify(bundleURL: Bundle.main.bundleURL, environment: environment) {
+    MainActor.assumeIsolated {
+        let poster = UserNotificationPoster()
+        let notifier = FoundNotificationWiring.makeNotifier(model: model, poster: poster)
+        poster.attach(notifier)
+        // The delegate and categories now, before the app finishes launching: a banner click that launched the app (or one
+        // left from an earlier run) is delivered only to a delegate that is already set. No authorization is asked here.
+        poster.activate()
+        FoundNotificationOwner.poster = poster
+        FoundNotificationOwner.notifier = notifier
+        model.announceFound = { servers in Task { @MainActor in await notifier.announce(servers) } }
+    }
+}
 // The benchmark reads MetalUI's frame timing, written on SIGTERM. Without the flag nothing is installed.
 var frameTimingTerm: DispatchSourceSignal?
 var frameTimingDump: URL?

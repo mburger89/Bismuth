@@ -72,7 +72,8 @@ extension ProcessSuites {
                 #expect(has(w, id: "settings.mcp.empty"))
                 #expect(has(w, id: "settings.mcp.add"))
                 #expect(has(w, id: "settings.mcp.paste"))
-                #expect(!has(w, id: "settings.mcp.import"), "no other app has servers")
+                #expect(has(w, id: "settings.mcp.findInOtherApps"))
+                #expect(!has(w, id: "settings.mcp.found"), "no other app has servers")
             }
         }
 
@@ -170,37 +171,6 @@ extension ProcessSuites {
             #expect(!warn("http://[::1]:3000/mcp"))
             #expect(!warn("http://printer.local/mcp"))
             #expect(!warn(""))
-        }
-
-        @Test func importSheetListsSources() async throws {
-            try await withFixture(withModels: false) { f in
-                let cursor = f.root.appendingPathComponent(".cursor", isDirectory: true)
-                try FileManager.default.createDirectory(at: cursor, withIntermediateDirectories: true)
-                let json = """
-                {"mcpServers": {
-                  "files": {"command": "/nonexistent/files", "args": ["--root", "/x"], "env": {"API_KEY": "s3cret"}},
-                  "old": {"type": "sse", "url": "https://example.com/sse"}
-                }}
-                """
-                try json.write(to: cursor.appendingPathComponent("mcp.json"), atomically: true, encoding: .utf8)
-                let w = try await openMCPTab(f)
-                try await w.runUntil { has(w, id: "settings.mcp.import") }
-                try w.click(w.element(identifier: "settings.mcp.import"))
-                try await w.runUntil { has(w, id: "settings.mcp.import.cursor.files") }
-                #expect(has(w, id: "settings.mcp.import.cursor.old"))
-                #expect(has(w, id: "settings.mcp.import.source.cursor"))
-                try w.click(w.element(identifier: "settings.mcp.import.confirm"))
-                try await w.runUntil { has(w, id: "settings.mcp.row.files") }
-                #expect(!has(w, id: "settings.mcp.row.old"), "the one with a problem starts unchecked")
-                let stored = try await storedSettings(f)
-                let server = try #require(stored.servers.first)
-                #expect(stored.servers.count == 1)
-                let account = MCPSecrets.account(server: server.id, kind: "env", key: "API_KEY")
-                #expect(f.secrets.value(for: account) == "s3cret")
-                #expect(try !String(contentsOf: mcpFile(f), encoding: .utf8).contains("s3cret"))
-                // The other app's file was only read.
-                #expect(try String(contentsOf: cursor.appendingPathComponent("mcp.json"), encoding: .utf8) == json)
-            }
         }
 
         @Test func pasteInvalidJSONShowsError() async throws {
@@ -484,6 +454,187 @@ extension ProcessSuites {
                 #expect(stored.servers.map(\.name) == ["kept"], "the saved servers survive an early edit")
                 #expect(stored.alwaysLookUp == true)
                 #expect(again.mcpSettings == stored)
+            }
+        }
+
+        // MARK: - Found on this Mac
+
+        /// Fake values only: Claude Code's file in the temp home holds `sketch`, Cursor's holds `sketch` and `github`.
+        private func foundFixtures(_ f: AppFixture, sketchArgs: [String] = ["--fake"]) async throws {
+            let claude: [String: Any] = ["mcpServers": ["sketch": ["command": "/nonexistent/sketch", "args": sketchArgs,
+                                                                   "env": ["FAKE_KEY": "fake-value-1"]]]]
+            try JSONSerialization.data(withJSONObject: claude).write(to: f.root.appendingPathComponent(".claude.json"))
+            await f.app.prepareMCP()
+            await f.app.refreshFoundServers()
+        }
+
+        private func text(_ w: TestWindow, _ id: String) -> String? {
+            guard let element = try? w.element(identifier: id) else { return nil }
+            return element.value ?? element.label
+        }
+
+        private func openDetails(_ w: TestWindow, _ name: String) async throws {
+            try w.click(w.element(identifier: "settings.mcp.found.\(name).details"))
+            try await w.runUntil { has(w, id: "settings.mcp.found.copy") }
+        }
+
+        @Test func foundSectionListsByNameOnly() async throws {
+            try await withFixture(withModels: false) { f in
+                try await foundFixtures(f)
+                let w = try await openMCPTab(f)
+                try await w.runUntil { has(w, id: "settings.mcp.found.sketch") }
+                #expect(has(w, id: "settings.mcp.found"))
+                #expect(try w.element(identifier: "settings.mcp.found.sketch").label == "sketch")
+                #expect(try w.elements(where: { ($0.value ?? $0.label ?? "").contains("Claude Code") }).isEmpty)
+                #expect(try w.elements(where: { ($0.value ?? $0.label ?? "").contains("fake") }).isEmpty, "no connection detail in the list")
+                #expect(f.app.mcpSettings.found.first?.enabled == false)
+            }
+        }
+
+        @Test func toggleEnablesFound() async throws {
+            try await withFixture(withModels: false) { f in
+                try await foundFixtures(f)
+                let w = try await openMCPTab(f)
+                try await w.runUntil { has(w, id: "settings.mcp.found.sketch") }
+                try w.click(w.element(identifier: "settings.mcp.found.sketch"))
+                try await w.runUntil { f.app.mcpSettings.found.first?.enabled == true }
+                try w.click(w.element(identifier: "settings.mcp.found.sketch"))
+                try await w.runUntil { f.app.mcpSettings.found.first?.enabled == false }
+            }
+        }
+
+        @Test func detailsShowSourceLine() async throws {
+            try await withFixture(withModels: false) { f in
+                try await foundFixtures(f)
+                let w = try await openMCPTab(f)
+                try await w.runUntil { has(w, id: "settings.mcp.found.sketch.details") }
+                try await openDetails(w, "sketch")
+                #expect(text(w, "settings.mcp.found.source") == "Set up in Claude Code. Change its command or keys there.")
+            }
+        }
+
+        @Test func connectionReadOnlyInFoundMode() async throws {
+            try await withFixture(withModels: false) { f in
+                try await foundFixtures(f)
+                let w = try await openMCPTab(f)
+                try await w.runUntil { has(w, id: "settings.mcp.found.sketch.details") }
+                try await openDetails(w, "sketch")
+                for id in ["command", "arguments", "url", "name", "workdir", "kind", "env.add", "header.add", "env.0.key"] {
+                    #expect(!has(w, id: "settings.mcp.editor.\(id)"), "\(id) must not be editable")
+                }
+                #expect(try w.elements(where: { ($0.value ?? $0.label ?? "").contains("/nonexistent/sketch") }).isEmpty)
+                #expect(try w.elements(where: { ($0.value ?? $0.label ?? "").contains("fake-value-1") }).isEmpty)
+                #expect(has(w, id: "settings.mcp.editor.outside"))
+                #expect(has(w, id: "settings.mcp.editor.timeout"))
+            }
+        }
+
+        @Test func sandboxEditSavedToEntry() async throws {
+            try await withFixture(withModels: false) { f in
+                try await foundFixtures(f)
+                let w = try await openMCPTab(f)
+                try await w.runUntil { has(w, id: "settings.mcp.found.sketch.details") }
+                try await openDetails(w, "sketch")
+                try w.click(w.element(identifier: "settings.mcp.editor.network"))
+                try w.click(w.element(identifier: "settings.mcp.editor.outside"))
+                try w.typeText("45", into: w.element(identifier: "settings.mcp.editor.timeout"))
+                try w.click(w.element(identifier: "settings.mcp.editor.save"))
+                try await w.runUntil { !has(w, id: "settings.mcp.editor.save") }
+                let entry = try #require(f.app.mcpSettings.found.first)
+                #expect(entry.sandbox.network == false)
+                #expect(entry.outsideContent == false)
+                #expect(entry.timeoutSeconds != 120)
+                #expect(entry.enabled == false)
+                #expect(f.app.mcpSettings.servers.isEmpty)
+                let stored = try await storedSettings(f)
+                #expect(stored.found.first?.sandbox.network == false)
+                #expect(try !String(contentsOf: mcpFile(f), encoding: .utf8).contains("fake-value-1"))
+            }
+        }
+
+        @Test func makeCopyAddsOwnServer() async throws {
+            try await withFixture(withModels: false) { f in
+                try await foundFixtures(f)
+                let w = try await openMCPTab(f)
+                try await w.runUntil { has(w, id: "settings.mcp.found.sketch.details") }
+                try await openDetails(w, "sketch")
+                try w.click(w.element(identifier: "settings.mcp.found.copy"))
+                try await w.runUntil { has(w, id: "settings.mcp.row.sketch") }
+                #expect(f.app.mcpSettings.servers.map(\.name) == ["sketch"])
+                #expect(!has(w, id: "settings.mcp.editor.save"), "the sheet closes")
+            }
+        }
+
+        @Test func keptReferencesNoteReplacesSaveAndCancelWithDone() async throws {
+            try await withFixture(withModels: false) { f in
+                try await foundFixtures(f, sketchArgs: ["--token", "${SKETCH_TOKEN}"])
+                let w = try await openMCPTab(f)
+                try await w.runUntil { has(w, id: "settings.mcp.found.sketch.details") }
+                try await openDetails(w, "sketch")
+                try w.click(w.element(identifier: "settings.mcp.found.copy"))
+                try await w.runUntil { has(w, id: "settings.mcp.found.copyNote") }
+                let entryBefore = try #require(f.app.mcpSettings.found.first)   // already hidden by the copy
+                #expect(text(w, "settings.mcp.found.copyNote") == AppModel.copyKeptReferencesNote)
+                #expect(!has(w, id: "settings.mcp.editor.save"))
+                #expect(!has(w, id: "settings.mcp.editor.cancel"))
+                try w.click(w.element(identifier: "settings.mcp.editor.done"))
+                try await w.runUntil { !has(w, id: "settings.mcp.editor.done") }
+                #expect(f.app.mcpSettings.servers.map(\.name) == ["sketch"])
+                #expect(f.app.mcpSettings.found.first == entryBefore)
+            }
+        }
+
+        @Test func importButtonGone() async throws {
+            try await withFixture(withModels: false) { f in
+                try await foundFixtures(f)
+                let w = try await openMCPTab(f)
+                try await w.runUntil { has(w, id: "settings.mcp.found.sketch") }
+                #expect(!has(w, id: "settings.mcp.import"))
+                #expect(has(w, id: "settings.mcp.add"))
+                #expect(has(w, id: "settings.mcp.paste"))
+            }
+        }
+
+        @Test func findSwitchOffHidesSection() async throws {
+            try await withFixture(withModels: false) { f in
+                try await foundFixtures(f)
+                let w = try await openMCPTab(f)
+                try await w.runUntil { has(w, id: "settings.mcp.found") }
+                try w.click(w.element(identifier: "settings.mcp.findInOtherApps"))
+                try await w.runUntil { !has(w, id: "settings.mcp.found") }
+                #expect(!has(w, id: "settings.mcp.found.sketch"))
+                #expect(has(w, id: "settings.mcp.findInOtherApps"), "the switch stays")
+                #expect(f.app.mcpSettings.findInOtherApps == false)
+                try w.click(w.element(identifier: "settings.mcp.findInOtherApps"))
+                try await w.runUntil { has(w, id: "settings.mcp.found") }
+            }
+        }
+
+        @Test func problemShownAndEnableStillAllowed() async throws {
+            try await withFixture(withModels: false) { f in
+                try await foundFixtures(f, sketchArgs: ["${NOT_SET_ANYWHERE}"])
+                let id = try #require(f.app.foundServers.first?.id)
+                f.app.setFoundEnabled(id, true)
+                await f.app.refreshFoundServers()
+                let w = try await openMCPTab(f)
+                try await w.runUntil { has(w, id: "settings.mcp.found.sketch.problem") }
+                #expect(text(w, "settings.mcp.found.sketch.problem")?.contains("NOT_SET_ANYWHERE") == true)
+                try w.click(w.element(identifier: "settings.mcp.found.sketch"))
+                try await w.runUntil { f.app.mcpSettings.found.first?.enabled == false }
+            }
+        }
+
+        @Test func takenNamesBlockOwnServerNamedLikeFound() async throws {
+            try await withFixture(withModels: false) { f in
+                try await foundFixtures(f)
+                var draft = MCPServerDraft()
+                draft.name = "sketch"
+                draft.command = "/nonexistent/mcp"
+                _ = await MCPServerEditor.save(draft, into: f.app)
+                let names = f.app.mcpSettings.servers.map(\.name)
+                #expect(names.count == 1)
+                #expect(names != ["sketch"], "a found server keeps its name")
+                #expect(f.app.mcpSettings.found.first?.name == "sketch")
             }
         }
     }

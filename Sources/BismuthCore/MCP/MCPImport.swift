@@ -34,21 +34,12 @@ public enum MCPImport {
     public static let emptyProblem = "Has no command or address."
 
     private static let secretPattern = try? NSRegularExpression(
-        pattern: "(key|token|secret|password|passwd|auth|credential|cookie|session)", options: .caseInsensitive)
+        pattern: "(key|token|secret|password|passwd|auth|credential|cookie|session)|(?:^|[_-])pat(?:[_-]|$)", options: .caseInsensitive)
 
     /// Whether an env key or header name suggests its value is a secret.
     public static func looksSecret(_ name: String) -> Bool {
         let range = NSRange(name.startIndex..., in: name)
         return secretPattern?.firstMatch(in: name, range: range) != nil
-    }
-
-    /// Sources whose file exists, parses and holds at least one server. Malformed files are left out silently.
-    public static func available(home: URL) -> [MCPImportSource] {
-        MCPImportSource.allCases.filter { source in
-            guard let data = try? Data(contentsOf: source.path(home: home)),
-                  let entries = try? entries(in: data, requireKey: true) else { return false }
-            return !entries.isEmpty
-        }
     }
 
     /// Servers of one source, with names made unique against `taken`.
@@ -124,6 +115,36 @@ public enum MCPImport {
         }
         let config = MCPServerConfig(id: id, name: name, transport: transport, enabled: enabled)
         return MCPImportedServer(config: config, secrets: secrets, problem: problem)
+    }
+
+    /// An own copy of a (resolved) config: plain values whose key `looksSecret`, or a header `Authorization`, move to
+    /// secrets under fresh accounts for `config.id`. The caller writes the secrets to the store.
+    /// `secretEnv` and `secretHeaders` name values that must be secrets whatever their key (they came from the shell).
+    public static func ownCopy(of config: MCPServerConfig, secretEnv: Set<String> = [],
+                               secretHeaders: Set<String> = []) -> MCPImportedServer {
+        var copy = config
+        var secrets: [String: String] = [:]
+        func split(_ values: [String: MCPValue], kind: String, forced: Set<String>) -> [String: MCPValue] {
+            var out = values
+            for (key, value) in values {
+                guard case .plain(let text) = value, !text.isEmpty,
+                      forced.contains(key) || looksSecret(key) || (kind == "header" && key.lowercased() == "authorization")
+                else { continue }
+                let account = MCPSecrets.account(server: config.id, kind: kind, key: key)
+                secrets[account] = text
+                out[key] = .secret(account: account)
+            }
+            return out
+        }
+        switch config.transport {
+        case .stdio(var stdio):
+            stdio.environment = split(stdio.environment, kind: "env", forced: secretEnv)
+            copy.transport = .stdio(stdio)
+        case .http(var http):
+            http.headers = split(http.headers, kind: "header", forced: secretHeaders)
+            copy.transport = .http(http)
+        }
+        return MCPImportedServer(config: copy, secrets: secrets)
     }
 
     private static func values(_ raw: Any?, _ id: UUID, _ kind: String,

@@ -243,11 +243,22 @@ public struct MCPSettings: Codable, Sendable, Equatable {
     /// Server entries this version can't read, kept as they were and written back after `servers` on every save, so an
     /// entry from a newer version (or a typo) is never erased.
     public var unreadable: [JSONValue]
+    /// Bismuth's own settings for servers found in other apps. Never holds a connection.
+    public var found: [MCPFoundEntry]
+    public var findInOtherApps: Bool
+    /// Found entries this version can't read (a newer app or scope kind), kept as they were and written back after `found`.
+    public var foundUnreadable: [JSONValue]
 
-    private enum CodingKeys: String, CodingKey { case enabled, alwaysLookUp, servers }
+    private enum CodingKeys: String, CodingKey {
+        case enabled, alwaysLookUp, servers, found, findInOtherApps
+    }
 
     public init(enabled: Bool = true, alwaysLookUp: Bool = false, servers: [MCPServerConfig] = [],
-                unreadable: [JSONValue] = []) {
+                unreadable: [JSONValue] = [], found: [MCPFoundEntry] = [], findInOtherApps: Bool = true,
+                foundUnreadable: [JSONValue] = []) {
+        self.foundUnreadable = foundUnreadable
+        self.found = found
+        self.findInOtherApps = findInOtherApps
         self.enabled = enabled
         self.alwaysLookUp = alwaysLookUp
         self.servers = servers
@@ -258,6 +269,21 @@ public struct MCPSettings: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         alwaysLookUp = try c.decodeIfPresent(Bool.self, forKey: .alwaysLookUp) ?? false
+        var foundDecoded: [MCPFoundEntry] = []
+        var foundRaw: [JSONValue] = []
+        if c.contains(.found), try !c.decodeNil(forKey: .found) {
+            var list = try c.nestedUnkeyedContainer(forKey: .found)
+            while !list.isAtEnd {
+                if let entry = try? list.decode(MCPFoundEntry.self) {
+                    foundDecoded.append(entry)
+                } else {
+                    foundRaw.append(try list.decode(JSONValue.self))
+                }
+            }
+        }
+        found = foundDecoded
+        foundUnreadable = foundRaw
+        findInOtherApps = try c.decodeIfPresent(Bool.self, forKey: .findInOtherApps) ?? true
         var decoded: [MCPServerConfig] = []
         var unreadable: [JSONValue] = []
         if c.contains(.servers), try !c.decodeNil(forKey: .servers) {
@@ -286,6 +312,10 @@ public struct MCPSettings: Codable, Sendable, Equatable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(enabled, forKey: .enabled)
         try c.encode(alwaysLookUp, forKey: .alwaysLookUp)
+        var foundList = c.nestedUnkeyedContainer(forKey: .found)
+        for entry in found { try foundList.encode(entry) }
+        for entry in foundUnreadable { try foundList.encode(entry) }
+        try c.encode(findInOtherApps, forKey: .findInOtherApps)
         var list = c.nestedUnkeyedContainer(forKey: .servers)
         for server in servers { try list.encode(server) }
         for entry in unreadable { try list.encode(entry) }

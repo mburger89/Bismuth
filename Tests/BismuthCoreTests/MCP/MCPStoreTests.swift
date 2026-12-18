@@ -34,6 +34,71 @@ import Testing
         #expect(await reloaded.load() == settings)
     }
 
+    @Test func oldFileWithoutFoundDecodes() throws {
+        let json = #"{"enabled":true,"servers":[{"name":"a","transport":{"type":"stdio","command":"npx"}}]}"#
+        let settings = try JSONDecoder().decode(MCPSettings.self, from: Data(json.utf8))
+        #expect(settings.found.isEmpty && settings.findInOtherApps)
+        #expect(settings.servers.count == 1)
+    }
+
+    @Test func foundEntriesRoundTrip() async throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var entry = MCPFoundEntry(key: MCPFoundKey(app: .claudeCode, scope: .project("/p"), sourceName: "sketch"),
+                                  name: "sketch")
+        entry.enabled = true
+        entry.announced = true
+        entry.disabledTools = ["x"]
+        entry.timeoutSeconds = 30
+        let settings = MCPSettings(servers: [sampleServer(secretAccount: "a")], unreadable: [.string("odd")],
+                                   found: [entry], findInOtherApps: false)
+        let file = dir.appendingPathComponent("mcp.json")
+        try await MCPStore(file: file).save(settings)
+        let reloaded = await MCPStore(file: file).load()
+        #expect(reloaded == settings)
+        #expect(reloaded.unreadable.count == 1)
+    }
+
+    @Test func unreadableFoundEntryIsKeptAndOwnServersSurvive() async throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("mcp.json")
+        let future = #"{"key":{"app":"someFutureApp","scope":{"user":{}},"sourceName":"z"},"name":"z","extra":[1,2]}"#
+        let good = #"{"key":{"app":"cursor","scope":{"user":{}},"sourceName":"g"},"name":"g","enabled":true}"#
+        let json = #"{"servers":[{"name":"own","transport":{"type":"stdio","command":"npx"}}],"found":[\#(future),\#(good)]}"#
+        try Data(json.utf8).write(to: file)
+        let store = MCPStore(file: file)
+        let settings = await store.load()
+        #expect(settings.servers.map(\.name) == ["own"])
+        #expect(settings.found.map(\.name) == ["g"] && settings.foundUnreadable.count == 1)
+        try await store.save(settings)
+        let object = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        let found = try #require(object["found"] as? [[String: Any]])
+        #expect(found.count == 2 && found[1]["name"] as? String == "z" && found[1]["extra"] != nil)
+        let key = try #require(found[1]["key"] as? [String: Any])
+        #expect(key["app"] as? String == "someFutureApp")
+        #expect(await MCPStore(file: file).load().servers.map(\.name) == ["own"])
+    }
+
+    @Test func foundEntryEncodesNoConnection() throws {
+        let transport = MCPTransport.stdio(MCPStdio(command: "run-it", arguments: ["--flag"],
+                                                    environment: ["API_KEY": .plain("s3cr3t")]))
+        let candidate = MCPFoundCandidate(
+            key: MCPFoundKey(app: .cursor, scope: .user, sourceName: "thing"), transport: transport, file: "/f")
+        let merged = MCPFoundMerge.merge([candidate], own: [], entries: [])
+        let http = MCPFoundCandidate(key: MCPFoundKey(app: .codex, scope: .user, sourceName: "web"),
+                                     transport: .http(MCPHTTP(url: "https://h.example/x",
+                                                              headers: ["Authorization": .plain("Bearer t0k3n")])),
+                                     file: "/f")
+        let both = MCPFoundMerge.merge([candidate, http], own: [], entries: merged.entries)
+        let text = String(decoding: try JSONEncoder().encode(MCPSettings(found: both.entries)), as: UTF8.self)
+        for forbidden in ["s3cr3t", "t0k3n", "command", "run-it", "--flag", "API_KEY", "\"url\"", "h.example",
+                          "Authorization"] {
+            #expect(!text.contains(forbidden), "leaked \(forbidden)")
+        }
+        #expect(text.contains("thing") && text.contains("web"))
+    }
+
     @Test func lenientDecode() throws {
         let json = """
         {"servers":[{"name":"a","transport":{"type":"stdio","command":"npx"},"surprise":1}],"future":true}

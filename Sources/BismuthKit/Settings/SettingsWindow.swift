@@ -2,7 +2,7 @@
 import MetalUI
 
 /// The tabs of the Settings window.
-enum SettingsTab: Hashable, Sendable { case models, permissions, mcp, serve, phone, appearance, updates }
+public enum SettingsTab: Hashable, Sendable { case models, permissions, mcp, serve, phone, appearance, updates }
 
 /// The root of the Settings window: a title island over one content island holding a tab strip and the permissions, MCP servers, Serve or Appearance view, and an Esc shortcut that closes the window wherever the focus is.
 public struct SettingsWindowRoot: Component {
@@ -75,7 +75,16 @@ public struct SettingsWindowRoot: Component {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(alignment: .center) { WindowBackdropView(style: style).equatable() }
+        .onAppear { consumeRequestedTab() }
+        .onChange(of: app.requestedSettingsTab) { _, _ in consumeRequestedTab() }
         .onDisappear { gone() }
+    }
+
+    /// Switches to the tab the app asked for (a notification's click) and clears the request.
+    func consumeRequestedTab() {
+        guard let requested = app.requestedSettingsTab else { return }
+        tab = requested
+        app.requestedSettingsTab = nil
     }
 }
 

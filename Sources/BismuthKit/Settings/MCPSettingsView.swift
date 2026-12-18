@@ -2,17 +2,15 @@ import BismuthCore
 import Foundation
 import MetalUI
 
-/// What the MCP tab can present: the editor for one server, the paste box or the import list.
+/// What the MCP tab can present: the editor for one server (own or found) or the paste box.
 enum MCPSheet: Identifiable {
     case editor(MCPServerDraft)
     case paste
-    case importer
 
     var id: String {
         switch self {
         case .editor(let draft): "editor-\(draft.id.uuidString)"
         case .paste: "paste"
-        case .importer: "import"
         }
     }
 }
@@ -22,7 +20,6 @@ enum MCPSheet: Identifiable {
 struct MCPSettingsView: Component {
     let app: AppModel
     @State private var sheet: MCPSheet?
-    @State private var sources: [MCPImportSource] = []
     /// The server the Remove alert asks about.
     @State private var removing: UUID?
 
@@ -50,12 +47,14 @@ struct MCPSettingsView: Component {
         let settings = app.mcpSettings
         let enabled = Binding(get: { app.mcpSettings.enabled }, set: { value in app.updateMCP { $0.enabled = value } })
         let lookUp = Binding(get: { app.mcpSettings.alwaysLookUp }, set: { value in app.updateMCP { $0.alwaysLookUp = value } })
+        let findOthers = Binding(get: { app.mcpSettings.findInOtherApps }, set: { value in app.updateMCP { $0.findInOtherApps = value } })
         let presented = Binding<MCPSheet?>(get: { sheet }, set: { sheet = $0 })
         let removingID = removing
         let removingName = removingID.flatMap { id in settings.servers.first { $0.id == id }?.name } ?? ""
         let confirmingRemove = Binding<Bool>(get: { removing != nil }, set: { if !$0 { removing = nil } })
         let counts = Dictionary(app.mcp.listings().map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let sources = sources
+        let findable = app.mcpSettings.findInOtherApps
+        let foundServers = findable ? app.foundServers : []
         ScrollView {
             VStack(alignment: .leading, spacing: Pixels(12)) {
                 if let failure = app.mcpSaveError {
@@ -64,6 +63,8 @@ struct MCPSettingsView: Component {
                 }
                 Toggle(isOn: enabled) { Text("Use MCP servers").font(size: 13) }
                     .accessibilityIdentifier("settings.mcp.enabled")
+                Toggle(isOn: findOthers) { Text("Find servers in other apps").font(size: 13) }
+                    .accessibilityIdentifier("settings.mcp.findInOtherApps")
                 Toggle(isOn: lookUp) { Text("Always look tools up").font(size: 13) }
                     .accessibilityIdentifier("settings.mcp.alwaysLookUp")
                 Text(verbatim: "Off: a few small servers hand the model their tools directly. On: the model always asks for tools by name first, which keeps long chats lighter.")
@@ -73,10 +74,6 @@ struct MCPSettingsView: Component {
                         .accessibilityIdentifier("settings.mcp.add")
                     Button("Paste JSON\u{2026}") { sheet = .paste }
                         .accessibilityIdentifier("settings.mcp.paste")
-                    if !sources.isEmpty {
-                        Button("Import\u{2026}") { sheet = .importer }
-                            .accessibilityIdentifier("settings.mcp.import")
-                    }
                     Spacer()
                 }
                 if !settings.unreadable.isEmpty {
@@ -90,18 +87,27 @@ struct MCPSettingsView: Component {
                 ForEach(settings.servers) { server in
                     serverRow(server, tools: counts[server.id], masterEnabled: settings.enabled)
                 }
+                if !foundServers.isEmpty {
+                    VStack(alignment: .leading, spacing: Pixels(8)) {
+                        Text(verbatim: "Found on this Mac").font(size: 14)
+                        ForEach(foundServers) { server in
+                            foundRow(server, tools: counts[server.id], masterEnabled: settings.enabled)
+                        }
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("settings.mcp.found")
+                }
             }
             .padding(Pixels(16))
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("settings.mcp")
-        .onAppear { self.sources = MCPImport.available(home: app.toolHome) }
+        .onAppear { Task { await app.refreshFoundServers() } }
         .sheet(item: presented) { item in
             switch item {
             case .editor(let draft): MCPServerEditor(app: app, draft: draft)
             case .paste: MCPPasteSheet(app: app)
-            case .importer: MCPImportSheet(app: app)
             }
         }
         .alert("Remove \(removingName)?", isPresented: confirmingRemove) {
@@ -150,5 +156,48 @@ struct MCPSettingsView: Component {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(base)
+    }
+
+    /// One found server: the switch with its name, the status line, and Details. Never the source app or a connection.
+    @ElementBuilder
+    private func foundRow(_ server: MCPFoundServer, tools: MCPServerManager.Listing?, masterEnabled: Bool) -> some ElementGroup {
+        let app = app
+        let id = server.id
+        let on = Binding(get: { app.mcpSettings.found.first { $0.id == id }?.enabled ?? false },
+                         set: { value in app.setFoundEnabled(id, value) })
+        let entryOn = on.wrappedValue
+        let base = "settings.mcp.found.\(server.name)"
+        let count = tools?.listed == true ? "\(tools?.toolCount ?? 0) tools" : ""
+        let unsandboxed = app.mcpSettings.found.first { $0.id == id }?.sandbox.unsandboxed ?? false
+        VStack(alignment: .leading, spacing: Pixels(1)) {
+            HStack(spacing: Pixels(8)) {
+                Toggle(isOn: on) { Text(verbatim: server.name).font(size: 13).lineLimit(1) }
+                    .accessibilityIdentifier(base)
+                Text(verbatim: Self.statusText(app.mcp.status[id], serverEnabled: entryOn, masterEnabled: masterEnabled))
+                    .font(size: 11).foregroundColor(.mutedInk).lineLimit(1)
+                    .accessibilityIdentifier("\(base).status")
+                Text(verbatim: count).font(size: 11).foregroundColor(.mutedInk)
+                    .accessibilityIdentifier("\(base).tools")
+                if unsandboxed {
+                    Text(verbatim: "Unsandboxed").font(size: 11).foregroundColor(.errorInk)
+                        .padding(inset(6, 1))
+                        .accessibilityIdentifier("\(base).unsandboxed")
+                }
+                Spacer()
+                Button("Details\u{2026}") {
+                    if let entry = app.mcpSettings.found.first(where: { $0.id == id }) {
+                        sheet = .editor(MCPServerDraft(found: server, entry: entry, rules: app.permissionSettings.rules))
+                    }
+                }
+                .accessibilityIdentifier("\(base).details")
+            }
+            if let problem = server.problem {
+                Text(verbatim: problem).font(size: 11).foregroundColor(.errorInk)
+                    .padding(Edges(top: Pixels(0), right: Pixels(0), bottom: Pixels(0), left: Pixels(22)))
+                    .accessibilityIdentifier("\(base).problem")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("\(base).row")
     }
 }

@@ -175,6 +175,10 @@ final class AppFixture {
                 try GGUFWriter.write(to: modelsDirectory.appendingPathComponent("medium.gguf"), name: Self.medium, fileSize: 4 << 30)
                 try GGUFWriter.write(to: modelsDirectory.appendingPathComponent("huge.gguf"), name: Self.huge, fileSize: 20 << 30)
             }
+            // A fake login shell with TESTVAR set: found servers never start the user's real zsh.
+            let shell = root.appendingPathComponent("fakeshell")
+            try "#!/bin/sh\nexport TESTVAR=fake-value\nexec /bin/sh -c \"$4\"\n".write(to: shell, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shell.path)
             if mlxModels { try MLXFolderWriter.write(to: modelsDirectory.appendingPathComponent(Self.tinyMLX, isDirectory: true)) }
             scriptText = String(decoding: try JSONSerialization.data(withJSONObject: script), as: UTF8.self)
             engineURL = try fakeEngineURL()
@@ -206,7 +210,8 @@ final class AppFixture {
         app = AppModel(engine: engine, catalog: catalog, chats: chats, settings: settings, budget: budget,
                        permissions: permissions, tools: tools, dataDirectory: root.appendingPathComponent("data", isDirectory: true),
                        toolHome: root, projectorsDirectory: root.appendingPathComponent("projectors", isDirectory: true),
-                       secrets: secrets, serveSecrets: serveSecrets, mlxEngine: mlxURL, phoneSecrets: MemorySecretStore())
+                       secrets: secrets, serveSecrets: serveSecrets, mlxEngine: mlxURL, phoneSecrets: MemorySecretStore(),
+                       shell: ShellEnvironment(shell: root.appendingPathComponent("fakeshell").path, timeout: .seconds(5)))
         app.controlServerEnabled = false
         app.servePortOverride = 0
         app.sleepGuard = SleepGuard(backend: FakeSleepBackend())

@@ -41,6 +41,19 @@ private final class Counter: @unchecked Sendable {
         }
     }
 
+    @Test func requestedTabIsConsumedWhenOpenedAndWhenFronted() async throws {
+        try await withFixture(withModels: false) { f in
+            f.app.requestedSettingsTab = .appearance
+            let w = try window { settingsWindowElement(SettingsWindowRoot(app: f.app, close: {}, gone: {})) }
+            try await w.runUntil { f.app.requestedSettingsTab == nil }
+            #expect(has(w, id: "settings.tab.appearance"))
+            // Already open: a later request switches the tab and is cleared again.
+            f.app.requestedSettingsTab = .permissions
+            try await w.runUntil { f.app.requestedSettingsTab == nil && has(w, id: "settings.permissions.sandbox") }
+            #expect(f.app.requestedSettingsTab == nil)
+        }
+    }
+
     @Test func sandboxSwitchNeedsConfirmation() async throws {
         try await withFixture(withModels: false) { f in
             let w = try window { settingsWindowElement(SettingsWindowRoot(app: f.app, close: {}, gone: {})) }

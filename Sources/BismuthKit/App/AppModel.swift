@@ -246,6 +246,8 @@ public final class AppModel {
     public var clearBrowserData: (@Sendable () async throws -> Void)?
     /// What the Clear browsing data button last did (a result line for Settings).
     public private(set) var browserDataStatus: String?
+    /// A tab the Settings window should show next (set before opening or fronting it; the window switches and clears it).
+    public var requestedSettingsTab: SettingsTab?
     /// Opens the Settings window, or fronts it when open; the app sets it (the gear and the menu call it).
     @ObservationIgnored public var openSettingsWindow: (@MainActor () -> Void)?
     /// The updater's state; nil when this build has no updater (`swift run`, tests, a bundle without a key). The app sets it
@@ -294,6 +296,20 @@ public final class AppModel {
     /// The MCP servers: their settings file and the manager that runs them. Nothing starts at launch.
     @ObservationIgnored let mcpStore: MCPStore
     @ObservationIgnored public let mcp: MCPServerManager
+    /// Servers found in other apps, shown in Settings; empty while `findInOtherApps` is off. Connections stay in memory.
+    public internal(set) var foundServers: [MCPFoundServer] = []
+    /// Source files that exist but could not be read at the last reading.
+    public internal(set) var foundUnreadableFiles: Set<String> = []
+    /// Called with servers not yet announced after each reading, while MCP and `findInOtherApps` are on; they are then
+    /// marked announced. Nothing is marked while this is nil.
+    @ObservationIgnored public var announceFound: (([MCPFoundServer]) -> Void)?
+    @ObservationIgnored var found = FoundState()
+    @ObservationIgnored let shellEnvironment: ShellEnvironment
+    /// Test hook: wait this long before each reading.
+    @ObservationIgnored var foundReadDelay: Duration {
+        get { found.readDelay }
+        set { found.readDelay = newValue }
+    }
     /// Where MCP secrets (tokens, API keys) live: the Keychain, or a memory store in tests.
     @ObservationIgnored let secrets: any SecretStore
     /// The Settings window's copy of the MCP settings. Edits change it at once and reach `mcp.json` and the manager
@@ -341,17 +357,25 @@ public final class AppModel {
     @ObservationIgnored var projectorFetcher: ProjectorFetcher
     @ObservationIgnored let projectorsDirectory: URL
 
+    /// True under `swift test`. XCTest sets `XCTestConfigurationFilePath` or `XCTestBundlePath`; Swift Testing runs in
+    /// `swiftpm-testing-helper`, which sets neither (checked), so the process name counts too.
+    static let runningUnderTests: Bool = {
+        let info = ProcessInfo.processInfo
+        return info.environment["XCTestConfigurationFilePath"] != nil || info.environment["XCTestBundlePath"] != nil
+            || info.processName.hasPrefix("swiftpm-testing") || info.processName == "xctest"
+    }()
+
     public convenience init(engine: EngineClient, catalog: ModelCatalog, chats: ChatStore, settings: SettingsStore,
                             budget: MemoryBudget, budgetProvider: (@MainActor () -> MemoryBudget)? = nil,
                             permissions: PermissionsStore? = nil, tools: ToolRegistry? = nil,
                             dataDirectory: URL? = nil, toolHome: URL? = nil, projectorsDirectory: URL? = nil,
                             secrets: (any SecretStore)? = nil, serveStore: ServeStore? = nil,
                             serveSecrets: (any SecretStore)? = nil, mlxEngine: URL? = nil,
-                            phoneSecrets: (any SecretStore)? = nil) {
+                            phoneSecrets: (any SecretStore)? = nil, shell: ShellEnvironment? = nil) {
         self.init(engine: engine, catalog: catalog, chatsLoader: { chats }, settings: settings, budget: budget,
                   budgetProvider: budgetProvider, permissions: permissions, tools: tools, dataDirectory: dataDirectory,
                   toolHome: toolHome, projectorsDirectory: projectorsDirectory, secrets: secrets, serveStore: serveStore,
-                  serveSecrets: serveSecrets, mlxEngine: mlxEngine, phoneSecrets: phoneSecrets)
+                  serveSecrets: serveSecrets, mlxEngine: mlxEngine, phoneSecrets: phoneSecrets, shell: shell)
         chatStore = chats
     }
 
@@ -362,8 +386,13 @@ public final class AppModel {
                 dataDirectory: URL? = nil, toolHome: URL? = nil, projectorsDirectory: URL? = nil,
                 secrets: (any SecretStore)? = nil, serveStore: ServeStore? = nil,
                 serveSecrets: (any SecretStore)? = nil, mlxEngine: URL? = nil,
-                phoneSecrets: (any SecretStore)? = nil) {
+                phoneSecrets: (any SecretStore)? = nil, shell: ShellEnvironment? = nil) {
         self.engine = engine
+        // A test that gives a `toolHome` but no shell gets a shell that reads nothing, never the real login shell.
+        let underTest = Self.runningUnderTests
+        shellEnvironment = shell ?? (underTest ? ShellEnvironment(shell: "/usr/bin/false") : ShellEnvironment())
+        // Under a test runner discovery reads only a `toolHome` the test gave, never the real home.
+        found.discoveryEnabled = toolHome != nil || !Self.runningUnderTests
         self.mlxEngine = mlxEngine
         let projectors = projectorsDirectory ?? (dataDirectory.map { $0.appendingPathComponent("Projectors", isDirectory: true) }
             ?? BismuthPaths.projectorsDirectory())
@@ -434,13 +463,22 @@ public final class AppModel {
 
     // MARK: - Launch
 
+    /// Gives the manager the loaded MCP settings (no server starts), then starts the first reading of other apps' servers
+    /// in the background.
+    func prepareMCP() async {
+        await mcpLoad?.value
+        mcp.load(effectiveMCP(mcpSettings), scopes: permissionSettings.scopes)
+        found.managerLoaded = true
+        found.started = true
+        if found.discoveryEnabled, mcpSettings.findInOtherApps { requestFound(read: true) }
+    }
+
     /// Lists chats and models, then reloads the last model when it is still there, online and fits.
     public func start() async {
         appearance.glass = await settings.glass && AppearanceStyle.glassEnabledAtLaunch
         await reloadPermissions()
         // The saved servers, with their cached tool lists. No server is started.
-        await mcpLoad?.value
-        mcp.load(mcpSettings, scopes: permissionSettings.scopes)
+        await prepareMCP()
         await refreshChatList()
         sweepLeftovers()
         // The added places load before the first scan, so their models are listed (or offline) from the start.
@@ -540,6 +578,7 @@ public final class AppModel {
         controlServer?.stop()
         controlServer = nil
         browseSession.release()
+        stopFoundServers()
         await mcp.stopAll()
         await engine.stop()
     }
@@ -1368,15 +1407,17 @@ public final class AppModel {
     /// and at once on `flushMCP` or `flushSaves`. After the write the manager applies them, which lists the tools of a
     /// server that was added or switched on.
     public func updateMCP(_ change: @escaping (inout MCPSettings) -> Void) {
+        // Before mcp.json has loaded an edit may be a no-op on the placeholder settings yet matter on the stored ones
+        // (an Enable for a found server saved in an earlier run), so it is always queued.
+        if !mcpLoaded { mcpQueuedEdits.append(change) }
         var next = mcpSettings
         change(&next)
         guard next != mcpSettings else { return }
+        let old = mcpSettings
         mcpSettings = next
-        guard mcpLoaded else {
-            mcpQueuedEdits.append(change)
-            return
-        }
+        guard mcpLoaded else { return }
         scheduleMCPWrite(next)
+        foundSettingsChanged(old: old, new: next)
     }
 
     private func scheduleMCPWrite(_ next: MCPSettings) {
@@ -1392,6 +1433,8 @@ public final class AppModel {
 
     private func loadMCPSettings() async {
         let stored = await mcpStore.load()
+        // Found servers saved as enabled are adopted without starting; an Enable queued before this load is not.
+        found.adoptable = Set(stored.found.filter(\.enabled).map(\.id))
         var next = stored
         for edit in mcpQueuedEdits { edit(&next) }
         mcpQueuedEdits = []
@@ -1424,7 +1467,7 @@ public final class AppModel {
             mcpSaveError = error.localizedDescription
         }
         // The manager follows the edit even when the file could not be written: Settings shows what runs.
-        mcp.apply(batch, scopes: permissionSettings.scopes)
+        mcp.apply(effectiveMCP(batch), scopes: permissionSettings.scopes)
     }
 
     /// What `addImportedMCPServers` did: the ids it added and, when a secret could not be stored, why a server was left out.
@@ -1437,7 +1480,7 @@ public final class AppModel {
     /// settings is skipped (a retry after a partial failure adds nothing twice). A server whose secrets cannot all be
     /// stored is not added, and its secrets are removed again.
     @discardableResult
-    func addImportedMCPServers(_ servers: [MCPImportedServer]) -> MCPImportResult {
+    func addImportedMCPServers(_ servers: [MCPImportedServer], copiedFrom: UUID? = nil) -> MCPImportResult {
         var result = MCPImportResult()
         var ids = Set(mcpSettings.servers.map(\.id)), names = Set(mcpSettings.servers.map(\.name))
         var added: [MCPServerConfig] = []
@@ -1455,7 +1498,17 @@ public final class AppModel {
                 for account in server.secrets.keys { try? secrets.remove(account) }
             }
         }
-        if !added.isEmpty { updateMCP { $0.servers.append(contentsOf: added) } }
+        if !added.isEmpty {
+            let copyID = added.first?.id
+            updateMCP { settings in
+                settings.servers.append(contentsOf: added)
+                // "Make a copy": the found server is switched off and hidden while its copy exists, in this same edit.
+                if let copiedFrom, let copyID, let index = settings.found.firstIndex(where: { $0.id == copiedFrom }) {
+                    settings.found[index].enabled = false
+                    settings.found[index].copiedTo = copyID
+                }
+            }
+        }
         return result
     }
 
@@ -1466,11 +1519,19 @@ public final class AppModel {
         guard let server = mcpSettings.servers.first(where: { $0.id == id }) else { return }
         let name = server.name
         await mcp.stopAndWait(id)
-        MCPSettings.discardState(of: server, secrets: secrets, dataDirectory: dataDirectory)
+        // A found server with this name (the one this was copied from) keeps the tool cache and the rules.
+        let sharedWithFound = mcpSettings.found.contains { $0.name == name }
+        if sharedWithFound {
+            for account in server.secretAccounts { try? secrets.remove(account) }
+        } else {
+            MCPSettings.discardState(of: server, secrets: secrets, dataDirectory: dataDirectory)
+        }
         updateMCP { $0.removeServer(id: id) }
         let key = PermissionSettings.serverRuleKey(name)
-        updatePermissions { settings in
-            for rule in settings.rules.keys where rule == key || rule.hasPrefix(key + "/") { settings.rules[rule] = nil }
+        if !sharedWithFound {
+            updatePermissions { settings in
+                for rule in settings.rules.keys where rule == key || rule.hasPrefix(key + "/") { settings.rules[rule] = nil }
+            }
         }
         await flushMCP()
     }

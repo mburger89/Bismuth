@@ -12,6 +12,11 @@ import Testing
     }}
     """
 
+    @Test func patLooksSecretOnlyAsItsOwnWord() {
+        for name in ["GH_PAT", "PAT", "GITHUB_PAT_TOKEN", "pat-x"] { #expect(MCPImport.looksSecret(name), "\(name)") }
+        for name in ["PATH", "PATTERN", "XPATH", "DYLD_LIBRARY_PATH", "SPATIAL"] { #expect(!MCPImport.looksSecret(name), "\(name)") }
+    }
+
     private func tempHome() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("mcp-import-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -63,16 +68,6 @@ import Testing
         #expect(throws: (any Error).self) { try MCPImport.parse(Data("[1]".utf8), taken: []) }
     }
 
-    @Test func availableOnlyExisting() throws {
-        let home = try tempHome()
-        defer { try? FileManager.default.removeItem(at: home) }
-        try write(#"{"mcpServers": {"a": {"command": "x"}}, "projects": {"/p": {}}}"#, .claudeCode, home: home)
-        try write(sample, .cursor, home: home)
-        try write("{not json", .lmStudio, home: home)
-        try write(#"{"mcpServers": {}}"#, .claudeDesktop, home: home)
-        #expect(MCPImport.available(home: home) == [.claudeCode, .cursor])
-    }
-
     @Test func importNeverWrites() throws {
         let home = try tempHome()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -80,7 +75,6 @@ import Testing
         let path = MCPImportSource.cursor.path(home: home)
         let before = try Data(contentsOf: path)
         let date = try FileManager.default.attributesOfItem(atPath: path.path)[.modificationDate] as? Date
-        _ = MCPImport.available(home: home)
         _ = try MCPImport.load(.cursor, home: home, taken: [])
         #expect(try Data(contentsOf: path) == before)
         #expect(try FileManager.default.attributesOfItem(atPath: path.path)[.modificationDate] as? Date == date)

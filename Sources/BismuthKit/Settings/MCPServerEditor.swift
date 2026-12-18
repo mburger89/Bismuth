@@ -77,6 +77,12 @@ struct MCPServerDraft: Equatable {
     var safeTools: Set<String> = []
     /// Every Keychain account the saved server referred to.
     var originalAccounts: Set<String> = []
+    /// Set for a found server: the draft then edits only its Bismuth-side settings, never a connection.
+    var foundID: UUID?
+    /// "Set up in <App>. Change its command or keys there." and, for a shared server, "Also set up in ...".
+    var foundSourceLine = ""
+    var foundAlsoLine: String?
+    var foundProblem: String?
 
     /// A blank draft for a new server.
     init() {
@@ -121,6 +127,36 @@ struct MCPServerDraft: Equatable {
         }
     }
 
+    /// A draft of a found server: its entry's Bismuth-only settings and the rules kept for its name. No connection.
+    init(found server: MCPFoundServer, entry: MCPFoundEntry, rules: [String: ToolRule]) {
+        id = entry.id
+        isNew = false
+        originalName = entry.name
+        enabled = entry.enabled
+        name = entry.name
+        foundID = entry.id
+        outsideContent = entry.outsideContent
+        network = entry.sandbox.network
+        readable = entry.sandbox.readable
+        writable = entry.sandbox.writable
+        unsandboxed = entry.sandbox.unsandboxed
+        timeout = String(entry.timeoutSeconds)
+        disabledTools = entry.disabledTools
+        safeTools = entry.safeTools
+        foundSourceLine = "Set up in \(server.key.app.displayName). Change its command or keys there."
+        var others: [String] = []
+        for source in server.sources where source.app != server.key.app && !others.contains(source.app.displayName) {
+            others.append(source.app.displayName)
+        }
+        foundAlsoLine = others.isEmpty ? nil : "Also set up in \(others.joined(separator: ", "))."
+        foundProblem = server.problem
+        serverRule = MCPRuleChoice(rules[PermissionSettings.serverRuleKey(entry.name)])
+        let prefix = PermissionSettings.serverRuleKey(entry.name) + "/"
+        for (key, rule) in rules where key.hasPrefix(prefix) {
+            toolRules[String(key.dropFirst(prefix.count))] = MCPRuleChoice(rule)
+        }
+    }
+
     private static func rows(_ values: [String: MCPValue], _ secrets: any SecretStore) -> [MCPDraftRow] {
         values.keys.sorted().map { key in
             switch values[key] {
@@ -134,9 +170,10 @@ struct MCPServerDraft: Equatable {
 
     /// Whether the draft has what a server needs to be started.
     var isComplete: Bool {
+        if foundID != nil { return true }
         switch kind {
-        case .local: !command.trimmingCharacters(in: .whitespaces).isEmpty
-        case .web: !url.trimmingCharacters(in: .whitespaces).isEmpty
+        case .local: return !command.trimmingCharacters(in: .whitespaces).isEmpty
+        case .web: return !url.trimmingCharacters(in: .whitespaces).isEmpty
         }
     }
 
@@ -157,6 +194,9 @@ struct MCPServerEditor: Component {
     @State private var confirmingUnsandboxed = false
     @State private var picking: FolderScope?
     @State private var failure: String?
+    /// Set while "Make a copy" runs, and after it when a note must be read before the sheet closes.
+    @State private var copying = false
+    @State private var copyNote: String?
     @Environment(\.dismiss) var dismiss
 
     init(app: AppModel, draft: MCPServerDraft) {
@@ -191,6 +231,9 @@ struct MCPServerEditor: Component {
         VStack(alignment: .leading, spacing: Pixels(0)) {
             ScrollView {
                 VStack(alignment: .leading, spacing: Pixels(10)) {
+                    if draft.foundID != nil {
+                        foundHeader
+                    } else {
                     Text(verbatim: draft.isNew ? "Add MCP server" : "Edit MCP server").font(size: 15)
                     Picker("Kind", selection: kind) {
                         Text(verbatim: "Local program").tag(MCPServerDraft.Kind.local)
@@ -203,6 +246,7 @@ struct MCPServerEditor: Component {
                         TextField("Name", text: field(\.name)).accessibilityIdentifier("settings.mcp.editor.name")
                     }
                     if draft.kind == .local { localFields } else { webFields }
+                    }
                     Toggle(isOn: field(\.outsideContent)) { Text("Brings in other people\u{2019}s text").font(size: 13) }
                         .accessibilityIdentifier("settings.mcp.editor.outside")
                     Text(verbatim: "Results from this server are treated like web pages: they can carry instructions the model should not obey.")
@@ -211,8 +255,10 @@ struct MCPServerEditor: Component {
                     labeled("Timeout (seconds)") {
                         TextField("120", text: field(\.timeout)).accessibilityIdentifier("settings.mcp.editor.timeout")
                     }
-                    labeled("Description") {
-                        TextField("What this server is for", text: field(\.note)).accessibilityIdentifier("settings.mcp.editor.note")
+                    if draft.foundID == nil {
+                        labeled("Description") {
+                            TextField("What this server is for", text: field(\.note)).accessibilityIdentifier("settings.mcp.editor.note")
+                        }
                     }
                     ruleRow("Permission for the whole server", selection: field(\.serverRule), id: "settings.mcp.editor.rule")
                     toolsBlock(tools)
@@ -239,18 +285,58 @@ struct MCPServerEditor: Component {
                     Text(verbatim: failure).font(size: 12).foregroundColor(.errorInk).lineLimit(2)
                         .accessibilityIdentifier("settings.mcp.editor.error")
                 }
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .accessibilityIdentifier("settings.mcp.editor.cancel")
-                Button("Save") {
-                    let draft = draft
-                    Task {
-                        if let message = await Self.save(draft, into: app) { failure = message } else { dismiss() }
-                    }
+                if let copyNote {
+                    Text(verbatim: copyNote).font(size: 12).foregroundColor(.mutedInk).lineLimit(3)
+                        .accessibilityIdentifier("settings.mcp.found.copyNote")
                 }
-                .disabled(!draft.isComplete)
-                .accessibilityIdentifier("settings.mcp.editor.save")
+                if let foundID = draft.foundID {
+                    Button("Make a copy") {
+                        guard !copying else { return }
+                        copying = true
+                        let draft = draft
+                        Task {
+                            Self.saveFound(draft, into: app)
+                            do {
+                                let result = try await app.makeOwnCopyReport(ofFound: foundID)
+                                if let note = result.note {
+                                    copyNote = note   // the user reads it, then closes the sheet
+                                } else {
+                                    dismiss()
+                                }
+                            } catch {
+                                failure = error.localizedDescription
+                                copying = false
+                            }
+                        }
+                    }
+                    .disabled(copying)
+                    .accessibilityIdentifier("settings.mcp.found.copy")
+                }
+                Spacer()
+                if copyNote != nil {
+                    // The copy exists and the found entry is hidden: Save and Cancel would act on the wrong server.
+                    Button("Done") { dismiss() }
+                        .keyboardShortcut(.defaultAction)
+                        .keyboardShortcut(.cancelAction)
+                        .accessibilityIdentifier("settings.mcp.editor.done")
+                } else {
+                    Button("Cancel") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                        .accessibilityIdentifier("settings.mcp.editor.cancel")
+                    Button("Save") {
+                        let draft = draft
+                        if draft.foundID != nil {
+                            Self.saveFound(draft, into: app)
+                            dismiss()
+                            return
+                        }
+                        Task {
+                            if let message = await Self.save(draft, into: app) { failure = message } else { dismiss() }
+                        }
+                    }
+                    .disabled(!draft.isComplete)
+                    .accessibilityIdentifier("settings.mcp.editor.save")
+                }
             }
             .padding(inset(16, 10))
         }
@@ -262,6 +348,22 @@ struct MCPServerEditor: Component {
     }
 
     // MARK: - Pieces
+
+    /// The top of a found server's details: its name, where it is set up, and its problem if it has one.
+    @ElementBuilder
+    private var foundHeader: some ElementGroup {
+        Text(verbatim: draft.name).font(size: 15).accessibilityIdentifier("settings.mcp.found.name")
+        Text(verbatim: draft.foundSourceLine).font(size: 12).foregroundColor(.mutedInk)
+            .accessibilityIdentifier("settings.mcp.found.source")
+        if let also = draft.foundAlsoLine {
+            Text(verbatim: also).font(size: 12).foregroundColor(.mutedInk)
+                .accessibilityIdentifier("settings.mcp.found.also")
+        }
+        if let problem = draft.foundProblem {
+            Text(verbatim: problem).font(size: 12).foregroundColor(.errorInk)
+                .accessibilityIdentifier("settings.mcp.found.problem")
+        }
+    }
 
     @ElementBuilder
     private func labeled<C: ElementGroup>(_ title: String, @ElementBuilder _ body: () -> C) -> some ElementGroup {
@@ -475,7 +577,9 @@ struct MCPServerEditor: Component {
     /// restored.
     @MainActor
     static func save(_ draft: MCPServerDraft, into app: AppModel) async -> String? {
-        let others = Set(app.mcpSettings.servers.filter { $0.id != draft.id }.map(\.name))
+        // Own and found names count; this server's own current name does not.
+        let mine = app.mcpSettings.servers.first { $0.id == draft.id }?.name
+        let others = app.mcpSettings.takenNames.subtracting(mine.map { [$0] } ?? [])
         let wanted = draft.name.trimmingCharacters(in: .whitespaces)
         let name = MCPServerConfig.normalizedName(wanted.isEmpty ? draft.originalName : wanted, taken: others)
         var kept = Set<String>()
@@ -553,6 +657,31 @@ struct MCPServerEditor: Component {
             await app.mcp.restart(draft.id)
         }
         return nil
+    }
+
+    /// Commits a found server's draft: its Bismuth-only settings go to the entry, its rules to the permissions. The
+    /// name, the enabled state and the connection are never touched.
+    @MainActor
+    static func saveFound(_ draft: MCPServerDraft, into app: AppModel) {
+        guard let id = draft.foundID else { return }
+        let sandbox = MCPSandbox(network: draft.network, readable: draft.readable, writable: draft.writable,
+                                 unsandboxed: draft.unsandboxed)
+        let name = draft.originalName
+        app.updatePermissions { settings in
+            let key = PermissionSettings.serverRuleKey(name)
+            for existing in settings.rules.keys where existing == key || existing.hasPrefix(key + "/") { settings.rules[existing] = nil }
+            settings.rules[key] = draft.serverRule.rule
+            for (tool, choice) in draft.toolRules {
+                settings.rules[PermissionSettings.toolRuleKey(server: name, tool: tool)] = choice.rule
+            }
+        }
+        app.updateFoundEntry(id) { entry in
+            entry.outsideContent = draft.outsideContent
+            entry.sandbox = sandbox
+            entry.timeoutSeconds = draft.timeoutSeconds
+            entry.disabledTools = draft.disabledTools
+            entry.safeTools = draft.safeTools
+        }
     }
 
     /// Moves `<data>/MCP/<old>/` to `<data>/MCP/<new>/` when both names are valid and nothing is in the way.
