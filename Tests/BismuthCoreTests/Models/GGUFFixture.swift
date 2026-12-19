@@ -14,10 +14,11 @@ enum GGUFFixture {
         case raw(UInt32, Data)
     }
 
-    static func write(to url: URL, kv: [(String, Value)], version: UInt32 = 3, padding: Int = 0) throws {
+    static func write(to url: URL, kv: [(String, Value)], version: UInt32 = 3, padding: Int = 0,
+                      tensors: [(name: String, offset: UInt64)] = [], dataBytes: UInt64 = 0) throws {
         var data = Data("GGUF".utf8)
         data.append(le(version))
-        data.append(le(UInt64(0)))
+        data.append(le(UInt64(tensors.count)))
         data.append(le(UInt64(kv.count)))
         for (key, value) in kv {
             data.append(str(key))
@@ -40,8 +41,18 @@ enum GGUFFixture {
             case .raw(let type, let payload): data.append(le(type)); data.append(payload)
             }
         }
+        for tensor in tensors {
+            data.append(str(tensor.name)); data.append(le(UInt32(1))); data.append(le(UInt64(1)))
+            data.append(le(UInt32(0))); data.append(le(tensor.offset))
+        }
         data.append(Data(count: padding))
+        if dataBytes > 0 { data.append(Data(count: (32 - data.count % 32) % 32)) }
         try data.write(to: url)
+        if dataBytes > 0 {  // sparse tensor data after the aligned header
+            let handle = try FileHandle(forWritingTo: url)
+            try handle.truncate(atOffset: UInt64(data.count) + dataBytes)
+            try handle.close()
+        }
     }
 
     /// A valid qwen-style KV set.

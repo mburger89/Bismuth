@@ -435,7 +435,8 @@ public struct ModelCatalog: Sendable {
 
     static func isListableGGUF(_ name: String) -> Bool {
         let lower = name.lowercased()
-        guard lower.hasSuffix(".gguf"), !lower.contains("mmproj") else { return false }
+        // mmproj files are projectors and mtp-* files are speculative-decoding heads; neither is a chat model.
+        guard lower.hasSuffix(".gguf"), !lower.contains("mmproj"), !lower.hasPrefix("mtp-") else { return false }
         // Split models: only the first shard is listed.
         if let range = lower.range(of: #"-(\d{5})-of-(\d{5})\.gguf$"#, options: .regularExpression) {
             let digits = lower[range].dropFirst().prefix(5)
@@ -447,16 +448,10 @@ public struct ModelCatalog: Sendable {
     /// For a first shard `<base>-00001-of-0000N.gguf`: the summed size of all N parts and, when one is missing, "Missing part k of N".
     /// Any other file is its own single part.
     static func shards(of first: URL, firstSize: Int64) -> (totalSize: Int64, missing: String?) {
-        let name = first.lastPathComponent
-        // Matched on the original string (lowercasing can change a name's length, so indices must not cross strings).
-        guard let range = name.range(of: #"-00001-of-(\d{5})\.gguf$"#, options: [.regularExpression, .caseInsensitive]),
-              let count = Int(name[range].dropLast(5).suffix(5)), count > 1 else { return (firstSize, nil) }
-        let base = name[..<range.lowerBound]
+        guard let all = shardURLs(of: first, existing: false) else { return (firstSize, nil) }
         var total = firstSize
-        for part in 2...count {
-            let sibling = first.deletingLastPathComponent()
-                .appendingPathComponent(String(format: "%@-%05d-of-%05d.gguf", String(base), part, count))
-            guard let size = stat(sibling)?.size else { return (firstSize, "Missing part \(part) of \(count)") }
+        for (index, sibling) in all.enumerated().dropFirst() {
+            guard let size = stat(sibling)?.size else { return (firstSize, "Missing part \(index + 1) of \(all.count)") }
             total += size
         }
         return (total, nil)
@@ -509,10 +504,35 @@ public struct ModelCatalog: Sendable {
     /// Cached info is reused only when both size and modification date match what is on disk now.
     private func loadInfo(_ url: URL, stat: FileStat, expectedSize: Int64? = nil, cached: ModelEntry?) -> GGUFInfo? {
         if let cachedInfo = cached?.info, cachedInfo.fileSize == (expectedSize ?? stat.size), cached?.modifiedAt == stat.modified,
-           cached?.fileURL == url {
+           cached?.fileURL == url, cachedInfo.lazyScanVersion == Self.lazyScanVersion {
             return cachedInfo
         }
-        return try? GGUFReader.read(url: url)
+        guard var info = try? GGUFReader.read(url: url) else { return nil }
+        if GGUFReader.lazyArchitectures.contains(info.architecture) {
+            info.lazyBytes = (Self.shardURLs(of: url, existing: true) ?? [url]).reduce(0) {
+                $0 + ((try? GGUFReader.lazyTensorBytes(url: $1, architecture: info.architecture)) ?? 0)
+            }
+        } else {
+            info.lazyBytes = 0
+        }
+        info.lazyScanVersion = Self.lazyScanVersion
+        return info
+    }
+
+    /// Bump when the lazy-tensor scan changes; cached entries from an older one are re-read. 2: every shard is read.
+    static let lazyScanVersion = 2
+
+    /// For a first shard `<base>-00001-of-0000N.gguf`: all N shard URLs, `first` first (only those that exist when
+    /// `existing`); nil for any other file. The one place the shard naming lives.
+    static func shardURLs(of first: URL, existing: Bool) -> [URL]? {
+        let name = first.lastPathComponent
+        // Matched on the original string (lowercasing can change a name's length, so indices must not cross strings).
+        guard let range = name.range(of: #"-00001-of-(\d{5})\.gguf$"#, options: [.regularExpression, .caseInsensitive]),
+              let count = Int(name[range].dropLast(5).suffix(5)), count > 1 else { return nil }
+        let base = String(name[..<range.lowerBound])
+        let folder = first.deletingLastPathComponent()
+        let siblings = (2...count).map { folder.appendingPathComponent(String(format: "%@-%05d-of-%05d.gguf", base, $0, count)) }
+        return [first] + (existing ? siblings.filter { FileManager.default.fileExists(atPath: $0.path) } : siblings)
     }
 
     /// Finds the projector: an `mmproj*.gguf` beside the model, else an Ollama projector layer, else the index.

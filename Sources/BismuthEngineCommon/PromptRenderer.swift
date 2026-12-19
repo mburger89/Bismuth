@@ -14,6 +14,8 @@ package struct PromptRenderer {
     private let parsed: Template?
     private let strftimeNow: (@Sendable (String) -> String)?
     private let legacyRender: LegacyTemplateRender?
+    /// What Thinking off sends as `reasoning_effort`, nil when the template takes no effort level. Decided once at init.
+    private let effortWhenOff: String?
     /// The format `probe()` settled on; copies of the builder share it.
     private let probed = ProbedFormat()
 
@@ -21,6 +23,12 @@ package struct PromptRenderer {
         private let lock = NSLock()
         private var value: ToolFormat?
         private var placement: CardPlacement = .ownMessage
+        private var effort: String?
+        /// The word for Thinking off that `probe()` confirmed renders; nil until then.
+        var effortWord: String? {
+            get { lock.lock(); defer { lock.unlock() }; return effort }
+            set { lock.lock(); effort = newValue; lock.unlock() }
+        }
         var format: ToolFormat? {
             get { lock.lock(); defer { lock.unlock() }; return value }
             set { lock.lock(); value = newValue; lock.unlock() }
@@ -51,8 +59,33 @@ package struct PromptRenderer {
         self.eosToken = eosToken
         self.strftimeNow = strftimeNow
         self.legacyRender = legacyRender
+        effortWhenOff = Self.effortWordForOff(template)
         // The settings transformers renders chat templates with.
         parsed = template.flatMap { try? Template($0, with: .init(lstripBlocks: true, trimBlocks: true)) }
+    }
+
+    /// The template's own word for "no reasoning effort". A template that names `'off'` or `"off"` on a line that also
+    /// names `reasoning_effort` (Qwen4 lists it among its allowed efforts and rejects any other word alongside
+    /// `enable_thinking=false`) gets "off"; any other template that mentions `reasoning_effort` (Inkling 2) gets "none".
+    /// A line scan is enough: both templates validate the variable on one line.
+    package static func effortWordForOff(_ template: String?) -> String? {
+        guard let template, template.contains("reasoning_effort") else { return nil }
+        let namesOff = template.split(separator: "\n").contains { line in
+            line.contains("reasoning_effort") && (line.contains("'off'") || line.contains("\"off\""))
+        }
+        return namesOff ? "off" : "none"
+    }
+
+    /// The line scan is a first guess for the word Thinking off sends. This renders once with it and, when the template
+    /// throws, once with the other word ("off" or "none"); the first that renders is kept (the guess when neither does).
+    private func confirmEffortWord(_ plain: [WireMessage]) {
+        guard let guess = effortWhenOff else { return }
+        for word in [guess, guess == "off" ? "none" : "off"] {
+            if renderJinja(plain, tools: nil, thinking: false, addGenerationPrompt: true, effortWord: word) != nil {
+                probed.effortWord = word
+                return
+            }
+        }
     }
 
     /// How the model writes tool calls: from its template when Jinja can parse it, else `.generic`.
@@ -67,6 +100,7 @@ package struct PromptRenderer {
     /// once trailing whitespace is trimmed; the ChatML and legacy fallbacks never do.
     package func probe() -> (usedFallback: Bool, toolFormat: ToolFormat, opensThinking: Bool) {
         let plain = [WireMessage(role: "user", content: "x")]
+        confirmEffortWord(plain)
         guard let plainRender = renderJinja(plain, tools: nil, thinking: true, addGenerationPrompt: true) else {
             probed.format = .generic
             return (render(plain, thinking: true).usedFallback, .generic, false)
@@ -135,7 +169,8 @@ package struct PromptRenderer {
     }
 
     /// The prompt from the Jinja template, nil when there is none, it does not parse or rendering throws.
-    package func renderJinja(_ messages: [WireMessage], tools: [ToolSpec]?, thinking: Bool, addGenerationPrompt: Bool) -> String? {
+    package func renderJinja(_ messages: [WireMessage], tools: [ToolSpec]?, thinking: Bool, addGenerationPrompt: Bool,
+                             effortWord: String? = nil) -> String? {
         guard let parsed else { return nil }
         // A template with no tool syntax of its own gets the tools as text instead.
         let own = toolFormat != .generic
@@ -148,9 +183,9 @@ package struct PromptRenderer {
             "bos_token": .string(bosToken),
             "eos_token": .string(eosToken),
         ]
-        // The user's thinking switch for a template that takes an effort level (Inkling 2): off is "none". On leaves the
-        // variable undefined, so the template uses its own default.
-        if !thinking, let template, template.contains("reasoning_effort") { context["reasoning_effort"] = .string("none") }
+        // The user's thinking switch for a template that takes an effort level (Inkling 2): off is the template's own word
+        // ("none", or "off" when the template lists it). On leaves the variable undefined, so the template uses its default.
+        if !thinking, let word = effortWord ?? probed.effortWord ?? effortWhenOff { context["reasoning_effort"] = .string(word) }
         if let strftimeNow {
             context["strftime_now"] = .function { args, _, _ in
                 guard case .string(let format)? = args.first else { throw JinjaError.runtime("strftime_now takes a format") }

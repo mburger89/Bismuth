@@ -145,4 +145,12 @@ import Testing
         #expect(await reread.glass == false)
         #expect(try String(contentsOf: file, encoding: .utf8).contains("\"futureKnob\":3"))
     }
+
+    @Test func defaultContextIsEightKOrTheSmallerTrainedLength() {
+        #expect(ModelSettings.defaultContext(trained: 1_048_576) == 8192)
+        #expect(ModelSettings.defaultContext(trained: 4096) == 4096)
+        #expect(ModelSettings.defaultContext(trained: 0) == 8192)
+        #expect(ModelSettings.defaultContext(trained: -1) == 8192)
+        #expect(ModelSettings.defaults(for: nil).contextLength == 8192)
+    }
 }

@@ -24,6 +24,24 @@ final class LlamaModel: @unchecked Sendable {
     /// The context length the model was trained for; 0 when unknown.
     let trainedContext: Int
 
+    /// The marker texts Bismuth's parsers read out of the stream. A model that marks one as a control token (Qwen4 does)
+    /// would otherwise render as nothing, so these are shown as text; every other control token stays hidden.
+    static let streamMarkers = ["<think>", "</think>", "<tool_call>", "</tool_call>"]
+
+    /// Token ids that render as text even though the vocab marks them as control tokens: the ones where a marker
+    /// tokenizes to exactly one token whose special piece is that marker.
+    let markerTokens: Set<llama_token>
+
+    /// The pure decision: for each marker, its single token when `tokenize` gives one and `piece` renders it as the marker.
+    static func markerTokenSet(markers: [String], tokenize: (String) -> [llama_token], piece: (llama_token) -> String?) -> Set<llama_token> {
+        var result = Set<llama_token>()
+        for marker in markers {
+            let tokens = tokenize(marker)
+            if tokens.count == 1, piece(tokens[0]) == marker { result.insert(tokens[0]) }
+        }
+        return result
+    }
+
     /// "message" or "message: cause" when the library logged an error.
     static func failure(_ message: String) -> LlamaEngineError {
         let cause = LlamaRuntime.takeLastError()
@@ -36,6 +54,7 @@ final class LlamaModel: @unchecked Sendable {
         var params = llama_model_default_params()
         params.n_gpu_layers = Int32(clamping: gpuLayers)
         params.load_mode = LLAMA_LOAD_MODE_MMAP
+        params.lazy_mode = LLAMA_LAZY_MODE_AUTO   // stated, not assumed: huge marked tensors (Qwen4 n-gram table) stay on disk
         guard let model = llama_model_load_from_file(path, params) else {
             throw Self.failure("could not load model file")
         }
@@ -49,6 +68,15 @@ final class LlamaModel: @unchecked Sendable {
             .flatMap { Self.metadataString(model, "\($0).expert_count") }
             .flatMap { Int($0) }.map { $0 > 0 } ?? false
         chatTemplate = llama_model_chat_template(model, nil).map { String(cString: $0) }
+        let vocab = self.vocab
+        markerTokens = Self.markerTokenSet(markers: Self.streamMarkers, tokenize: { text in
+            var utf8 = Array(text.utf8)
+            var out = [llama_token](repeating: 0, count: 8)
+            let count = utf8.withUnsafeMutableBytes { raw -> Int32 in
+                llama_tokenize(vocab, raw.baseAddress?.assumingMemoryBound(to: CChar.self), Int32(raw.count), &out, 8, false, true)
+            }
+            return count > 0 ? Array(out[0..<Int(count)]) : []
+        }, piece: { Self.piece(vocab, $0) })
     }
 
     private static func bosPiece(_ vocab: OpaquePointer) -> String? {

@@ -25,8 +25,10 @@ let package = Package(
         .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1"),
     ],
     targets: [
+        // When updating llama.cpp, re-check the TENSOR_READ_LAZY users and the 4 GiB lazy rule that GGUFReader.lazyArchitectures
+        // mirrors, and bump ModelCatalog.lazyScanVersion if they change.
         // llama.cpp prebuilt XCFramework. Only BismuthEngine (and so bismuth-engine) links it.
-        .binaryTarget(name: "llama", url: "https://github.com/ggml-org/llama.cpp/releases/download/b13046/llama-b13046-xcframework.zip", checksum: "a97905460981c8dabbccda748a7d121e72bbea1d42517f687e5129e5db7fcc5d"),
+        .binaryTarget(name: "llama", url: "https://github.com/ggml-org/llama.cpp/releases/download/b13468/llama-b13468-xcframework.zip", checksum: "e7f42256e21bedeb8d2a8f98c20147c274bcd1f35f97641eb7eef7ccf63a6152"),
         .target(name: "BismuthCore", dependencies: [.product(name: "BismuthWire", package: "BismuthWire")], linkerSettings: [.linkedFramework("Vision")]),
         .target(name: "BismuthEngineCommon", dependencies: ["BismuthCore", .product(name: "Jinja", package: "swift-jinja")]),
         .target(name: "BismuthEngine", dependencies: ["BismuthCore", "BismuthEngineCommon", "llama"]),

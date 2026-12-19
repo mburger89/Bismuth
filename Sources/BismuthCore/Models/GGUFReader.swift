@@ -7,7 +7,8 @@ public enum GGUFError: Error, Equatable {
     case missingKey(String)
 }
 
-/// Reads GGUF metadata (header and key/value section only) in pure Swift. Tensors are never read.
+/// Reads GGUF metadata (header and key/value section only) in pure Swift. Tensor data is never read; tensor infos are
+/// read only by ``lazyTensorBytes(url:architecture:)``.
 public enum GGUFReader {
     public static func read(url: URL) throws -> GGUFInfo {
         let (values, size) = try readValues(url: url, stopAt: nil)
@@ -22,17 +23,78 @@ public enum GGUFReader {
         return name
     }
 
+    /// llama.cpp (b13468) reads a tensor lazily, leaving it on disk, when its architecture marks it with TENSOR_READ_LAZY
+    /// and it is over 4 GiB (lazy mode auto, which Bismuth loads with). The marked tensor is the per-layer token
+    /// embedding table (`per_layer_token_embd.weight`) in exactly these architectures.
+    /// Tied to llama.cpp b13468 (Package.swift). When updating llama.cpp, re-check the `TENSOR_READ_LAZY` users in
+    /// src/models/*.cpp and the 4 GiB rule in `llama_model_loader::lazy_read::add`, and bump `ModelCatalog.lazyScanVersion`
+    /// if either changes.
+    static let lazyArchitectures: Set<String> = ["qwen4exp", "gemma4", "deepseek41", "hy_v4_flash"]
+    static let lazyTensorName = "per_layer_token_embd.weight"
+    static let lazyMinimumBytes: Int64 = 4 << 30
+
+    /// Bytes of tensors llama.cpp keeps on disk when it loads this file: the marked tensor's size when it is over 4 GiB,
+    /// else 0. Tensor sizes come from the gaps between data offsets (alignment padding is a few bytes at most). 0 for
+    /// any file whose architecture marks no tensors, without reading its tensor infos.
+    /// `architecture` is the one read from shard 1: later shards of a split model carry no `general.architecture`.
+    public static func lazyTensorBytes(url: URL, architecture: String? = nil) throws -> Int64 {
+        // A passed architecture that marks nothing settles it without opening the file.
+        if let architecture, !lazyArchitectures.contains(architecture) { return 0 }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let size = try handle.seekToEnd()
+        try handle.seek(toOffset: 0)
+        var input = BufferedInput(handle: handle, fileSize: size)
+        let (tensorCount, values) = try parse(input: &input, stopAt: nil)
+        guard let architecture = architecture ?? values["general.architecture"]?.stringValue,
+              lazyArchitectures.contains(architecture) else { return 0 }
+        // Each tensor info is at least 24 bytes (name length, dim count, type, offset), so a larger count is corrupt.
+        guard tensorCount <= (size - min(input.filePosition, size)) / 24 else { return 0 }
+        var markedOffset: UInt64?
+        var nextOffset: UInt64?  // the smallest offset above the marked tensor's, once it is known
+        var offsets: [UInt64] = []  // offsets seen before the marked tensor, until it is found
+        for _ in 0..<tensorCount {
+            let name = try input.string()
+            let dimensions = try input.uint32()
+            guard dimensions <= 8 else { throw GGUFError.truncated }
+            for _ in 0..<dimensions { _ = try input.uint64() }
+            _ = try input.uint32()  // type
+            let offset = try input.uint64()
+            if let marked = markedOffset {
+                if offset > marked, offset < (nextOffset ?? .max) { nextOffset = offset }
+            } else if name == lazyTensorName {
+                markedOffset = offset
+                nextOffset = offsets.filter { $0 > offset }.min()
+                offsets = []
+            } else {
+                offsets.append(offset)
+            }
+        }
+        guard let marked = markedOffset else { return 0 }
+        let alignment = UInt64(max(1, values["general.alignment"]?.intValue ?? 32))
+        let dataStart = (input.filePosition + alignment - 1) / alignment * alignment
+        let next = nextOffset ?? (size > dataStart ? size - dataStart : 0)
+        guard next > marked else { return 0 }
+        let bytes = Int64(clamping: next - marked)
+        return bytes > lazyMinimumBytes ? bytes : 0
+    }
+
     private static func readValues(url: URL, stopAt: String?) throws -> ([String: Value], UInt64) {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let size = try handle.seekToEnd()
         try handle.seek(toOffset: 0)
         var input = BufferedInput(handle: handle, fileSize: size)
+        let (_, values) = try parse(input: &input, stopAt: stopAt)
+        return (values, size)
+    }
 
+    /// The tensor count and the key/value section; leaves `input` at the first tensor info.
+    private static func parse(input: inout BufferedInput, stopAt: String?) throws -> (UInt64, [String: Value]) {
         guard let magic = try? input.bytes(4), magic == [0x47, 0x47, 0x55, 0x46] else { throw GGUFError.notGGUF }
         let version = try input.uint32()
         guard version == 2 || version == 3 else { throw GGUFError.unsupportedVersion(version) }
-        _ = try input.uint64()  // tensor count
+        let tensorCount = try input.uint64()
         let kvCount = try input.uint64()
 
         var values: [String: Value] = [:]
@@ -44,7 +106,7 @@ public enum GGUFReader {
             if key == stopAt { break }
             index += 1
         }
-        return (values, size)
+        return (tensorCount, values)
     }
 
     // MARK: - Values
@@ -206,6 +268,8 @@ struct BufferedInput {
     }
 
     private var offset: UInt64 { bufferStart + UInt64(position) }
+    /// Absolute file position of the next byte.
+    var filePosition: UInt64 { offset }
 
     mutating func bytes(_ count: Int) throws -> [UInt8] {
         guard count >= 0, UInt64(count) <= fileSize - min(offset, fileSize) else { throw GGUFError.truncated }

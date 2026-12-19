@@ -49,7 +49,7 @@ public enum FitEstimator {
         // Clamp so an absurd context length cannot trap the Double to UInt64 conversion, nor overflow the total.
         let kvBytes = kv.isFinite && kv < Double(maxComponent) ? UInt64(kv) : maxComponent
         let compute = 512 * mebibyte + (info.expertCount != nil ? 256 * mebibyte : 0)
-        return MemoryEstimate(weightsBytes: UInt64(max(info.fileSize, 0)), kvBytes: kvBytes,
+        return MemoryEstimate(weightsBytes: UInt64(max(info.fileSize - (info.lazyBytes ?? 0), 0)), kvBytes: kvBytes,
                               computeBytes: compute, slackBytes: 512 * mebibyte)
     }
 

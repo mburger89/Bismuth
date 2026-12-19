@@ -11,3 +11,8 @@ the prompt gets a count at its end (for example "2 agents"), shown only while so
 
 Keep the islands look, but design what sits inside each island better. Start by drawing five different designs in
 Sketch to compare, then pick one (or mix) before any code changes.
+
+## MLX Qwen4 (added 2026-12-18)
+
+Wait for an mlx-swift-lm release that includes PR #871, then add `qwen4_moe` and `qwen4_exp` to
+`MLXFolder.supportedModelTypes` and the VLM factory.

@@ -95,3 +95,52 @@ import Testing
         #expect(prefix != nil)
     }
 }
+
+/// Qwen4's template rejects `reasoning_effort="none"` next to `enable_thinking=false`; its word for off is 'off'.
+@Suite struct ThinkingOffEffortTests {
+    static var qwen4: String { JinjaPromptTests.template("qwen4-effort") }
+
+    @Test func qwen4ThinkingOffRendersWithTheClosedThinkBlock() {
+        let builder = PromptBuilder(template: Self.qwen4)
+        let off = builder.render(JinjaPromptTests.sysUser, tools: nil, thinking: false)
+        #expect(!off.usedFallback)
+        #expect(off.prompt.hasSuffix("<|im_start|>assistant\n<think></think>"))
+        #expect(off.prompt.contains("Reasoning effort is set to off."))
+    }
+
+    @Test func qwen4ThinkingOnLeavesTheEffortToTheTemplate() {
+        let on = PromptBuilder(template: Self.qwen4).render(JinjaPromptTests.sysUser, tools: nil, thinking: true)
+        #expect(!on.usedFallback)
+        #expect(on.prompt.hasSuffix("<|im_start|>assistant\n<think>"))
+        #expect(on.prompt.contains("Reasoning effort is set to high."))
+    }
+
+    @Test func theWordForOffIsChosenFromTheTemplate() {
+        #expect(PromptRenderer.effortWordForOff(Self.qwen4) == "off")
+        #expect(PromptRenderer.effortWordForOff(InklingPromptTests.template) == "none")
+        #expect(PromptRenderer.effortWordForOff("{{ reasoning_effort }}") == "none")
+        #expect(PromptRenderer.effortWordForOff("{{ x }} 'off'") == nil)
+        #expect(PromptRenderer.effortWordForOff(nil) == nil)
+    }
+}
+
+@Suite struct EffortWordProbeTests {
+    /// The allowed efforts sit on another line than `reasoning_effort`, so the line scan guesses "none"; only "off" renders.
+    static let template = """
+    {%- set allowed = ['low', 'off'] -%}
+    {%- if reasoning_effort is defined and reasoning_effort not in allowed -%}
+    {{- raise_exception('bad effort') -}}
+    {%- endif -%}
+    {%- for m in messages -%}{{ m['content'] }}|{%- endfor -%}{{ 'effort=' ~ (reasoning_effort if reasoning_effort is defined else 'default') }}
+    """
+
+    @Test func probeFixesAWrongLineScanGuess() {
+        #expect(PromptRenderer.effortWordForOff(Self.template) == "none")
+        let builder = PromptBuilder(template: Self.template)
+        #expect(builder.render(JinjaPromptTests.sysUser, tools: nil, thinking: false).usedFallback)  // before probe: guess throws
+        _ = builder.probe()
+        let off = builder.render(JinjaPromptTests.sysUser, tools: nil, thinking: false)
+        #expect(!off.usedFallback)
+        #expect(off.prompt.hasSuffix("effort=off"))
+    }
+}

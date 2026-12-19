@@ -27,7 +27,9 @@ struct MLXRegistryTests {
     @Test func contextLengthCapsAtTrained() {
         #expect(MLXModelLoader.contextLength(requested: 8192, trained: 262_144) == 8192)
         #expect(MLXModelLoader.contextLength(requested: 1_000_000, trained: 262_144) == 262_144)
-        #expect(MLXModelLoader.contextLength(requested: 0, trained: 262_144) == 262_144)
+        #expect(MLXModelLoader.contextLength(requested: 0, trained: 262_144) == 8192)
+        #expect(MLXModelLoader.contextLength(requested: 0, trained: 4096) == 4096)
+        #expect(MLXModelLoader.contextLength(requested: -1, trained: 1_048_576) == 8192)
         #expect(MLXModelLoader.contextLength(requested: 4096, trained: 0) == 4096)
         #expect(MLXModelLoader.contextLength(requested: 0, trained: 0) == 8192)
     }

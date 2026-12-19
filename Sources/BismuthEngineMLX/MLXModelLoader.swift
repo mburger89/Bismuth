@@ -28,10 +28,10 @@ enum MLXModelLoader {
         return nil
     }
 
-    /// requested > 0: min(requested, trained) (trained 0 = unknown: requested). Otherwise trained, or 8192 when trained is 0.
+    /// requested > 0: min(requested, trained) (trained 0 = unknown: requested). Otherwise the new-chat default (8192, or trained when smaller).
     static func contextLength(requested: Int, trained: Int) -> Int {
         if requested > 0 { return trained > 0 ? min(requested, trained) : requested }
-        return trained > 0 ? trained : 8192
+        return ModelSettings.defaultContext(trained: trained)
     }
 
     /// Throws "Not an MLX model folder" when MLXFolder.read fails, and "This MLX model type (<t>) isn't supported." when no factory has the type.

@@ -103,6 +103,20 @@ import Testing
         #expect(catalog(roots(lmStudio: lm), in: temp).scan().map(\.id) == ["lmStudio:pub/repo/a.gguf"])
     }
 
+    @Test func neverListsMTPSidecars() throws {
+        let temp = try makeTemp()
+        defer { try? fm.removeItem(at: temp) }
+        let lm = temp.appendingPathComponent("lm")
+        let dir = lm.appendingPathComponent("pub/qwen4")
+        for index in 1...3 { try writeGGUF(dir.appendingPathComponent("Qwen4-Q4_K_M-0000\(index)-of-00003.gguf")) }
+        try writeGGUF(dir.appendingPathComponent("mmproj-Qwen4-F16.gguf"))
+        try writeGGUF(dir.appendingPathComponent("mtp-Qwen4-Q8_0.gguf"))
+        try writeGGUF(dir.appendingPathComponent("MTP-Upper.gguf"))
+        let entries = catalog(roots(lmStudio: lm), in: temp).scan()
+        #expect(entries.map(\.id) == ["lmStudio:pub/qwen4/Qwen4-Q4_K_M-00001-of-00003.gguf"])
+        #expect(entries.first?.projectorURL?.lastPathComponent == "mmproj-Qwen4-F16.gguf")
+    }
+
     @Test func listsOnlyFirstShardOfSplitModels() throws {
         let temp = try makeTemp()
         defer { try? fm.removeItem(at: temp) }

@@ -96,10 +96,10 @@ final class LlamaGeneration: @unchecked Sendable {
         }
     }
 
-    /// The n_ctx to ask for: 0 (the model's own) for a non-positive request, otherwise the request capped at the
-    /// trained context when it is known, and always within UInt32.
+    /// The n_ctx to ask for: the new-chat default (never the model's own full window, which can be 1M) for a
+    /// non-positive request, otherwise the request capped at the trained context when it is known, and always within UInt32.
     static func contextRequest(_ requested: Int, trained: Int) -> UInt32 {
-        guard requested > 0 else { return 0 }
+        guard requested > 0 else { return UInt32(clamping: ModelSettings.defaultContext(trained: trained)) }
         let capped = trained > 0 ? min(requested, trained) : requested
         return UInt32(clamping: capped)
     }
@@ -327,7 +327,7 @@ final class LlamaGeneration: @unchecked Sendable {
             generated += 1
             lastSample = .now
             if firstSample == nil { firstSample = lastSample }
-            let count = pieceBytes(token, into: &piece, special: translateInkling)
+            let count = pieceBytes(token, into: &piece, special: translateInkling || model.markerTokens.contains(token))
             var text = assembler.append(piece[0..<count])
             if inkling != nil { text = inkling!.feed(text) }
             if !text.isEmpty {
