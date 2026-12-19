@@ -12,7 +12,7 @@ private func callText(_ name: String) -> String {
 @MainActor
 @Suite struct LiveSessionsTests {
     private static let slow: [String: Any] = ["tokens": Array(repeating: "tok ", count: 100), "delayMs": 10]
-    private static let long: [String: Any] = ["tokens": Array(repeating: "tok ", count: 600), "delayMs": 10]
+    private static let long: [String: Any] = ["tokens": (0..<600).map { $0 % 2 == 0 ? "tok " : "tik " }, "delayMs": 10]
 
     private func ready(_ f: AppFixture) async throws {
         await f.app.refreshModels()

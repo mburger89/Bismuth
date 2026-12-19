@@ -211,7 +211,7 @@ private func summary(_ blocks: [ChatBlock]) -> [String] {
     }
 
     @Test func terminalQueuesDuringReplyAndSteers() async throws {
-        try await withServer(script: ["tokens": Array(repeating: "x", count: 200), "delayMs": 50]) { f, _, path in
+        try await withServer(script: ["tokens": (0..<200).map { $0 % 2 == 0 ? "x" : "y" }, "delayMs": 50]) { f, _, path in
             let session = try #require(f.app.current)
             let terminal = try Terminal(path: path)
             terminal.start()
@@ -225,6 +225,35 @@ private func summary(_ blocks: [ChatBlock]) -> [String] {
             terminal.input.type("/steer")
             #expect(await terminal.waitFor("steering…"))
             session.stop()
+            #expect(await terminal.finish() == 0)
+        }
+    }
+
+    @Test func continueFromTheTerminal() async throws {
+        let call = callText("stub_tool")
+        let script: [String: Any] = ["replies": Array(repeating: [call], count: 4) + [["Finished."]], "delayMs": 1]
+        let stub = StubTool(name: "stub_tool", group: .files, readOnly: true)
+        try await withServer(script: script, tools: ToolRegistry(tools: [stub])) { f, _, path in
+            let session = try #require(f.app.current)
+            session.permissionLevel = .fullAccess
+            let terminal = try Terminal(path: path)
+            terminal.start()
+            #expect(await terminal.waitFor("Small Model"))
+            terminal.input.type("go")
+            #expect(await terminal.waitFor("The model is repeating itself."))
+            #expect(session.pausedNoticeID != nil)
+            // The prompt shows while paused, so a typed line steers.
+            #expect(await waitUntil {
+                (terminal.output.text.components(separatedBy: "The model is repeating itself.").last ?? "").contains("> ")
+            })
+            terminal.input.type("/continue")
+            #expect(await terminal.waitFor("Finished."))
+            #expect(await waitUntil { !session.isGenerating })
+            #expect(session.pausedNoticeID == nil)
+            // With nothing paused the client answers itself and sends nothing.
+            let before = terminal.output.text.components(separatedBy: "Nothing to continue.").count
+            terminal.input.type("/continue")
+            #expect(await waitUntil { terminal.output.text.components(separatedBy: "Nothing to continue.").count == before + 1 })
             #expect(await terminal.finish() == 0)
         }
     }

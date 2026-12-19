@@ -12,6 +12,8 @@ enum TranscriptRow: Identifiable {
     case replyPiece(blockID: String, block: MarkdownBlock?)
     /// The Rerun action under the last assistant reply `blockID`.
     case rerun(blockID: String)
+    /// Continue and Stop under the pause notice `noticeID`.
+    case loopPause(noticeID: String)
 
     /// The block's id; the reply's id for piece 0; `<blockID>-md<id>` for later pieces.
     var id: String {
@@ -20,16 +22,22 @@ enum TranscriptRow: Identifiable {
         case .replyPiece(let blockID, let block):
             if let block, block.id != 0 { "\(blockID)-md\(block.id)" } else { blockID }
         case .rerun(let blockID): "rerun-\(blockID)"
+        case .loopPause(let noticeID): "loop-pause-\(noticeID)"
         }
     }
 
     /// The transcript's rows. A reply's document comes from the shared `cache`, which appends while a reply streams.
     @MainActor
-    static func rows(_ blocks: [ChatBlock], cache: MarkdownCache, rerunAfter: String? = nil) -> [TranscriptRow] {
+    static func rows(_ blocks: [ChatBlock], cache: MarkdownCache, rerunAfter: String? = nil,
+                     pauseAfter: String? = nil) -> [TranscriptRow] {
         var out: [TranscriptRow] = []
         out.reserveCapacity(blocks.count)
         for block in blocks {
-            guard case .assistantText(let id, let text, _) = block else { out.append(.block(block)); continue }
+            guard case .assistantText(let id, let text, _) = block else {
+                out.append(.block(block))
+                if let pauseAfter, case .notice = block, block.id == pauseAfter { out.append(.loopPause(noticeID: pauseAfter)) }
+                continue
+            }
             let pieces = cache.document(for: id, text: text).blocks
             if pieces.isEmpty { out.append(.replyPiece(blockID: id, block: nil)) }
             for piece in pieces { out.append(.replyPiece(blockID: id, block: piece)) }

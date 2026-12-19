@@ -150,7 +150,7 @@ func seedBlocks(_ count: Int) -> [StoredBlock] {
     }
 
     @Test func chatsListsCurrentAndState() async throws {
-        try await withServer(script: ["tokens": Array(repeating: "x", count: 200), "delayMs": 50]) { f, _, path in
+        try await withServer(script: ["tokens": (0..<200).map { $0 % 2 == 0 ? "x" : "y" }, "delayMs": 50]) { f, _, path in
             let other = ChatRecord(title: "Other", blocks: seedBlocks(2))
             try await f.chats.save(other)
             await f.app.refreshChatList()

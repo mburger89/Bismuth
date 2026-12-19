@@ -33,6 +33,15 @@ public struct ChatLog: Sendable, Equatable {
     private var stepMalformed: [String] = []
     /// How many unreadable calls of the reply in progress still get a failed block (in stream order).
     private var failedBlocksAllowed = 0
+    /// Watches the reply in progress for a loop; see `RepeatingText`.
+    private var repeating = RepeatingText()
+    private var openedTextBlock = false
+    /// The reply in progress was cut by `RepeatingText`; cleared by `beginReply`. Not part of `==`.
+    public private(set) var repeatCut = false
+    /// After a cut: the trimmed block's last 2 x `maxStretch` scalars, or the reply's prime tail when the block was trimmed to nothing.
+    public private(set) var repeatTail = ""
+    /// The prime the reply in progress began with; stays the tail when a cut trims the reply's block to nothing.
+    private var primeTail = ""
 
     public init(blocks: [ChatBlock] = []) {
         self.blocks = blocks
@@ -148,7 +157,14 @@ public struct ChatLog: Sendable, Equatable {
 
     /// Starts a reply. With a parser, calls in the visible text become tool blocks (ids made unique within the chat).
     /// The first `failedBlocksAllowed` unreadable calls also get a failed block where they appeared in the stream.
-    public mutating func beginReply(modelName: String, parser: ToolCallParser? = nil, failedBlocksAllowed: Int = 0) {
+    public mutating func beginReply(modelName: String, parser: ToolCallParser? = nil, failedBlocksAllowed: Int = 0,
+                                    repeatPrime: String = "") {
+        repeating = RepeatingText()
+        primeTail = String(repeatPrime.unicodeScalars.suffix(2 * RepeatingText.maxStretch))
+        if !repeatPrime.isEmpty { repeating.prime(repeatPrime) }
+        openedTextBlock = false
+        repeatCut = false
+        repeatTail = ""
         self.failedBlocksAllowed = failedBlocksAllowed
         self.parser = parser
         parserSeed = parser
@@ -162,11 +178,65 @@ public struct ChatLog: Sendable, Equatable {
     }
 
     public mutating func applyPiece(_ piece: String) {
-        guard replyActive else { return }
+        guard replyActive, !repeatCut else { return }
+        let tokenLoop = repeating.piece(piece)
         for output in splitter.feed(piece) { apply(output) }
+        if tokenLoop, !repeatCut { cutTokenLoop(piece) }
+    }
+
+    /// The token rule fired: the block ends in 200 copies of the piece; two stay.
+    private mutating func cutTokenLoop(_ piece: String) {
+        repeatCut = true
+        guard let id = openBlockID, let i = indexByID[id], let text = blockText(i) else { return }
+        let unit = Array(piece.unicodeScalars)
+        guard !unit.isEmpty else { return }  // the loop below would never end
+        let scalars = Array(text.unicodeScalars)
+        var copies = 0
+        while (copies + 1) * unit.count <= scalars.count,
+              scalars[(scalars.count - (copies + 1) * unit.count)..<(scalars.count - copies * unit.count)].elementsEqual(unit) {
+            copies += 1
+        }
+        trimBlock(i, scalars: max(0, copies - RepeatingText.keptRepeats) * unit.count)
+    }
+
+    private func blockText(_ i: Int) -> String? {
+        switch blocks[i] {
+        case .assistantText(_, let text, _), .thinking(_, let text): text
+        default: nil
+        }
+    }
+
+    /// Takes `scalars` off the end of a streamed block (journaled), removes a block left empty, and keeps the tail.
+    private mutating func trimBlock(_ i: Int, scalars: Int) {
+        var kept = ""
+        switch blocks[i] {
+        case .assistantText(let id, var text, let model):
+            blocks[i] = .notice(id: id, kind: .info, text: "")  // so `text` is uniquely referenced: removeLast is in place
+            text.unicodeScalars.removeLast(min(scalars, text.unicodeScalars.count))
+            blocks[i] = .assistantText(id: id, text: text, modelName: model)
+            kept = text
+        case .thinking(let id, var text):
+            blocks[i] = .notice(id: id, kind: .info, text: "")  // so `text` is uniquely referenced: removeLast is in place
+            text.unicodeScalars.removeLast(min(scalars, text.unicodeScalars.count))
+            blocks[i] = .thinking(id: id, text: text)
+            kept = text
+        default: return
+        }
+        let id = blocks[i].id
+        repeatTail = kept.isEmpty ? primeTail : String(kept.unicodeScalars.suffix(2 * RepeatingText.maxStretch))
+        if kept.isEmpty {
+            indexByID[id] = nil
+            blocks.remove(at: i)
+            for j in i..<blocks.count { indexByID[blocks[j].id] = j }
+            openBlockID = nil
+            if journaling { journal.append(.removed(id: id)) }
+        } else if journaling {
+            journal.append(.updated(blocks[i]))
+        }
     }
 
     private mutating func apply(_ output: ThinkingSplitter.Output) {
+        guard !repeatCut else { return }
         let (text, isThinking): (String, Bool)
         switch output {
         case .reclassifyAsThinking:
@@ -204,6 +274,7 @@ public struct ChatLog: Sendable, Equatable {
     }
 
     private mutating func applyParsed(_ piece: ParsedPiece) {
+        guard !repeatCut else { return }
         switch piece {
         case .text(let text): appendStreamed(text, isThinking: false)
         case .call(var call):
@@ -231,8 +302,23 @@ public struct ChatLog: Sendable, Equatable {
         }
     }
 
-    private mutating func appendStreamed(_ text: String, isThinking: Bool) {
-        if let id = openBlockID, openIsThinking == isThinking, let i = indexByID[id] {
+    private mutating func appendStreamed(_ fed: String, isThinking: Bool) {
+        let continuing = openBlockID.flatMap { id in openIsThinking == isThinking ? indexByID[id] : nil }
+        if continuing == nil {
+            if openedTextBlock { repeating.resetText() }
+            openedTextBlock = true
+        }
+        var text = fed
+        var drop = 0
+        if let hit = repeating.text(fed) {
+            text = String(fed.unicodeScalars.prefix(hit.keep))
+            drop = hit.drop
+            repeatCut = true
+        }
+        defer {
+            if drop > 0, let id = openBlockID, let i = indexByID[id] { trimBlock(i, scalars: drop) }
+        }
+        if let i = continuing, let id = openBlockID {
             blocks[i].appendText(text)
             if journaling { journal.append(.text(id: id, appended: text)) }
             return
@@ -251,8 +337,11 @@ public struct ChatLog: Sendable, Equatable {
 
     private mutating func flushReply() {
         guard replyActive else { return }
-        for output in splitter.flush() { apply(output) }
-        if parser != nil { for piece in parser?.flush() ?? [] { applyParsed(piece) } }
+        // After a cut, whatever the splitter and parser still hold is dropped.
+        if !repeatCut {
+            for output in splitter.flush() { apply(output) }
+            if parser != nil { for piece in parser?.flush() ?? [] { applyParsed(piece) } }
+        }
         parser = nil
         replyActive = false
         openBlockID = nil

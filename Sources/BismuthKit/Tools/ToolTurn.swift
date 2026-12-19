@@ -1,4 +1,5 @@
 import BismuthCore
+import CryptoKit
 import Foundation
 
 /// What the user chose for a tool call that asked first.
@@ -26,6 +27,14 @@ struct ToolTurn {
     var contextFullRetried = false
     /// True once the run's first tool call has had its chance to seed the card's goal.
     var goalSeeded = false
+    /// Repeated calls and cycles of this run; a steer starts it over.
+    var loopGuard = LoopGuard()
+    /// Set when a call ended in a loop: the reply pauses once the step's calls are settled.
+    var pauseRequested = false
+    /// A digest of the picture the call just run returned, for the guard to tell two screenshots apart; nil for none.
+    var imageID: String?
+    /// The kept tail of a repeating text the model was cut in, for the next generate to count from (set by the text watch).
+    var repeatPrime: String?
 
     static func stepCapNotice(_ limit: Int) -> String {
         "Stopped after \(limit) tool steps. Send a message to let it continue."
@@ -107,9 +116,19 @@ extension ChatSession {
             releaseEngineTurn(app)
             claimPaused = true
             for (index, entry) in calls.enumerated() {
+                // A call the guard skips is answered in `processCall`; any other counts once it has settled.
+                let key = LoopGuard.key(entry.call)
+                let skipsCall = turn.loopGuard.decide(key) != .run
+                turn.imageID = nil
                 let carryOn = await processCall(entry.blockID, entry.call, turn: &turn, app: app)
                 markFinished(entry.blockID)
+                if carryOn, !skipsCall { noteLoop(entry.blockID, key: key, turn: &turn, app: app) }
                 if carryOn {
+                    // A loop pauses the reply after this step: its other calls are not run.
+                    if turn.pauseRequested, index + 1 < calls.count {
+                        settle(Array(calls[(index + 1)...]), as: .notRun)
+                        break
+                    }
                     // A steer waits for the step boundary: later calls are not run, and a running call is never cut.
                     if queue.hasSteering, index + 1 < calls.count {
                         settle(Array(calls[(index + 1)...]), as: .notRun)
@@ -127,11 +146,41 @@ extension ChatSession {
         app.persist(self)
         // Read every step, so a change in Settings applies from the next step of a running turn. 0 is no limit.
         if await reachedStepLimit(turn: turn, app: app) { return false }
+        if turn.pauseRequested {
+            turn.pauseRequested = false
+            await pauseForLoop(turn: &turn, app: app)
+            if stopRequested {
+                log.appendNotice(.info, stoppedNotice)
+                return false
+            }
+        }
         if claimPaused {
             claimPaused = false
             _ = await takeEngineTurn(app, atFront: true)
         }
         return !stopRequested
+    }
+
+    /// Hands a settled call to the loop guard: a repeat of an earlier result gets its note, a loop asks for the pause.
+    /// Denied, not-run and stopped calls never count.
+    private func noteLoop(_ blockID: String, key: LoopGuard.Key, turn: inout ToolTurn, app: AppModel) {
+        guard let step = ToolSteps.number(of: blockID, in: log.blocks), let block = ToolSteps.block(step: step, in: log.blocks),
+              [.done, .failed, .blocked].contains(block.record.status) else { return }
+        // A call that may have changed something makes every other call's earlier result stale.
+        if let spec = app.tools.tool(named: block.record.call.name)?.spec, !spec.isReadOnly {
+            turn.loopGuard.changed(except: key)
+        }
+        switch turn.loopGuard.ran(key, result: block.record.result ?? "", image: turn.imageID,
+                                  status: block.record.status, step: step) {
+        case .none:
+            break
+        case .note(let earlier):
+            // `read_file` already carries its own note for a repeat.
+            guard block.record.call.name != "read_file" || RepeatRead.noteLength(in: block.record.result ?? "") == 0 else { break }
+            log.updateTool(blockID) { $0.result = LoopGuard.note(step: earlier) + "\n" + ($0.result ?? "") }
+        case .pause:
+            turn.pauseRequested = true
+        }
     }
 
     /// Whether this turn has used its steps. Read every step, so a change in Settings applies at once. Says so in the chat
@@ -146,6 +195,21 @@ extension ChatSession {
 
     /// Decides, asks if needed and runs one call. Returns false when Stop ended the turn.
     private func processCall(_ blockID: String, _ call: ToolCall, turn: inout ToolTurn, app: AppModel) async -> Bool {
+        // The third identical call with the same result is answered without running or asking; later ones also pause the reply.
+        if !stopRequested {
+            let key = LoopGuard.key(call)
+            switch turn.loopGuard.decide(key) {
+            case .run:
+                break
+            case .skip(let steps), .skipAndPause(let steps):
+                finish(blockID, turn.loopGuard.skipStatus(key), LoopGuard.skipNote(steps: steps))
+                if let step = ToolSteps.number(of: blockID, in: log.blocks),
+                   turn.loopGuard.skipped(key, step: step) == .pause {
+                    turn.pauseRequested = true
+                }
+                return true
+            }
+        }
         if ChatTools.isChatTool(call.name) {
             if stopRequested { settle([(blockID, call)], as: .stopped); return false }
             return await runChatTool(blockID, call, app: app)
@@ -247,6 +311,10 @@ extension ChatSession {
         app?.persist(self)
     }
 
+    private static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
     /// Runs the tool off the main actor; a Stop cancels its task.
     private func run(_ tool: any BismuthTool, _ blockID: String, _ call: ToolCall, settings: PermissionSettings,
                      turn: inout ToolTurn, app: AppModel) async -> Bool {
@@ -272,6 +340,12 @@ extension ChatSession {
             if call.name == "read_file", !out.isError, out.blockedReason == nil, !stopRequested,
                let probe = await Task.detached(operation: { RepeatRead.probe(call, context: context) }).value {
                 text = repeatReadNote(probe, blockID: blockID, result: out.text) + text
+            }
+            if let jpeg = out.snapshot {
+                turn.imageID = Self.digest(jpeg)
+            } else if let file = out.imageForModel {
+                let bytes = await Task.detached { try? Data(contentsOf: file) }.value
+                turn.imageID = bytes.map(Self.digest) ?? file.lastPathComponent
             }
             var snapshotFile: String?
             if let image = out.imageForModel, !stopRequested {

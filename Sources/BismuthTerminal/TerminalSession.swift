@@ -343,7 +343,8 @@ public final class TerminalSession {
                 if let code = try await handleInput(line) { return await leave(code) }
             case .inputEnded:
                 if finishRunAtEnd, sentSomething, !lastSendRefused { await waitForIdle() }
-                return await leave(lastSendRefused || sawErrorNotice ? 1 : 0)
+                let pausedAtEnd = finishRunAtEnd && flags.pausedNoticeID != nil
+                return await leave(lastSendRefused || sawErrorNotice || pausedAtEnd ? 1 : 0)
             case .interrupt:
                 if flags.generating, !stopRequested {
                     stopRequested = true
@@ -377,6 +378,7 @@ public final class TerminalSession {
                 default: break
                 }
             }
+            if flags.pausedNoticeID != nil { return }  // paused for repeating itself: the run waits for a person
             if (rows.first(where: \.isCurrent)?.state ?? .idle) == .idle || action != .none { return }
             try? await Task.sleep(for: .milliseconds(250))
         }

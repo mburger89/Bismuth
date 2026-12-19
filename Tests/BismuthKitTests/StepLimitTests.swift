@@ -44,8 +44,10 @@ private final class GateTool: BismuthTool, @unchecked Sendable {
     }
 }
 
+/// `{n}` becomes the generate's number (the fake engine's `numberCalls`), so no two calls are identical and the loop guard
+/// never skips or pauses them.
 private func callText() -> String {
-    "<tool_call>\n{\"name\":\"list_directory\",\"arguments\":{}}\n</tool_call>"
+    "<tool_call>\n{\"name\":\"list_directory\",\"arguments\":{\"n\":\"{n}\"}}\n</tool_call>"
 }
 
 @MainActor
@@ -78,7 +80,7 @@ private func callText() -> String {
         let record = folder.appendingPathComponent("params.jsonl")
         var replies = [[String]](repeating: [callText()], count: calls)
         if thenAnswer { replies.append(["All done."]) }
-        let f = try AppFixture(script: ["replies": replies, "delayMs": 1, "recordParamsTo": record.path],
+        let f = try AppFixture(script: ["replies": replies, "delayMs": 1, "recordParamsTo": record.path, "numberCalls": true],
                                tools: ToolRegistry(tools: [tool]))
         do {
             await f.app.refreshModels()

@@ -307,7 +307,7 @@ import Testing
     }
 
     @Test func switchingModelsDuringTheReplyCancelsTheReload() async throws {
-        try await withFixture(script: ["tokens": Array(repeating: "w ", count: 400), "delayMs": 10]) { f in
+        try await withFixture(script: ["tokens": (0..<400).map { $0 % 2 == 0 ? "w " : "v " }, "delayMs": 10]) { f in
             let model = try await knownModel(f)
             await f.app.select(model: model)
             let session = try #require(f.app.current)

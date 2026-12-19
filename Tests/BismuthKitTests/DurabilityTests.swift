@@ -6,7 +6,7 @@ import Testing
 /// Never lose a turn: saves on send and while streaming, quit and delete mid-reply, failures that show, settings that apply.
 @MainActor
 @Suite struct DurabilityTests {
-    private static let slow: [String: Any] = ["tokens": Array(repeating: "tok ", count: 400), "delayMs": 5]
+    private static let slow: [String: Any] = ["tokens": (0..<400).map { $0 % 2 == 0 ? "tok " : "tik " }, "delayMs": 5]
 
     private func onDisk(_ f: AppFixture, _ id: UUID) async -> ChatRecord? { try? await f.chats.load(id) }
 
@@ -271,7 +271,7 @@ import Testing
 
     @Test func quitIsBoundedWhenTheHelperIgnoresCancel() async throws {
         var script = Self.slow
-        script["tokens"] = Array(repeating: "tok ", count: 4000)
+        script["tokens"] = (0..<4000).map { $0 % 2 == 0 ? "tok " : "tik " }
         script["ignoreCancel"] = true
         try await withFixture(script: script) { f in
             await f.app.refreshModels()

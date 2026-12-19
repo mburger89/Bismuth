@@ -98,7 +98,8 @@ private let fixture = String(String(repeating: "abcdefghi ", count: 600).prefix(
     }
 
     private func reads(_ count: Int, then rest: [[String]] = [["All done."]]) -> [[String]] {
-        Array(repeating: [read], count: count) + rest
+        // Each read carries its own number, so no two calls are identical (the loop guard would skip and pause a repeated one).
+        (1...).prefix(count).map { ["Reading the notes.\n" + callText("read_file", ["path": "notes.txt", "n": $0])] } + rest
     }
 
     // MARK: - Compacting between steps
@@ -156,8 +157,7 @@ private let fixture = String(String(repeating: "abcdefghi ", count: 600).prefix(
 
     @Test func longRunOfToolOnlyRepliesCompactsAndFinishes() async throws {
         // Replies that are only a call, as small models write them: no text before any of them.
-        let bare = callText("read_file", ["path": "notes.txt"])
-        let r = try await rig(replies: Array(repeating: [bare], count: 12) + [["Final answer."]])
+        let r = try await rig(replies: (1...12).map { [callText("read_file", ["path": "notes.txt", "n": $0])] } + [["Final answer."]])
         await r.f.send("go")
         #expect(r.compactions.count >= 3)
         #expect(!r.notices.contains(loopGuard))

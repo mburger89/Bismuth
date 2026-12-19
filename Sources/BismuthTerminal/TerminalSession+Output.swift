@@ -47,7 +47,7 @@ extension TerminalSession {
     }
 
     func refreshPrompt() {
-        guard chatID != nil, !promptShown, !holdPrompt, column == 0, streaming == nil, !flags.generating || pendingApproval != nil else { return }
+        guard chatID != nil, !promptShown, !holdPrompt, column == 0, streaming == nil, !flags.generating || pendingApproval != nil || flags.pausedNoticeID != nil else { return }
         output.write("> ")
         promptShown = true
     }

@@ -72,7 +72,7 @@ import Testing
     }
 
     @Test func pickingGGUFDuringMLXReplyStopsItAndSwaps() async throws {
-        try await withFixture(script: ["tokens": Array(repeating: "x", count: 200), "delayMs": 20],
+        try await withFixture(script: ["tokens": (0..<200).map { $0 % 2 == 0 ? "x" : "y" }, "delayMs": 20],
                               mlxModels: true, mlxEngine: true) { f in
             await f.app.refreshModels()
             let small = try f.model(AppFixture.small), tiny = try f.model(AppFixture.tinyMLX)

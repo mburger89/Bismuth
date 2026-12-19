@@ -94,7 +94,9 @@ struct TranscriptView<Host: ChatHost>: Component {
         let cache = ui.markdownCache
         let imageProvider = ui.answerImageProvider
         let generating = host.isGenerating
-        let rows = TranscriptRow.rows(blocks, cache: cache, rerunAfter: generating ? nil : Self.lastReplyID(blocks))
+        let pausedNoticeID = host.pausedNoticeID
+        let rows = TranscriptRow.rows(blocks, cache: cache, rerunAfter: generating ? nil : Self.lastReplyID(blocks),
+                                      pauseAfter: pausedNoticeID)
         let host = host
         let onEdit: ((String, String) -> Void)? = generating ? nil : { id, text in host.edit(id, newText: text) }
         let viewportInset = Self.viewportInset(cornerRadius: cornerRadius)
@@ -118,6 +120,8 @@ struct TranscriptView<Host: ChatHost>: Component {
                         ReplyPiece(blockID: blockID, block: block, imageProvider: imageProvider).equatable()
                     case .rerun(let blockID):
                         RerunRow(blockID: blockID, onRerun: { host.rerunLast() }).equatable()
+                    case .loopPause(let noticeID):
+                        LoopPauseRow(noticeID: noticeID, onContinue: { host.continueReply() }, onStop: { host.stop() }).equatable()
                     }
                 }
             }

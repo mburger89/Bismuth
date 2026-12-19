@@ -137,7 +137,7 @@ enum TerminalBench {
                 let f = FeedStandIn(session: session)
                 feed = f
                 for i in 0..<pieces {
-                    let piece = words[i % words.count] + " "
+                    let piece = words[i % words.count] + " \(i) "
                     let start = DispatchTime.now().uptimeNanoseconds
                     session.log.applyPiece(piece)
                     // The feed drains once per main-actor turn; a piece per turn is the worst case.
@@ -151,7 +151,7 @@ enum TerminalBench {
                 // JOURNAL-END
             } else {
                 for i in 0..<pieces {
-                    let piece = words[i % words.count] + " "
+                    let piece = words[i % words.count] + " \(i) "
                     let start = DispatchTime.now().uptimeNanoseconds
                     session.log.applyPiece(piece)
                     loopNanos += DispatchTime.now().uptimeNanoseconds - start

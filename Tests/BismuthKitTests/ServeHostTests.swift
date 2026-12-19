@@ -112,7 +112,8 @@ private func responsesBody(stream: Bool, model: String = "small-model", extra: S
     #"{"model":"\#(model)","stream":\#(stream),"input":"hi"\#(extra)}"#
 }
 
-private var longScript: [String: Any] { ["tokens": Array(repeating: "x", count: 200), "delayMs": 20] }
+// Alternating pieces: 200 identical ones would be cut as a loop and pause the reply.
+private var longScript: [String: Any] { ["tokens": (0..<200).map { $0 % 2 == 0 ? "x" : "y" }, "delayMs": 20] }
 private let pngDataURL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 
 /// A fixture with the small model picked and a serve host on an ephemeral port.

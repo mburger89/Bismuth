@@ -4,7 +4,7 @@ import Foundation
 import Testing
 
 /// A reply that runs for about ten seconds, so a test can act while it does. Every test stops it before it ends.
-@MainActor private let longReply: [String: Any] = ["tokens": Array(repeating: "x", count: 200), "delayMs": 50]
+@MainActor private let longReply: [String: Any] = ["tokens": (0..<200).map { $0 % 2 == 0 ? "x" : "y" }, "delayMs": 50]
 
 @MainActor
 private struct Rig {

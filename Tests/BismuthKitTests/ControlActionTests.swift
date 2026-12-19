@@ -74,7 +74,8 @@ private func isUser(_ block: ChatBlock, _ text: String) -> Bool {
     }
 
     @Test func sendWhileGeneratingIsQueued() async throws {
-        try await withServer(script: ["tokens": Array(repeating: "x", count: 200), "delayMs": 20]) { f, _, path in
+        // Alternating pieces: 200 identical ones would be cut as a loop and pause the reply.
+        try await withServer(script: ["tokens": (0..<200).map { $0 % 2 == 0 ? "x" : "y" }, "delayMs": 20]) { f, _, path in
             let session = try #require(f.app.current)
             let client = try await attached(path)
             #expect(await client.request(.send(text: "one", imagePaths: [])) == .ok)
@@ -316,7 +317,7 @@ private func isUser(_ block: ChatBlock, _ text: String) -> Bool {
     }
 
     @Test func rerunWhileGeneratingIsRefusedAndPlanItemsAreTrimmed() async throws {
-        try await withServer(script: ["tokens": Array(repeating: "x", count: 200), "delayMs": 20]) { f, _, path in
+        try await withServer(script: ["tokens": (0..<200).map { $0 % 2 == 0 ? "x" : "y" }, "delayMs": 20]) { f, _, path in
             let session = try #require(f.app.current)
             let client = try await attached(path)
             #expect(await client.request(.editCard(.plan([" a ", "", "  "]))) == .ok)

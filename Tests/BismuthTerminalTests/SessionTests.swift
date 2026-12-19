@@ -235,6 +235,30 @@ struct Harness {
         #expect(h.output.text.contains("Choose a model first."))
     }
 
+    @Test func oneShotRunExitsWhenPaused() async throws {
+        let running = Flag(false)
+        let paused = RemoteFlags(generating: true, pausedNoticeID: "n1")
+        let conn = server(snapshot(), extra: { request in
+            switch request {
+            case .send:
+                running.value = true
+                return [.reply(.ok)]
+            case .chats:
+                let state: RemoteChatState = running.value ? .generating : .idle
+                return [.reply(.chats([RemoteChat(id: chatA, title: "t", updatedAt: Date(), state: state, isCurrent: true)]))]
+            default: return nil
+            }
+        })
+        let h = Harness(conn, command: .new("hello"), finishRunAtEnd: true)
+        await h.waitForSent("send") { if case .send = $0 { true } else { false } }
+        h.input.end()
+        conn.emit(.blockAppended(RemoteBlock(block: .notice(id: "n1", kind: .info, text: "The model is repeating itself."))))
+        conn.emit(.flagsChanged(paused))
+        #expect(await h.task.value == 1)
+        #expect(h.output.text.contains("The model is repeating itself."))
+        #expect(!conn.sent.contains(.continueReply))
+    }
+
     @Test func noChatsSaysSo() async {
         let h = Harness(server(snapshot()), command: .chats(json: false))
         #expect(await h.task.value == 0)
@@ -347,6 +371,62 @@ struct Harness {
         #expect(await h.task.value == 0)
         #expect(h.connection.sent.last == .detach)
         #expect(h.connection.sent.filter { $0 == .stop }.count == 1)
+    }
+
+    @Test func continueSendsTheRequestWhenPaused() async {
+        let h = Harness(server(snapshot(flags: RemoteFlags(generating: true, pausedNoticeID: "n1"))))
+        await h.waitForOutput("> ")
+        h.input.type("/continue")
+        await h.waitForSent("continue") { $0 == .continueReply }
+        h.input.end()
+        _ = await h.task.value
+        #expect(!h.connection.sent.contains { if case .send = $0 { true } else { false } })
+    }
+
+    @Test func continueWhenNotPausedSendsNothing() async {
+        let h = Harness(server(snapshot()))
+        await h.waitForOutput("> ")
+        h.input.type("/continue")
+        await h.waitForOutput("Nothing to continue.")
+        #expect(await h.finish() == 0)
+        #expect(!h.connection.sent.contains(.continueReply))
+        #expect(!h.connection.sent.contains { if case .send = $0 { true } else { false } })
+    }
+
+    @Test func promptShowsWhilePaused() async {
+        let h = Harness(server(snapshot(flags: RemoteFlags(generating: true, pausedNoticeID: "n1"))))
+        await h.waitForOutput("> ")
+        h.input.type("keep going")
+        await h.waitForSent("send") { if case .send = $0 { true } else { false } }
+        _ = await h.finish()
+    }
+
+    @Test func interruptStillStopsWhilePaused() async {
+        let h = Harness(server(snapshot(flags: RemoteFlags(generating: true, pausedNoticeID: "n1"))))
+        await h.waitForOutput("> ")
+        h.session.interrupt()
+        await h.waitFor("first stop") { h.connection.sent.filter { $0 == .stop }.count == 1 }
+        h.input.type("/stop")
+        await h.waitFor("typed stop") { h.connection.sent.filter { $0 == .stop }.count == 2 }
+        _ = await h.finish()
+    }
+
+    @Test func promptShowsWhenAPauseStartsMidRun() async {
+        let h = Harness(server(snapshot(flags: RemoteFlags(generating: true))))
+        await h.waitForOutput("Chat one")
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(!h.output.text.contains("> "))
+        h.connection.emit(.flagsChanged(RemoteFlags(generating: true, pausedNoticeID: "n1")))
+        await h.waitForOutput("> ")
+        _ = await h.finish()
+    }
+
+    @Test func oneShotAlreadyPausedAtStartExitsOneAndPrintsTheNotice() async {
+        let notice = RemoteBlock(block: .notice(id: "n1", kind: .info, text: "The model is repeating itself."))
+        let h = Harness(server(snapshot([notice], flags: RemoteFlags(generating: true, pausedNoticeID: "n1"))), finishRunAtEnd: true)
+        await h.waitForOutput("The model is repeating itself.")
+        #expect(await h.finish() == 1)
+        #expect(!h.connection.sent.contains(.continueReply))
     }
 
     @Test func sigintWhenIdleExitsZero() async {

@@ -123,7 +123,7 @@ extension ProcessSuites {
         }
 
         @Test func statusLineShowsGeneratingClientAndStopStops() async throws {
-            try await withFixture(script: ["tokens": Array(repeating: "x", count: 200), "delayMs": 20]) { f in
+            try await withFixture(script: ["tokens": (0..<200).map { $0 % 2 == 0 ? "x" : "y" }, "delayMs": 20]) { f in
                 await f.app.refreshModels()
                 await f.app.select(model: try f.model(AppFixture.small))
                 let host = ServeHost(app: f.app, port: 0, requiredKey: nil)

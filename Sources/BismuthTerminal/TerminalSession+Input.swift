@@ -25,6 +25,12 @@ extension TerminalSession {
         case .always: try await answerApproval(always: true, deny: false)
         case .deny: try await answerApproval(always: false, deny: true)
         case .stop: showReplyContent(try await request(.stop))
+        case .continueReply:
+            if flags.pausedNoticeID == nil {
+                printLines([style.apply(.dim, to: "Nothing to continue.")])
+            } else {
+                showReplyContent(try await request(.continueReply))
+            }
         case .rerun: showReplyContent(try await request(.rerun))
         case .edit(let replacement): try await edit(replacement)
         case .thinking(let on): showReplyContent(try await request(.thinking(on)))

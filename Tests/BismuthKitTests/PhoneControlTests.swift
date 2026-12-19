@@ -250,7 +250,7 @@ private func isListChanged(_ event: RemoteEvent) -> Bool { event == .chatListCha
     }
 
     @Test func switchModelWouldStopThenStops() async throws {
-        try await withPhoneServer(script: ["tokens": Array(repeating: "x", count: 200), "delayMs": 30]) { f, _, path, rig in
+        try await withPhoneServer(script: ["tokens": (0..<200).map { $0 % 2 == 0 ? "x" : "y" }, "delayMs": 30]) { f, _, path, rig in
             let phone = try await pair(path, rig).client
             _ = await phone.request(.newChat)
             guard let snap = await snapshot(phone) else { Issue.record("no snapshot"); return }
@@ -272,7 +272,7 @@ private func isListChanged(_ event: RemoteEvent) -> Bool { event == .chatListCha
     }
 
     @Test func modelPicksFromThePhoneAskFirstWhenRepliesRun() async throws {
-        try await withPhoneServer(script: ["tokens": Array(repeating: "x", count: 200), "delayMs": 30]) { f, _, path, rig in
+        try await withPhoneServer(script: ["tokens": (0..<200).map { $0 % 2 == 0 ? "x" : "y" }, "delayMs": 30]) { f, _, path, rig in
             let phone = try await pair(path, rig).client
             _ = await phone.request(.newChat)
             guard let snap = await snapshot(phone) else { Issue.record("no snapshot"); return }

@@ -115,7 +115,7 @@ private func storedFiles(_ f: AppFixture, _ session: ChatSession) -> [String] {
     }
 
     @Test func replyStartingDuringIntakeLeavesNoFiles() async throws {
-        try await withPhoneServer(script: ["tokens": Array(repeating: "x", count: 200), "delayMs": 30]) { f, _, path, pairing, _ in
+        try await withPhoneServer(script: ["tokens": (0..<200).map { $0 % 2 == 0 ? "x" : "y" }, "delayMs": 30]) { f, _, path, pairing, _ in
             let phone = try await pairedPhone(path, pairing)
             let session = try await newChat(f, phone)
             let images = Array(repeating: ImageUpload(data: jpegData(width: 64, height: 64), typeHint: "image/jpeg"), count: 8)

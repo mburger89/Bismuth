@@ -44,7 +44,7 @@ extension ProcessSuites {
         }
 
         @Test func titleIslandAtMinimumWidthKeepsSafetyControlsVisible() async throws {
-            try await withFixture(script: ["tokens": Array(repeating: "x", count: 200), "delayMs": 20], withModels: false) { f in
+            try await withFixture(script: ["tokens": (0..<200).map { $0 % 2 == 0 ? "x" : "y" }, "delayMs": 20], withModels: false) { f in
                 let longName = String(repeating: "L", count: 60)
                 try GGUFWriter.write(to: f.modelsDirectory.appendingPathComponent("\(longName).gguf"), name: longName)
                 await f.app.refreshModels()

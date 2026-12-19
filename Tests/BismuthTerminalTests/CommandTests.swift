@@ -56,6 +56,17 @@ private func serverWithModels(chats: [RemoteChat] = idlePair) -> FakeConnection 
         #expect(LocalCommands.parse("/clear-task") == nil)
     }
 
+    @Test func parsesContinue() {
+        #expect(LocalCommands.parse("/continue") == .continueReply)
+        #expect(LocalCommands.parse("/continued") == nil)
+    }
+
+    @Test func helpListsContinue() {
+        let text = LocalCommands.helpLines(server: []).joined(separator: "\n")
+        #expect(text.contains("/continue"))
+        #expect(text.contains("resume a reply paused for repeating itself"))
+    }
+
     @Test func helpIsGeneratedFromTheCatalogAndCoversEveryCommand() {
         for entry in LocalCommands.catalog {
             for name in entry.names {

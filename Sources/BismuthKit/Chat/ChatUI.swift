@@ -63,6 +63,10 @@ public protocol ChatHost: AnyObject, Observable {
     var status: ChatStatus { get }
     /// Opens the model picker (the status line's model item).
     func openModelPicker()
+    /// The notice block of the loop pause the reply is held in ("The model is repeating itself."); nil while it is not paused.
+    var pausedNoticeID: String? { get }
+    /// Resumes a paused reply. Does nothing when it is not paused.
+    func continueReply()
 }
 
 /// What the composer needs to turn an image into an attachment of this chat.
@@ -111,6 +115,8 @@ extension ChatHost {
     public func compact(hint: String?) -> String? { "Nothing to compact yet." }
     public var status: ChatStatus { ChatStatus() }
     public func openModelPicker() {}
+    public var pausedNoticeID: String? { nil }
+    public func continueReply() {}
 }
 
 /// UI state that must outlive the lazy rows: collapse overrides and the inline editor are held here, not in `@State`

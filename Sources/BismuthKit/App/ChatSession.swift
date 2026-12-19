@@ -92,6 +92,12 @@ public final class ChatSession: ChatHost {
     @ObservationIgnored private var pushesOnEnd = true
     /// How the run that just ended is pushed; held until the queue has had its turn (no push when it starts the next reply).
     @ObservationIgnored private var pendingPush: ReplyOutcome?
+    /// The notice block of the loop pause the reply is held in; nil while it runs. Changes only when a pause starts or ends.
+    public internal(set) var pausedNoticeID: String?
+    /// The wait of a paused reply; Continue, a steer and every stop resume it.
+    @ObservationIgnored var loopPause: CheckedContinuation<LoopPauseChoice, Never>?
+    /// An answer that came while the pause was between two waits; the next wait takes it.
+    @ObservationIgnored var loopPauseEarly: LoopPauseChoice?
     /// The running tool, so Stop can cancel it.
     @ObservationIgnored var toolTask: Task<ToolOutput, any Error>?
     /// The tool block that is running now. Calls in one chat run one at a time, so a queue for the browser belongs to it.
@@ -102,6 +108,8 @@ public final class ChatSession: ChatHost {
     @ObservationIgnored private var streamingGenerate = false
     /// A steer asked to cut the streaming generate; it is not a Stop.
     @ObservationIgnored private var steerCutRequested = false
+    /// The text watch cut the streaming generate because the model repeats itself; it is not a Stop either.
+    @ObservationIgnored private var repeatCutRequested = false
     /// True once the chat is being deleted: nothing may be queued or sent from here on.
     @ObservationIgnored private var discarding = false
     /// Test hook: runs just before a call that must ask opens its approval prompt.
@@ -293,7 +301,10 @@ public final class ChatSession: ChatHost {
         guard !discarding else { return .refused(Self.nothingToSend) }
         if isGenerating {
             guard !empty else { return .refused(Self.nothingToSend) }
-            return .queued(queue.add(text: trimmed, images: images, holder: holder, id: nextQueueID()))
+            let id = queue.add(text: trimmed, images: images, holder: holder, id: nextQueueID())
+            // A paused reply is waiting for the user: a message typed now steers it at once.
+            if pausedNoticeID != nil { _ = steerQueued(id, by: holder) }
+            return .queued(id)
         }
         guard !empty || !queue.isEmpty else { return .refused(Self.nothingToSend) }
         let batch = nextBatch()
@@ -327,7 +338,9 @@ public final class ChatSession: ChatHost {
     public func steerQueued(_ id: String, by holder: SessionHolder) -> SteerOutcome {
         if isGenerating {
             guard queue.markSteering(id) else { return .gone }
-            if !approvals.isEmpty {
+            if pausedNoticeID != nil {
+                resumeLoopPause(.steered)
+            } else if !approvals.isEmpty {
                 let waiting = approvals
                 approvals = [:]
                 for continuation in waiting.values { continuation.resume(returning: .steered) }
@@ -347,6 +360,13 @@ public final class ChatSession: ChatHost {
     private func requestSteerCut() {
         guard !steerCutRequested, let requestID, let engine = app?.engine else { return }
         steerCutRequested = true
+        Task { await engine.cancel(requestID: requestID) }
+    }
+
+    /// Cancels the streaming generate at a repeat cut, as a steer cut does.
+    private func requestRepeatCut() {
+        guard !repeatCutRequested, let requestID, let engine = app?.engine else { return }
+        repeatCutRequested = true
         Task { await engine.cancel(requestID: requestID) }
     }
 
@@ -454,6 +474,7 @@ public final class ChatSession: ChatHost {
         let waiting = approvals
         approvals = [:]
         for continuation in waiting.values { continuation.resume(returning: .stopped) }
+        resumeLoopPause(.stopped)
         toolTask?.cancel()
         // A chat still waiting for its turn leaves the line; one holding the engine keeps it until its generate ends.
         if !holdsTurn { app?.turnLine.withdraw(turnID) }
@@ -765,6 +786,8 @@ public final class ChatSession: ChatHost {
         holdsTurn = false
         app?.turnLine.withdraw(turnID)
         approvals = [:]
+        resumeLoopPause(.stopped)
+        if pausedNoticeID != nil { pausedNoticeID = nil }
         // Decided before the save notice below, which is an error notice that says nothing about the reply.
         var endedWithError = false
         if case .notice(_, .error, _)? = log.blocks.last { endedWithError = true }
@@ -818,7 +841,11 @@ public final class ChatSession: ChatHost {
             log.appendNotice(.info, stoppedNotice)
             return false
         }
-        appendSteers()
+        // A steer starts the reply over as far as loops go: the guard's counts and the text prime are dropped.
+        if appendSteers() {
+            turn.loopGuard = LoopGuard()
+            turn.repeatPrime = nil
+        }
         guard let chosen = resolvedModel(app) else {
             log.failReply("Choose a model first.")
             return false
@@ -886,11 +913,13 @@ public final class ChatSession: ChatHost {
         let blocksSent = log.blocks.count
         let compactionSent = newestCompactionID
         log.beginReply(modelName: model.displayName, parser: parser,
-                       failedBlocksAllowed: max(0, 1 - turn.malformedCount))
+                       failedBlocksAllowed: max(0, 1 - turn.malformedCount), repeatPrime: turn.repeatPrime ?? "")
+        turn.repeatPrime = nil
         lastReplyModelID = model.id
         var result: GenerateResult?
         var failed = false
         steerCutRequested = false
+        repeatCutRequested = false
         streamingGenerate = true
         beforeGenerate?()
         do {
@@ -899,7 +928,7 @@ public final class ChatSession: ChatHost {
                 // A cut asked for before the engine knew the request may have been lost: ask again, now that it runs.
                 if !sawEvent {
                     sawEvent = true
-                    if steerCutRequested, let requestID { Task { await app.engine.cancel(requestID: requestID) } }
+                    if steerCutRequested || repeatCutRequested, let requestID { Task { await app.engine.cancel(requestID: requestID) } }
                 }
                 // A steer that came before the stream did cuts it with its first event.
                 if queue.hasSteering { requestSteerCut() }
@@ -907,10 +936,11 @@ public final class ChatSession: ChatHost {
                 case .text(let piece):
                     if !markedFirstToken { markedFirstToken = true; FrameMarkers.shared.mark(FrameMarker.replyStart) }
                     log.applyPiece(piece)
+                    if log.repeatCut { requestRepeatCut() }
                 case .finished(let finished): result = finished
                 }
             }
-            log.finishReply(result, stoppedText: steerCutRequested && !stopRequested ? nil : stoppedNotice)
+            log.finishReply(result, stoppedText: (steerCutRequested || repeatCutRequested) && !stopRequested ? nil : stoppedNotice)
             noteBaseline(result, params: params, tools: sent, model: model, blockCount: blocksSent, compactionID: compactionSent)
             noteStatus(result)
         } catch {
@@ -927,6 +957,7 @@ public final class ChatSession: ChatHost {
                     requestID = nil
                     streamingGenerate = false
                     steerCutRequested = false
+                    repeatCutRequested = false
                     _ = log.takeToolCalls()
                     _ = log.takeMalformedReasons()
                     return true
@@ -939,7 +970,9 @@ public final class ChatSession: ChatHost {
         requestID = nil
         streamingGenerate = false
         let cut = steerCutRequested
+        let repeatCut = repeatCutRequested || log.repeatCut
         steerCutRequested = false
+        repeatCutRequested = false
         // A steer cut the step: whatever calls it had are not run, and the loop goes on to the steering message. The step
         // limit still applies; the steering message then waits and goes after the run.
         // If the steering message was deleted or taken after the cut, the next step generates again with nothing new; that is
@@ -949,6 +982,20 @@ public final class ChatSession: ChatHost {
             _ = log.takeMalformedReasons()
             if stopRequested { return false }
             return !(await reachedStepLimit(turn: turn, app: app))
+        }
+        // The model repeats itself: the generate's calls are not run, and the reply pauses for the user. A steer cut came first.
+        if repeatCut, !failed {
+            settle(log.takeToolCalls(), as: stopRequested ? .stopped : .notRun)
+            _ = log.takeMalformedReasons()
+            if stopRequested { return false }
+            turn.repeatPrime = log.repeatTail
+            if await reachedStepLimit(turn: turn, app: app) { return false }
+            await pauseForLoop(turn: &turn, app: app)
+            if stopRequested {
+                log.appendNotice(.info, stoppedNotice)
+                return false
+            }
+            return true
         }
         // The context was full although the estimate said it fit: compact and take this step again, once.
         if result?.stopReason == .contextFull, !stopRequested, !turn.contextFullRetried {
@@ -977,8 +1024,10 @@ public final class ChatSession: ChatHost {
     static let steerImagesDontFit = "Its pictures don't fit in this reply; it stays queued."
 
     /// Puts the steering messages into the chat as one message. Images that don't fit send them back to wait in the queue.
-    private func appendSteers() {
-        guard !stopRequested, queue.hasSteering else { return }
+    @discardableResult
+    func appendSteers() -> Bool {
+        guard !stopRequested, queue.hasSteering else { return false }
+        var appended = false
         let steers = queue.takeSteers()
         let (text, images) = MessageQueue.join(steers)
         if images.count > ComposerModel.imagesPerMessage || !imagesFit(images) {
@@ -987,8 +1036,10 @@ public final class ChatSession: ChatHost {
         } else {
             log.appendUser(text, images: images, steered: true)
             app?.persist(self)
+            appended = true
         }
         queueChanged()
+        return appended
     }
 
     private func fail(_ error: any Error, app: AppModel) {

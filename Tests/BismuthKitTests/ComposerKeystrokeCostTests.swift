@@ -104,6 +104,53 @@ import Testing
         }
     }
 
+    /// The pause row costs nothing per keystroke. The baseline is the very same transcript (same tool blocks, same notice, the
+    /// reply still running) with `pausedNoticeID` cleared, so the row is not emitted. Paused, no key may cost more than its twin.
+    @Test func typingWhilePausedCostsWhatTheSameTranscriptWithoutTheRowCosts() async throws {
+        var withRow: (first: Int, later: [Int])?
+        var without: (first: Int, later: [Int])?
+        try await withPausedReply { _, session, window in
+            withRow = try typeFourKeys(window)
+            session.stop()
+            #expect(await waitUntil { !session.isGenerating })
+        }
+        try await withPausedReply(showRow: false) { _, session, window in
+            without = try typeFourKeys(window)
+            session.stop()
+            #expect(await waitUntil { !session.isGenerating })
+        }
+        let a = try #require(withRow), b = try #require(without)
+        print("KEYSTROKE-PAUSED first=\(a.first) later=\(a.later) KEYSTROKE-PAUSED-NOROW first=\(b.first) later=\(b.later)")
+        // Per key, the first included: under load a frame can cost less than its twin, never more because of the row.
+        #expect(a.later.count == b.later.count)
+        let rowKeys = [a.first] + a.later, plainKeys = [b.first] + b.later
+        for (index, pair) in zip(rowKeys, plainKeys).enumerated() {
+            #expect(pair.0 <= pair.1, "key \(index + 1): row \(pair.0), no row \(pair.1)")
+        }
+    }
+
+    /// KNOWN PERF ISSUE, not a budget: tool blocks in the transcript raise what a keystroke costs, although the composer should
+    /// re-run alone. An empty chat costs the 47 above; the paused transcript (the user message, four tool blocks and the
+    /// notice) costs more. When that is fixed these numbers fall and this test changes with it.
+    @Test func toolBlocksRaiseKeystrokeCost() async throws {
+        var empty: (first: Int, later: [Int])?
+        try await withFixture(withModels: false) { f in
+            let window = try TestWindow(size: Size(width: Pixels(1100), height: Pixels(750))) { rootView(app: f.app) }
+            window.tick(); window.tick()
+            empty = try typeFourKeys(window)
+        }
+        var withTools: (first: Int, later: [Int])?
+        try await withPausedReply(showRow: false) { _, session, window in
+            withTools = try typeFourKeys(window)
+            session.stop()
+            #expect(await waitUntil { !session.isGenerating })
+        }
+        let e = try #require(empty), t = try #require(withTools)
+        print("KEYSTROKE-TOOLS empty=\(e) four-tool-blocks=\(t)")
+        #expect(e.first == 47 && e.later == [47, 47, 47])
+        #expect(t.first == 55 && t.later == [55, 55, 55])
+    }
+
     static let firstKeyBudget = 47
     static let laterKeyBudget = 47
 }

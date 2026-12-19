@@ -168,7 +168,8 @@ import Testing
     @Test func manySinglePiecesAccumulate() {
         var log = ChatLog()
         log.beginReply(modelName: "m")
-        for _ in 0..<50_000 { log.applyPiece("x") }
+        // Alternating pieces: 200 identical pieces in a row is a loop and gets cut.
+        for i in 0..<50_000 { log.applyPiece(i % 2 == 0 ? "x" : "y") }
         log.finishReply(nil)
         #expect(log.blocks.count == 1)
         guard case .assistantText(_, let t, _) = log.blocks[0] else { return }

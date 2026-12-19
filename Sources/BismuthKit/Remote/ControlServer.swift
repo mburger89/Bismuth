@@ -290,6 +290,11 @@ public final class ControlServer {
             guard !session.isGenerating else { reply(client, id, .refused(Self.stillRunning)); return }
             session.rerunLast(by: client.holder)
             reply(client, id, .ok)
+        case .continueReply:
+            guard let session = session(of: client) else { reply(client, id, .refused("No chat is open.")); return }
+            guard session.pausedNoticeID != nil else { reply(client, id, .line("Nothing to continue.")); return }
+            session.continueReply()
+            reply(client, id, .ok)
         case .edit(let blockID, let text):
             guard let session = session(of: client) else { reply(client, id, .refused("No chat is open.")); return }
             guard !session.isGenerating else { reply(client, id, .refused(Self.stillRunning)); return }
@@ -747,7 +752,7 @@ public final class ControlServer {
             if let session = app.sessionFor(summary.id) {
                 if session.isCompacting {
                     state = .compacting
-                } else if !session.approvals.isEmpty {
+                } else if !session.approvals.isEmpty || session.pausedNoticeID != nil {
                     state = .awaitingApproval
                 } else if session.isGenerating {
                     state = session.toolSteps >= 2 ? .runningStep(step: session.toolSteps, limit: limit) : .generating
@@ -783,7 +788,7 @@ public final class ControlServer {
                     thinking: session.thinking,
                     compactionProgress: session.isCompacting ? Self.quantized(session.compactionProgress ?? 0) : nil,
                     modelName: app.currentModel?.displayName, contextPercent: session.contextPercent,
-                    tokensPerSecond: session.replySpeed)
+                    tokensPerSecond: session.replySpeed, pausedNoticeID: session.pausedNoticeID)
     }
 
     /// Progress rounded down to a multiple of 0.05, so the phones hear of it in 5% steps.
@@ -924,6 +929,7 @@ public final class ControlServer {
                 _ = feed.session.thinking
                 _ = feed.session.contextPercent
                 _ = feed.session.replySpeed
+                _ = feed.session.pausedNoticeID
                 _ = feed.session.queue
                 _ = feed.session.cardState
             }
@@ -935,6 +941,7 @@ public final class ControlServer {
                 _ = session.thinking
                 _ = session.contextPercent
                 _ = session.replySpeed
+                _ = session.pausedNoticeID
                 _ = session.queue
                 _ = session.cardState
             }

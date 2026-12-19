@@ -118,7 +118,7 @@ import Testing
     }
 
     @Test func stopKeepsPartialReply() async throws {
-        try await withFixture(script: ["tokens": Array(repeating: "w ", count: 400), "delayMs": 5]) { f in
+        try await withFixture(script: ["tokens": (0..<400).map { $0 % 2 == 0 ? "w " : "v " }, "delayMs": 5]) { f in
             await f.app.refreshModels()
             await f.app.select(model: try f.model(AppFixture.small))
             let session = try #require(f.app.current)
@@ -255,7 +255,7 @@ import Testing
     }
 
     @Test func selectDuringGenerationKeepsPartialThenLoads() async throws {
-        try await withFixture(script: ["tokens": Array(repeating: "w ", count: 400), "delayMs": 5],
+        try await withFixture(script: ["tokens": (0..<400).map { $0 % 2 == 0 ? "w " : "v " }, "delayMs": 5],
                                budget: MemoryBudget(physicalBytes: 64 << 30, gpuWorkingSetBytes: 32 << 30)) { f in
             await f.app.refreshModels()
             let small = try f.model(AppFixture.small), medium = try f.model(AppFixture.medium)

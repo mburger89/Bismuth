@@ -15,6 +15,8 @@
 // `reportPromptTokens`, `reportTokensPerSecond`: chat generate call n reports promptTokens / tokensPerSecond of entry n (the last
 //   repeats) instead of the measured ones. Summary generates are untouched.
 // `failImages`: a generate whose messages carry imagePaths fails with the projector-load error (after being recorded).
+// `numberCalls`: every `{n}` in a streamed token of a chat generate becomes that generate's 1-based call number, so a script that
+//   repeats its last entry can still make each call distinct (an identical repeated call would make the app pause the reply).
 // It exits when stdin closes, so a dropped client never leaks it.
 import BismuthCore
 import Foundation
@@ -42,6 +44,7 @@ struct Script: Decodable {
     var failLoadPathContaining: String?
     var reportPromptTokens: [Int] = []
     var reportTokensPerSecond: [Double] = []
+    var numberCalls: Bool = false
 
     init() {}
 
@@ -69,10 +72,11 @@ struct Script: Decodable {
         summaryFailFrom = try c.decodeIfPresent(Int.self, forKey: .summaryFailFrom)
         reportPromptTokens = try c.decodeIfPresent([Int].self, forKey: .reportPromptTokens) ?? []
         reportTokensPerSecond = try c.decodeIfPresent([Double].self, forKey: .reportTokensPerSecond) ?? []
+        numberCalls = try c.decodeIfPresent(Bool.self, forKey: .numberCalls) ?? false
     }
 
     enum Key: String, CodingKey {
-        case tokens, delayMs, crashAfter, ignoreCancel, stopReason, templateFallback, loadDelayMs, helloBuild, helloDelayMs, replies, recordParamsTo, canSeeImages, opensThinking, failImages, failDelayMs, replyStopReasons, contextFullOverTokens, summaryTokens, summaryFailFrom, failLoadPathContaining, reportPromptTokens, reportTokensPerSecond
+        case tokens, delayMs, crashAfter, ignoreCancel, stopReason, templateFallback, loadDelayMs, helloBuild, helloDelayMs, replies, recordParamsTo, canSeeImages, opensThinking, failImages, failDelayMs, replyStopReasons, contextFullOverTokens, summaryTokens, summaryFailFrom, failLoadPathContaining, reportPromptTokens, reportTokensPerSecond, numberCalls
     }
 }
 
@@ -250,7 +254,8 @@ func generate(_ p: GenerateParams, call: Int, tokens given: [String]? = nil) asy
         }
         await sleepMs(script.delayMs)
         if cancelled.contains(p.requestID) { reason = .cancelled; break }
-        try? await connection.notify(EngineMethod.token, encodeJSON(TokenNote(requestID: p.requestID, text: token)))
+        let text = script.numberCalls && given == nil ? token.replacingOccurrences(of: "{n}", with: "\(call + 1)") : token
+        try? await connection.notify(EngineMethod.token, encodeJSON(TokenNote(requestID: p.requestID, text: text)))
         emitted += 1
     }
     if let crash = script.crashAfter, emitted >= crash, reason == script.stopReason {

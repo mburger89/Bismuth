@@ -72,6 +72,8 @@ public enum RemoteRequest: Codable, Sendable, Equatable {
     case forgetThisPhone
     // Queue requests (protocol v3).
     case steerQueued(itemID: String), deleteQueued(itemID: String), takeQueued(itemID: String), confirmTaken(itemID: String)
+    /// Resume a reply paused for repeating itself. Clients send it only while the flags carry `pausedNoticeID`.
+    case continueReply
 }
 
 /// Where a queued message stands.
@@ -327,10 +329,13 @@ public struct RemoteFlags: Codable, Sendable, Equatable {
     public var contextPercent: Int?
     /// Whole tokens per second of the last reply. Absent from older servers.
     public var tokensPerSecond: Int?
+    /// The pause notice's block id while the reply is paused for repeating itself. Absent from older servers.
+    public var pausedNoticeID: String?
 
     public init(generating: Bool = false, stopping: Bool = false, compacting: Bool = false, thinking: Bool = false,
                 compactionProgress: Double? = nil, modelName: String? = nil, contextPercent: Int? = nil,
-                tokensPerSecond: Int? = nil) {
+                tokensPerSecond: Int? = nil, pausedNoticeID: String? = nil) {
+        self.pausedNoticeID = pausedNoticeID
         self.modelName = modelName
         self.contextPercent = contextPercent
         self.tokensPerSecond = tokensPerSecond

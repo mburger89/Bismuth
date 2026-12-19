@@ -59,6 +59,8 @@ public enum TaskFacts {
         for (index, block) in blocks.enumerated() where covered[index] {
             guard case .tool(let id, let record) = block, let step = numbers[id], isFinished(record.status),
                   !bookkeepingTools.contains(record.call.name) else { continue }
+            // A skipped call did no work, so it is no fact.
+            if let text = record.result, LoopGuard.isSkipNote(text) { continue }
             let outcome = ToolSteps.outcome(of: record)
             let full = ToolSteps.target(of: record) ?? firstString(record)
             if isMalformed(record, target: full, outcome: outcome) { continue }
@@ -78,10 +80,10 @@ public enum TaskFacts {
         return target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// The length of a result without the repeat-read note Bismuth may have put in front of it.
+    /// The length of a result without the repeat-read or loop note Bismuth may have put in front of it.
     static func contentLength(_ result: String?) -> Int? {
         guard let result else { return nil }
-        return result.count - RepeatRead.noteLength(in: result)
+        return result.count - RepeatRead.noteLength(in: result) - LoopGuard.noteLength(in: result)
     }
 
     /// `text` cut to `cap` characters in the middle, so its end survives: for a path, the file name and its parent folder;

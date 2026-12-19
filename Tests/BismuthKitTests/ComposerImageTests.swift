@@ -347,7 +347,7 @@ import UniformTypeIdentifiers
     @Test(.enabled(if: ProcessInfo.processInfo.environment["BISMUTH_PERF"] == "1"))
     func pasteDuringStreamingKeepsFrames() async throws {
         let big = Self.png(width: 5120, height: 2880)
-        try await withFixture(script: ["tokens": Array(repeating: "word ", count: 1500), "delayMs": 4]) { f in
+        try await withFixture(script: ["tokens": (0..<1500).map { $0 % 2 == 0 ? "word " : "ward " }, "delayMs": 4]) { f in
             let session = try await ready(f)
             let window = try window(session)
             session.send("go")

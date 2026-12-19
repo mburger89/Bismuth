@@ -5,6 +5,7 @@ import Foundation
 enum LocalCommand: Equatable {
     case approve, always, deny
     case stop, rerun
+    case continueReply
     case edit(String?)
     case thinking(Bool)
     case showThinking(Bool)
@@ -53,6 +54,7 @@ enum LocalCommands {
         case "/deny", "/d": return .deny
         case "/stop": return .stop
         case "/rerun": return .rerun
+        case "/continue": return .continueReply
         case "/edit": return .edit(argument.isEmpty ? nil : argument)
         case "/thinking":
             switch argument {
@@ -115,6 +117,7 @@ enum LocalCommands {
         Entry(names: ["/always"], argument: "", help: "approve it, and stop asking for this tool"),
         Entry(names: ["/deny", "/d"], argument: "", help: "deny it"),
         Entry(names: ["/stop"], argument: "", help: "stop the reply"),
+        Entry(names: ["/continue"], argument: "", help: "resume a reply paused for repeating itself"),
         Entry(names: ["/rerun"], argument: "", help: "run the last message again"),
         Entry(names: ["/edit"], argument: "<text>", help: "replace your last message"),
         Entry(names: ["/thinking"], argument: "on|off", help: "the model thinks, or not"),

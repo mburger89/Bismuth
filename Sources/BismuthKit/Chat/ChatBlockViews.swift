@@ -177,3 +177,23 @@ struct RerunRow: Component, @MainActor Equatable {
         .accessibilityIdentifier("rerun")
     }
 }
+
+/// Continue and Stop under the notice that paused a repeating reply. The closures are functions of the host, so `==` compares
+/// the notice id only.
+struct LoopPauseRow: Component, @MainActor Equatable {
+    let noticeID: String
+    let onContinue: () -> Void
+    let onStop: () -> Void
+
+    static func == (l: LoopPauseRow, r: LoopPauseRow) -> Bool { l.noticeID == r.noticeID }
+
+    var content: some ElementGroup {
+        let onContinue = onContinue, onStop = onStop
+        HStack(spacing: Pixels(8)) {
+            Button("Continue") { onContinue() }.accessibilityIdentifier("loop-continue")
+            Button("Stop") { onStop() }.accessibilityIdentifier("loop-stop")
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("loop-pause")
+    }
+}

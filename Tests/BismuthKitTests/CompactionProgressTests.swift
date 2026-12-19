@@ -87,12 +87,16 @@ private let fixture = String(String(repeating: "abcdefghi ", count: 600).prefix(
         return Rig(f: f, session: session, folder: folder)
     }
 
-    private func reads(_ count: Int) -> [[String]] { Array(repeating: [read], count: count) + [["All done."]] }
+    /// Each read carries its own number, so no two calls are identical (the loop guard would skip and pause a repeated one).
+    private func reads(_ count: Int) -> [[String]] {
+        (1...).prefix(count).map { ["Reading the notes.\n" + callText("read_file", ["path": "notes.txt", "n": $0])] } + [["All done."]]
+    }
 
     @Test func progressRisesAcrossChunks() async throws {
         // Long turns make a transcript of more than one chunk; the summary is slow enough to be seen.
-        let longText = String(repeating: "A long answer about the notes. ", count: 180)
-        let r = try await rig(replies: [[longText], [longText], [longText]], summary: Array(repeating: "word ", count: 60), delayMs: 8)
+        // Each sentence carries its number: a repeated one would be cut as the model repeating itself.
+        func longText(_ reply: Int) -> String { (1...180).map { "A long answer about notes \(reply).\($0). " }.joined() }
+        let r = try await rig(replies: [[longText(1)], [longText(2)], [longText(3)]], summary: Array(repeating: "word ", count: 60), delayMs: 8)
         let session = r.session
         for text in ["one", "two", "three"] {
             session.send(text)
