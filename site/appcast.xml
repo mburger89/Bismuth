@@ -3,6 +3,63 @@
     <channel>
         <title>Bismuth</title>
         <item>
+            <title>0.2.0</title>
+            <pubDate>Mon, 21 Dec 2026 14:09:14 -0800</pubDate>
+            <link>https://mburger89.github.io/Bismuth/</link>
+            <sparkle:version>735</sparkle:version>
+            <sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[# Bismuth 0.2.0
+
+Models can now watch videos, MLX models can see pictures, and chats that use tools are much faster.
+
+## Videos and pictures
+
+- Drop, paste or attach a video. A model that can see gets up to 32 moments from it, each with its time. It can then look closer at any part of the video, such as "around 2:17".
+- MLX models that can see now get pictures and videos, not just GGUF models.
+- Models can look at picture files they read with their tools, and you can hide a picture from the chat.
+
+## Faster
+
+- After a reply that used tools, Bismuth reads the chat ahead in the background, so your next message starts sooner. In a long chat with Qwen3.5 9B on our test Mac, the wait fell from 25 seconds to under one. It runs on battery, but never in Low Power Mode.
+- Each step of a tool run now builds on the one before it instead of reading the whole chat again.
+
+## Better results
+
+- Each model starts with its recommended settings and a context length that fits your Mac. Anything you change by hand stays as you set it.
+- Long chats are summarised better, and the model can see how full its context is.
+- Bismuth notices when a model repeats itself, pauses the reply and lets you choose whether to continue.
+- Runs Qwen4.
+
+## Chatting
+
+- Type your next message while a reply is running. It waits its turn, or you can steer the reply with it.
+- A line under the message box shows the model, how full the context is and the speed.
+- Settings can find MCP servers you already set up in other apps.
+
+## Fixes
+
+- Running out of graphics memory now says so, and your next message reloads the model.
+- Models can open screenshots and screen recordings with AM or PM in the name. macOS puts an unusual space there, which most models typed wrong.
+- With "ask first", Bismuth no longer asks about a file that isn't there.
+- With some models, thinking appeared as part of the answer until it finished, and Stop saved it as the answer. It now goes in the Thinking box from the first word.
+- "Needs OK" in the chat list is readable on the selected chat.
+- When a model asks for several things at once, the ones that haven't started say "Waiting…" instead of "Running…".
+- Pictures with a rotation tag are sent the right way up.
+- A folder Bismuth created at the exact moment it started its private connection for the terminal command could not be opened afterwards. This was rare.
+
+## Good to know
+
+- Requires a Mac with Apple silicon and macOS 14 or later.
+- With MLX, Gemma 4 and the Qwen3-VL mixture-of-experts models work with text only for now.
+- Video sound isn't used.
+- If your models are on an external drive, macOS asks once whether Bismuth may read it. The model list stays empty until you answer.
+- We haven't tested HDR video straight from an iPhone, only HDR clips we made ourselves.
+]]></description>
+            <enclosure url="https://github.com/mburger89/Bismuth/releases/download/v0.2.0/Bismuth-0.2.0.dmg" length="43531024" type="application/octet-stream" sparkle:edSignature="Keo2+k11gxaMYP+se60tahpTmrFkTP/BkZQ/aQeO6oMGz7jUgCVnMsiYNpXWmhvf4G1arDZNhVMB8IfRRvrQAA=="/>
+        </item>
+        <item>
             <title>0.1.0</title>
             <pubDate>Thu, 17 Dec 2026 19:07:10 -0800</pubDate>
             <link>https://mburger89.github.io/Bismuth/</link>
