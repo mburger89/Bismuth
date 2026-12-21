@@ -142,6 +142,32 @@ private func openFDCount() -> Int {
         #expect((attributes[.posixPermissions] as? Int) == 0o600)
     }
 
+    /// Opening the socket must not change the file permissions of anything else the process makes meanwhile.
+    @Test func foldersMadeWhileTheSocketOpensStayUsable() async throws {
+        let (dir, path) = try tempSocket()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let done = Box(false)
+        let maker = Task.detached { () -> Int in
+            var broken = 0, n = 0
+            while !done.current {
+                let folder = dir.appendingPathComponent("f\(n)").path
+                n += 1
+                var info = stat()
+                guard mkdir(folder, 0o755) == 0, stat(folder, &info) == 0 else { continue }
+                if info.st_mode & 0o700 != 0o700 { broken += 1 }
+                rmdir(folder)
+            }
+            return broken
+        }
+        for _ in 0..<400 {
+            let server = SocketServer(path: path)
+            try server.start { _ in }
+            server.stop()
+        }
+        done.withValue { $0 = true }
+        #expect(await maker.value == 0)
+    }
+
     @Test func peerCheckRejects() async throws {
         let (dir, path) = try tempSocket()
         defer { try? FileManager.default.removeItem(at: dir) }

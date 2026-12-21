@@ -84,7 +84,7 @@ private final class RecordingTransport: PushTransport, @unchecked Sendable {
             let small = try f.model(AppFixture.small)
             var settings = f.app.modelSettings(for: small)
             settings.contextLength = 512
-            f.app.updateSettings(settings, for: small)
+            f.app.updateByHand(settings, for: small)
             await f.app.select(model: small)
             let session = try #require(f.app.current)
             session.send("first")
@@ -371,7 +371,7 @@ private final class RecordingTransport: PushTransport, @unchecked Sendable {
             let small = try f.model(AppFixture.small)
             var settings = f.app.modelSettings(for: small)
             settings.contextLength = 512
-            f.app.updateSettings(settings, for: small)
+            f.app.updateByHand(settings, for: small)
             await f.app.select(model: small)
             let session = try #require(f.app.current)
             session.send("first")

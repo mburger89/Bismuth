@@ -30,3 +30,24 @@ import Testing
         #expect(try framer.append(Data("f\n".utf8)) == [Data("def".utf8)])
     }
 }
+
+@Suite struct ToolReplyMarkWireTests {
+    private let call = ToolCall(id: "c1", name: "read_file", arguments: [:])
+
+    @Test func theReplyMarkRoundTripsAndStaysOutOfOldRecords() throws {
+        let marked = ToolBlockRecord(call: call, status: .done, result: "r", reply: 3)
+        #expect(try JSONDecoder().decode(ToolBlockRecord.self, from: JSONEncoder().encode(marked)).reply == 3)
+        let unmarked = try JSONEncoder().encode(ToolBlockRecord(call: call, status: .done))
+        #expect(!String(decoding: unmarked, as: UTF8.self).contains("reply"))
+        let old = Data(#"{"call":{"id":"c1","name":"read_file","arguments":{}},"status":"done"}"#.utf8)
+        #expect(try JSONDecoder().decode(ToolBlockRecord.self, from: old).reply == nil)
+    }
+
+    @Test func anOlderBuildReadsAMarkedRecordAndIgnoresTheMark() throws {
+        // What the record looked like before the mark: same keys, none unknown to it. Decoding ignores extra keys.
+        struct Before: Codable { var call: ToolCall; var status: ToolStatus; var result: String? }
+        let data = try JSONEncoder().encode(ToolBlockRecord(call: call, status: .done, result: "r", reply: 3))
+        let before = try JSONDecoder().decode(Before.self, from: data)
+        #expect(before.result == "r")
+    }
+}

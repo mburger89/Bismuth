@@ -1,3 +1,4 @@
+import BismuthBrowse
 import BismuthCore
 @testable import BismuthKit
 import Foundation
@@ -15,7 +16,12 @@ private final class ToolStubHost: ChatHost {
     let ui = ChatUIState()
     var approvals: [(id: String, always: Bool)] = []
     var denials: [String] = []
+    var hides: [(id: String, hidden: Bool)] = []
 
+    func setPictureHidden(_ blockID: String, hidden: Bool) {
+        hides.append((blockID, hidden))
+        log.setPictureHidden(blockID, hidden)
+    }
     func send(_ text: String) {}
     func stop() {}
     func rerunLast() {}
@@ -26,6 +32,12 @@ private final class ToolStubHost: ChatHost {
 
 @MainActor
 @Suite struct ToolBlockViewTests {
+    @Test func aCallWaitingForAnEarlierOneSaysWaiting() {
+        #expect(ToolBlockView.chip(.running).text == "Running\u{2026}")
+        #expect(ToolBlockView.chip(.running, waiting: true).text == "Waiting\u{2026}")
+        #expect(ToolBlockView.chip(.awaitingApproval, waiting: true).text == "Needs approval")
+    }
+
     @Test func reopenedNotRunChipSaysWhy() {
         #expect(ToolBlockView.chip(.notRun, result: "Not run (Bismuth was closed)").text == "Not run (Bismuth was closed)")
         #expect(ToolBlockView.chip(.notRun, result: "Not run.").text == "Not run")
@@ -261,5 +273,164 @@ private final class ToolStubHost: ChatHost {
             try window.chooseMenuItem("Use default (Ask first)")
             try await window.runUntil { session.permissionLevel == nil }
         }
+    }
+
+    // MARK: - Pictures from tools
+
+    private func pictureRig(file: String? = "p1.png", writeFile: Bool = true, call name: String = "read_file")
+        throws -> (host: ToolStubHost, id: String, folder: URL) {
+        let folder = URL(fileURLWithPath: "/private" + NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("bismuth-pichide-\(UUID().uuidString)", isDirectory: true)
+        let chatID = UUID()
+        let store = SnapshotStore(root: folder)
+        if writeFile { _ = try store.save(ComposerImageTests.png(width: 40, height: 30), chatID: chatID, blockID: "k1", fileExtension: "png") }
+        let host = ToolStubHost()
+        host.ui.snapshots.configure(store: store, chatID: chatID)
+        let id = host.log.appendToolCall(call(name, name == "read_file" ? ["path": .string("/a.png")] : ["url": .string("https://example.com/")]))
+        host.log.updateTool(id) { $0.status = .done; $0.snapshotFile = file.map { _ in "k1.png" }; $0.url = "https://example.com/" }
+        return (host, id, folder)
+    }
+
+    @Test func pictureShowsHideControl() async throws {
+        let r = try pictureRig()
+        defer { try? FileManager.default.removeItem(at: r.folder) }
+        let window = try window(r.host)
+        try await window.runUntil { present(window, id: "snapshot-hide-\(r.id)") }
+        #expect(present(window, id: "snapshot-\(r.id)"))
+        #expect(!present(window, id: "snapshot-hidden-\(r.id)"))
+        #expect(present(window, label: "Hide"))
+    }
+
+    @Test func hideCallsHost() async throws {
+        let r = try pictureRig()
+        defer { try? FileManager.default.removeItem(at: r.folder) }
+        let window = try window(r.host)
+        try await window.runUntil { present(window, id: "snapshot-hide-\(r.id)") }
+        try window.click(window.element(identifier: "snapshot-hide-\(r.id)"))
+        try await window.runUntil { r.host.hides.count == 1 }
+        #expect(r.host.hides[0].id == r.id && r.host.hides[0].hidden == true)
+        try await window.runUntil { present(window, id: "snapshot-hidden-\(r.id)") }
+    }
+
+    @Test func hiddenRecordShowsOneLine() async throws {
+        let r = try pictureRig()
+        defer { try? FileManager.default.removeItem(at: r.folder) }
+        r.host.log.setPictureHidden(r.id, true)
+        let window = try window(r.host)
+        try await window.runUntil { present(window, id: "snapshot-hidden-\(r.id)") }
+        #expect(present(window, id: "snapshot-show-\(r.id)"))
+        #expect(present(window, label: "Image hidden \u{00B7}"))
+        #expect(!present(window, id: "snapshot-\(r.id)"))
+        #expect(!present(window, id: "snapshot-hide-\(r.id)"))
+    }
+
+    @Test func showCallsHost() async throws {
+        let r = try pictureRig()
+        defer { try? FileManager.default.removeItem(at: r.folder) }
+        r.host.log.setPictureHidden(r.id, true)
+        let window = try window(r.host)
+        try await window.runUntil { present(window, id: "snapshot-show-\(r.id)") }
+        try window.click(window.element(identifier: "snapshot-show-\(r.id)"))
+        try await window.runUntil { r.host.hides.count == 1 }
+        #expect(r.host.hides[0].id == r.id && r.host.hides[0].hidden == false)
+        try await window.runUntil { present(window, id: "snapshot-\(r.id)") }
+    }
+
+    @Test func hiddenPictureIsNotDecoded() async throws {
+        let r = try pictureRig()
+        defer { try? FileManager.default.removeItem(at: r.folder) }
+        r.host.log.setPictureHidden(r.id, true)
+        let window = try window(r.host)
+        try await window.runUntil { present(window, id: "snapshot-hidden-\(r.id)") }
+        for _ in 0..<20 { window.tick(); try await Task.sleep(for: .milliseconds(10)) }
+        #expect(r.host.ui.snapshots.bitmaps[r.id] == nil)
+    }
+
+    @Test func readFilePictureShowsUnderStep() async throws {
+        let r = try pictureRig()
+        defer { try? FileManager.default.removeItem(at: r.folder) }
+        let window = try window(r.host)
+        try await window.runUntil { present(window, id: "snapshot-\(r.id)") }
+        #expect(!present(window, id: "open-in-safari-\(r.id)"))
+        #expect(present(window, id: "snapshot-hide-\(r.id)"))
+    }
+
+    @Test func webPictureKeepsOpenInSafariWhenHidden() async throws {
+        let r = try pictureRig(call: "web_open")
+        defer { try? FileManager.default.removeItem(at: r.folder) }
+        r.host.log.setPictureHidden(r.id, true)
+        let window = try window(r.host)
+        try await window.runUntil { present(window, id: "snapshot-hidden-\(r.id)") }
+        #expect(present(window, id: "open-in-safari-\(r.id)"))
+    }
+
+    @Test func missingPictureFileKeepsPlaceholderAndHide() async throws {
+        let r = try pictureRig(writeFile: false)
+        defer { try? FileManager.default.removeItem(at: r.folder) }
+        let window = try window(r.host)
+        try await window.runUntil { present(window, id: "snapshot-hide-\(r.id)") }
+        #expect(present(window, id: "snapshot-\(r.id)"))
+        for _ in 0..<10 { window.tick(); try await Task.sleep(for: .milliseconds(10)) }
+        #expect(r.host.ui.snapshots.bitmaps[r.id] == nil)
+        #expect(present(window, id: "snapshot-hide-\(r.id)"))
+    }
+
+    @Test func hidingRebuildsOnlyThatBlock() async throws {
+        let folder = URL(fileURLWithPath: "/private" + NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("bismuth-pichide-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for i in 0..<2 { try ComposerImageTests.png(width: 40 + i, height: 30).write(to: folder.appendingPathComponent("p\(i).png")) }
+        let replies = (0..<2).map { [callText("read_file", ["path": folder.appendingPathComponent("p\($0).png").path])] } + [["Done."]]
+        try await withFixture(script: ["replies": replies, "delayMs": 1, "canSeeImages": true],
+                              tools: ToolRegistry(tools: [ReadFileTool()])) { f in
+            await f.app.refreshModels()
+            await f.app.select(model: try f.model(AppFixture.small))
+            var settings = await f.permissions.settings
+            settings.scopes.readable.append(folder.path)
+            try await f.permissions.update(settings)
+            await f.app.reloadPermissions()
+            let session = try #require(f.app.current)
+            session.permissionLevel = .fullAccess
+            await f.send("look")
+            let ids = session.log.blocks.compactMap { b -> String? in if case .tool(let i, _) = b { i } else { nil } }
+            #expect(ids.count == 2)
+            let window = try window(session)
+            try await window.runUntil { present(window, id: "snapshot-hide-\(ids[0])") && present(window, id: "snapshot-hide-\(ids[1])") }
+            window.tick()
+            let before = ToolBlockView.buildCount
+            session.setPictureHidden(ids[0], hidden: true)
+            try await window.runUntil { present(window, id: "snapshot-hidden-\(ids[0])") }
+            window.tick()
+            #expect(ToolBlockView.buildCount == before + 1)
+            #expect(present(window, id: "snapshot-hide-\(ids[1])"))
+        }
+    }
+
+    @Test func hidingFreesTheDecodedBitmap() async throws {
+        let r = try pictureRig()
+        defer { try? FileManager.default.removeItem(at: r.folder) }
+        let window = try window(r.host)
+        try await window.runUntil { r.host.ui.snapshots.bitmaps[r.id] != nil }
+        try window.click(window.element(identifier: "snapshot-hide-\(r.id)"))
+        try await window.runUntil { present(window, id: "snapshot-hidden-\(r.id)") }
+        try await window.runUntil { r.host.ui.snapshots.bitmaps[r.id] == nil }
+        // Show decodes again.
+        try window.click(window.element(identifier: "snapshot-show-\(r.id)"))
+        try await window.runUntil { r.host.ui.snapshots.bitmaps[r.id] != nil }
+    }
+
+    @Test func hidingDuringADecodeStoresNothing() async throws {
+        let r = try pictureRig()
+        defer { try? FileManager.default.removeItem(at: r.folder) }
+        let snapshots = r.host.ui.snapshots
+        snapshots.loadThumbnail(blockID: r.id, file: "k1.png", scale: 1)
+        snapshots.drop(blockID: r.id)
+        for _ in 0..<30 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(snapshots.bitmaps[r.id] == nil)
+        // A later load works.
+        snapshots.loadThumbnail(blockID: r.id, file: "k1.png", scale: 1)
+        for _ in 0..<100 where snapshots.bitmaps[r.id] == nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(snapshots.bitmaps[r.id] != nil)
     }
 }

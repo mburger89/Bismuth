@@ -5,7 +5,12 @@
 //    "replies":[["a"],["b"]],"recordParamsTo":"/path/params.jsonl","canSeeImages":false,"opensThinking":false,"failImages":false,"failDelayMs":0}
 // `replies`: generate call n streams replies[n] (the last entry repeats) instead of `tokens`.
 // `recordParamsTo`: every generate appends its params, as received, to that file as one JSON line.
+// `recordCancelsTo`: every cancel notification appends its params to that file as one JSON line.
 // `replyStopReasons`: generate call n ends with replyStopReasons[n] (when present and not empty) instead of `stopReason`.
+// `loadImageMinTokens`: the load result's imageMinTokens.
+// `loadImageTokenPixels`: the load result's imageTokenPixels.
+// `loadImageMaxTokens`: the load result's imageMaxTokens.
+// `imageTokensEach`: a chat generate that sends images reports this many KV cells for each image path (LoadResult/GenerateResult.imageTokens).
 // `contextFullOverTokens`: a generate whose (message chars + taskCard chars) / 4 is over this ends `contextFull` with no tokens,
 //   and takes no entry of `replies`.
 // `summaryTokens`: a generate that is a summary request (its first message is the summarising instruction) streams these tokens
@@ -17,6 +22,11 @@
 // `failImages`: a generate whose messages carry imagePaths fails with the projector-load error (after being recorded).
 // `numberCalls`: every `{n}` in a streamed token of a chat generate becomes that generate's 1-based call number, so a script that
 //   repeats its last entry can still make each call distinct (an identical repeated call would make the app pause the reply).
+// `needsReloadAtCall`: chat generate call n streams its tokens, then fails with engineNeedsReload (as a fatal decode does): the
+//   fake model is dropped, and every generate fails the same way until the next load.
+// `needsReloadOnSummary`: the first summary request does the same (after streaming its tokens).
+// `prefillMs`: a generate with `prefillOnly` takes this long (ending early with `cancelled` on a cancel), streams nothing, takes no
+//   entry of `replies` and reports 0 generated tokens. `failPrefill`: such a generate fails with an engine error instead.
 // It exits when stdin closes, so a dropped client never leaks it.
 import BismuthCore
 import Foundation
@@ -33,6 +43,7 @@ struct Script: Decodable {
     var helloDelayMs: Int = 0
     var replies: [[String]]?
     var recordParamsTo: String?
+    var recordCancelsTo: String?
     var canSeeImages: Bool = false
     var opensThinking: Bool = false
     var failImages: Bool = false
@@ -45,6 +56,14 @@ struct Script: Decodable {
     var reportPromptTokens: [Int] = []
     var reportTokensPerSecond: [Double] = []
     var numberCalls: Bool = false
+    var loadImageMinTokens: Int?
+    var imageTokensEach: Int?
+    var loadImageTokenPixels: Int?
+    var loadImageMaxTokens: Int?
+    var needsReloadAtCall: Int?
+    var needsReloadOnSummary: Bool = false
+    var prefillMs: Int = 0
+    var failPrefill: Bool = false
 
     init() {}
 
@@ -61,22 +80,31 @@ struct Script: Decodable {
         helloDelayMs = try c.decodeIfPresent(Int.self, forKey: .helloDelayMs) ?? 0
         replies = try c.decodeIfPresent([[String]].self, forKey: .replies)
         recordParamsTo = try c.decodeIfPresent(String.self, forKey: .recordParamsTo)
+        recordCancelsTo = try c.decodeIfPresent(String.self, forKey: .recordCancelsTo)
         canSeeImages = try c.decodeIfPresent(Bool.self, forKey: .canSeeImages) ?? false
         opensThinking = try c.decodeIfPresent(Bool.self, forKey: .opensThinking) ?? false
         failImages = try c.decodeIfPresent(Bool.self, forKey: .failImages) ?? false
         failDelayMs = try c.decodeIfPresent(Int.self, forKey: .failDelayMs) ?? 0
         failLoadPathContaining = try c.decodeIfPresent(String.self, forKey: .failLoadPathContaining)
         replyStopReasons = try c.decodeIfPresent([String].self, forKey: .replyStopReasons) ?? []
+        loadImageMinTokens = try c.decodeIfPresent(Int.self, forKey: .loadImageMinTokens)
+        imageTokensEach = try c.decodeIfPresent(Int.self, forKey: .imageTokensEach)
+        loadImageTokenPixels = try c.decodeIfPresent(Int.self, forKey: .loadImageTokenPixels)
+        loadImageMaxTokens = try c.decodeIfPresent(Int.self, forKey: .loadImageMaxTokens)
         contextFullOverTokens = try c.decodeIfPresent(Int.self, forKey: .contextFullOverTokens) ?? 0
         summaryTokens = try c.decodeIfPresent([String].self, forKey: .summaryTokens)
         summaryFailFrom = try c.decodeIfPresent(Int.self, forKey: .summaryFailFrom)
         reportPromptTokens = try c.decodeIfPresent([Int].self, forKey: .reportPromptTokens) ?? []
         reportTokensPerSecond = try c.decodeIfPresent([Double].self, forKey: .reportTokensPerSecond) ?? []
         numberCalls = try c.decodeIfPresent(Bool.self, forKey: .numberCalls) ?? false
+        needsReloadAtCall = try c.decodeIfPresent(Int.self, forKey: .needsReloadAtCall)
+        needsReloadOnSummary = try c.decodeIfPresent(Bool.self, forKey: .needsReloadOnSummary) ?? false
+        prefillMs = try c.decodeIfPresent(Int.self, forKey: .prefillMs) ?? 0
+        failPrefill = try c.decodeIfPresent(Bool.self, forKey: .failPrefill) ?? false
     }
 
     enum Key: String, CodingKey {
-        case tokens, delayMs, crashAfter, ignoreCancel, stopReason, templateFallback, loadDelayMs, helloBuild, helloDelayMs, replies, recordParamsTo, canSeeImages, opensThinking, failImages, failDelayMs, replyStopReasons, contextFullOverTokens, summaryTokens, summaryFailFrom, failLoadPathContaining, reportPromptTokens, reportTokensPerSecond, numberCalls
+        case tokens, delayMs, crashAfter, ignoreCancel, stopReason, templateFallback, loadDelayMs, helloBuild, helloDelayMs, replies, recordParamsTo, recordCancelsTo, canSeeImages, opensThinking, failImages, failDelayMs, replyStopReasons, contextFullOverTokens, summaryTokens, summaryFailFrom, failLoadPathContaining, reportPromptTokens, reportTokensPerSecond, numberCalls, loadImageMinTokens, imageTokensEach, loadImageTokenPixels, loadImageMaxTokens, needsReloadAtCall, needsReloadOnSummary, prefillMs, failPrefill
     }
 }
 
@@ -117,6 +145,12 @@ final class CancelSet: @unchecked Sendable {
 final class ModelState: @unchecked Sendable {
     private let lock = NSLock()
     private var path: String?
+    private var brokenMessage: String?
+    /// Set when a scripted decode failure dropped the load; cleared by the next load.
+    var needsReload: String? {
+        get { lock.lock(); defer { lock.unlock() }; return brokenMessage }
+        set { lock.lock(); brokenMessage = newValue; lock.unlock() }
+    }
     var loadedPath: String? {
         get { lock.lock(); defer { lock.unlock() }; return path }
         set { lock.lock(); path = newValue; lock.unlock() }
@@ -171,6 +205,7 @@ let model = ModelState()
 let connection = JSONRPCConnection(channel: StdioChannel(), requestTimeout: .seconds(10))
 
 await connection.onNotification { method, params in
+    if method == EngineMethod.cancel, let path = script.recordCancelsTo { record(params, to: path) }
     if method == EngineMethod.cancel, !script.ignoreCancel, let id = params?["requestID"]?.stringValue { cancelled.insert(id) }
 }
 
@@ -186,10 +221,14 @@ await connection.onRequest { method, params in
             return .failure(JSONRPCError(code: -32000, message: "fake engine: load failed"))
         }
         model.loadedPath = p.path
+        model.needsReload = nil
         return .success(encodeJSON(LoadResult(loadMilliseconds: 1, contextLength: p.contextLength,
                                               chatTemplateFallback: script.templateFallback,
                                               canSeeImages: script.canSeeImages,
-                                              opensThinking: script.opensThinking)))
+                                              opensThinking: script.opensThinking,
+                                              imageMinTokens: script.loadImageMinTokens,
+                                              imageTokenPixels: script.loadImageTokenPixels,
+                                              imageMaxTokens: script.loadImageMaxTokens)))
     case EngineMethod.unload:
         model.loadedPath = nil
         return .success(.null)
@@ -198,6 +237,10 @@ await connection.onRequest { method, params in
     case EngineMethod.generate:
         guard let p: GenerateParams = decodeJSON(params) else { return .failure(JSONRPCError(code: -32602, message: "bad params")) }
         if let path = script.recordParamsTo { record(params, to: path) }
+        if let message = model.needsReload {
+            return .failure(JSONRPCError(code: EngineErrorCode.engineNeedsReload, message: message))
+        }
+        if p.prefillOnly == true { return await prefill(p) }
         if script.failImages, p.messages.contains(where: { !($0.imagePaths ?? []).isEmpty }) {
             if script.failDelayMs > 0 { try? await Task.sleep(for: .milliseconds(script.failDelayMs)) }
             return .failure(JSONRPCError(code: EngineErrorCode.projectorLoadFailed, message: "The projector could not be loaded."))
@@ -211,13 +254,44 @@ await connection.onRequest { method, params in
             return .success(encodeJSON(GenerateResult(stopReason: .contextFull, promptTokens: 0, generatedTokens: 0,
                                                       timeToFirstTokenMs: 1, tokensPerSecond: 0, promptTokensPerSecond: 1000)))
         }
+        if script.needsReloadOnSummary, isSummaryRequest(p) {
+            _ = await generate(p, call: 0, tokens: script.summaryTokens ?? ["summary"])
+            return brokenReload()
+        }
         if let summary = script.summaryTokens, isSummaryRequest(p) {
             return .success(encodeJSON(await generate(p, call: 0, tokens: summary)))
         }
-        return .success(encodeJSON(await generate(p, call: generateCalls.next())))
+        let call = generateCalls.next()
+        let result = await generate(p, call: call)
+        if call == script.needsReloadAtCall { return brokenReload() }
+        return .success(encodeJSON(result))
     default:
         return .failure(JSONRPCError(code: JSONRPCError.methodNotFoundCode, message: "Method not found: \(method)"))
     }
+}
+
+/// A request that only reads the prompt: nothing streams, and a cancel ends it early.
+func prefill(_ p: GenerateParams) async -> Result<JSONValue, JSONRPCError> {
+    defer { cancelled.remove(p.requestID) }
+    if script.failPrefill { return .failure(JSONRPCError(code: -32003, message: "fake engine: prefill failed")) }
+    var reason = StopReason.maxTokens
+    var waited = 0
+    while waited < script.prefillMs {
+        if cancelled.contains(p.requestID) { reason = .cancelled; break }
+        await sleepMs(5)
+        waited += 5
+    }
+    if cancelled.contains(p.requestID) { reason = .cancelled }
+    return .success(encodeJSON(GenerateResult(stopReason: reason, promptTokens: promptChars(p) / 4, generatedTokens: 0,
+                                              timeToFirstTokenMs: 0, tokensPerSecond: 0, promptTokensPerSecond: 1000)))
+}
+
+/// The fake model drops its load, as the real engine does after a fatal decode.
+func brokenReload() -> Result<JSONValue, JSONRPCError> {
+    let message = "Your Mac ran out of graphics memory. Close other apps that use a lot of it, or lower the context length in model settings, then send again."
+    model.loadedPath = nil
+    model.needsReload = message
+    return .failure(JSONRPCError(code: EngineErrorCode.engineNeedsReload, message: message))
 }
 
 /// Message characters, call names and arguments, the tool definitions and the task card: what the real engine counts.
@@ -270,8 +344,13 @@ func generate(_ p: GenerateParams, call: Int, tokens given: [String]? = nil) asy
         if !script.reportPromptTokens.isEmpty { promptTokens = script.reportPromptTokens[min(call, script.reportPromptTokens.count - 1)] }
         if !script.reportTokensPerSecond.isEmpty { rate = script.reportTokensPerSecond[min(call, script.reportTokensPerSecond.count - 1)] }
     }
+    var imageTokens: [Int]?
+    if given == nil, let each = script.imageTokensEach {
+        let count = p.messages.reduce(0) { $0 + ($1.imagePaths?.count ?? 0) }
+        if count > 0 { imageTokens = Array(repeating: each, count: count) }
+    }
     return GenerateResult(stopReason: reason, promptTokens: promptTokens, generatedTokens: emitted,
-                          timeToFirstTokenMs: 1, tokensPerSecond: rate, promptTokensPerSecond: 1000)
+                          timeToFirstTokenMs: 1, tokensPerSecond: rate, promptTokensPerSecond: 1000, imageTokens: imageTokens)
 }
 
 extension Duration {

@@ -77,9 +77,9 @@ import Testing
         #expect(again.extraFields.isEmpty)
     }
 
-    @Test func versionsAre3And2to3() {
-        #expect(RemoteProtocol.version == 3)
-        #expect(RemoteProtocol.phoneVersions == 2...3)
+    @Test func versionsAre4And2to4() {
+        #expect(RemoteProtocol.version == 4)
+        #expect(RemoteProtocol.phoneVersions == 2...4)
     }
 
     @Test func negotiateV2PhoneWithV3MacPicks2() {

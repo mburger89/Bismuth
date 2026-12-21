@@ -141,4 +141,28 @@ import Testing
             #expect(PromptEstimate.toolsTokens(specChars: some.map(PromptEstimate.specChars)) == PromptEstimate.toolsTokens(specs: some))
         }
     }
+
+    @Test func usableLimitIsTheContextLessTheReserve() {
+        #expect(PromptEstimate.usableLimit(contextLength: 8_192) == 7_168)
+        #expect(PromptEstimate.usableLimit(contextLength: 32_768) == 30_720)
+    }
+
+    @Test func aPromptAtTheCompactionPointIsFull() {
+        for context in [8_192, 32_768] {
+            let point = PromptEstimate.usableLimit(contextLength: context)
+            #expect(PromptEstimate.usedPercent(promptTokens: point, contextLength: context) == 100)
+            #expect(!PromptEstimate.needsCompaction(point + PromptEstimate.replyReserve(contextLength: context), contextLength: context))
+            #expect(PromptEstimate.needsCompaction(point + 1 + PromptEstimate.replyReserve(contextLength: context), contextLength: context))
+            // 95% of the usable window is below the point where Bismuth compacts.
+            let at95 = (point * 95 + 99) / 100
+            #expect(PromptEstimate.usedPercent(promptTokens: at95, contextLength: context) == 95)
+            #expect(!PromptEstimate.needsCompaction(at95 + PromptEstimate.replyReserve(contextLength: context), contextLength: context))
+        }
+    }
+
+    @Test func usedPercentIsClampedAndNilWithoutFigures() {
+        #expect(PromptEstimate.usedPercent(promptTokens: 40_000, contextLength: 32_768) == 100)
+        #expect(PromptEstimate.usedPercent(promptTokens: 0, contextLength: 32_768) == nil)
+        #expect(PromptEstimate.usedPercent(promptTokens: 100, contextLength: 0) == nil)
+    }
 }

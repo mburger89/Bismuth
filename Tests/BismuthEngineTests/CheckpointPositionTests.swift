@@ -99,4 +99,33 @@ import Testing
             #expect(plan.position <= end)
         }
     }
+
+    /// A hybrid model's step after a picture read: text, the picture, then the last text segment holding the card.
+    private var imagePrompt: (items: [PromptItem], segments: [(isImage: Bool, items: Range<Int>)]) {
+        let layout = items(600) + [.image(id: "A", nPos: 100)] + items(500)
+        return (layout, [(false, 0..<600), (true, 600..<601), (false, 601..<1101)])
+    }
+
+    @Test func imagePromptCheckpointLandsBeforeTheCard() throws {
+        let prompt = imagePrompt
+        // The last segment starts at position 700; 300 of its tokens come before the card, which starts at 1000.
+        let end = try #require(LlamaGeneration.mediaCardEnd(items: prompt.items, segments: prompt.segments, stableTailTokens: 300))
+        #expect(end == 700 + 300 - LlamaGeneration.cardHeaderMargin)
+        let plan = try #require(LlamaGeneration.checkpointPlan(items: prompt.items, reusedItems: 0, microBatch: 512, end: end))
+        #expect(plan.position == end)
+        #expect(plan.position < 1000)
+        // The micro-batch rule alone lands at 1024, inside the card, so the next step could not restore it.
+        let old = LlamaGeneration.checkpointPlan(items: prompt.items, reusedItems: 0, microBatch: 512)
+        #expect(old?.position == 1024)
+    }
+
+    @Test func imagePromptEndingInAPictureHasNoCardCut() {
+        let layout = items(600) + [.image(id: "A", nPos: 100)]
+        #expect(LlamaGeneration.mediaCardEnd(items: layout, segments: [(false, 0..<600), (true, 600..<601)], stableTailTokens: 5) == nil)
+    }
+
+    @Test func tailIsTheTextAfterTheLastMarker() {
+        #expect(LlamaGeneration.textAfterLastMarker("a<m>b<m>c d", marker: "<m>") == "c d")
+        #expect(LlamaGeneration.textAfterLastMarker("plain", marker: "<m>") == "plain")
+    }
 }

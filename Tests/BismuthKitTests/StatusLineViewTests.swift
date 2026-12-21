@@ -19,7 +19,7 @@ import Testing
         let small = try f.model(name)
         var settings = f.app.modelSettings(for: small)
         settings.contextLength = 10_000
-        f.app.updateSettings(settings, for: small)
+        f.app.updateByHand(settings, for: small)
         await f.app.select(model: small)
         let session = try #require(f.app.current)
         // The app's window cannot go under its sidebar plus the chat column's 420, so a narrow chat is the column alone.

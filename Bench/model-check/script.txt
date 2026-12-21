@@ -1,0 +1,7 @@
+Shot list. Each frame should show:
+Frame 1: a red ball left of a blue box, morning
+Frame 2: a green ball on top of a yellow box, morning
+Frame 3: a blue ball right of a red box, morning
+Frame 4: a yellow ball on top of a purple box, evening
+Frame 5: an orange ball left of a green box, morning
+Frame 6: a blue ball on top of a red box, evening

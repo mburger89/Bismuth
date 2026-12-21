@@ -59,15 +59,20 @@ struct ComposerView<Host: ChatHost>: Component {
                     .accessibilityIdentifier("image-notice")
             }
             if !model.attachments.isEmpty || model.pending > 0 {
-                HStack(spacing: Pixels(8)) {
-                    if model.pending > 0 {
-                        Text("Adding image\u{2026}").foregroundColor(.mutedInk)
-                            .accessibilityIdentifier("attachment-pending")
-                    }
-                    ForEach(model.attachments) { attachment in
-                        AttachmentChip(attachment: attachment, bitmap: model.thumbnails[attachment.id]) { model.remove(attachment.id) }
+                // One row that scrolls sideways when it is full, so every chip keeps its size and its remove button.
+                ScrollView(.horizontal) {
+                    HStack(spacing: Pixels(8)) {
+                        ForEach(model.pendingAttachments) { item in
+                            PendingChip(item: item) { model.cancelPending(item.id) }
+                        }
+                        ForEach(model.attachments) { attachment in
+                            AttachmentChip(attachment: attachment, bitmap: model.thumbnails[attachment.id]) { model.remove(attachment.id) }
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity)
+                .frame(height: Pixels(AttachmentChip.side + 4))
+                .accessibilityIdentifier("attachment-row")
             }
             if compacting {
                 CompactingBar(progress: progress).equatable()
@@ -82,11 +87,18 @@ struct ComposerView<Host: ChatHost>: Component {
                     .onAppear { fieldFocused = true }
                     .onDisappear { model.hasFocus = false }
                     .onKeyPress(phases: [.down, .repeat]) { press in model.handleKey(press) }
-                    // ⌘V is offered here before the field. The validator declines whenever the clipboard also holds text, so
-                    // a text paste (and a spreadsheet's text plus image) still reaches the field: text wins.
-                    .pasteDestination(for: ImageData.self, action: { images in
-                        for image in images { model.attach(data: image.data, typeHint: image.contentType.identifier, name: nil) }
-                    }, validator: { clipboard.hasContent(of: .text) ? [] : $0 })
+                    // ⌘V is offered here before the field. Files copied in Finder (at least one picture or video) attach and type
+                    // nothing; a text paste, any other file, and a spreadsheet's text plus image still reach the field: text wins.
+                    .pasteDestination(for: ComposerPaste.self, action: { items in
+                        var files: [URL] = []
+                        for item in items {
+                            switch item {
+                            case .file(let url): files.append(url)
+                            case .image(let image): model.attach(data: image.data, typeHint: image.contentType.identifier, name: nil)
+                            }
+                        }
+                        model.attach(files: files)
+                    }, validator: { ComposerPaste.accepted($0, clipboardHasText: clipboard.hasContent(of: .text)) })
                     // The field grows from one line to eight (wrapped lines count), then scrolls inside.
                     .frame(maxWidth: .infinity, alignment: .topLeading)
                     .padding(inset(8, 6))
@@ -140,7 +152,7 @@ struct AttachButton: Component, @MainActor Equatable {
         Button("Attach") { importing.wrappedValue = true }
             .buttonStyle(PillButtonStyle(style: style))
             .accessibilityIdentifier("attach-image")
-            .fileImporter(isPresented: importing, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
+            .fileImporter(isPresented: importing, allowedContentTypes: [.image, .movie], allowsMultipleSelection: true) { result in
                 if case .success(let urls) = result { model.attach(files: urls) }
             }
     }
@@ -194,23 +206,69 @@ struct AttachmentChip: Component {
     let bitmap: ImageBitmap?
     let remove: @MainActor () -> Void
     static let side: Float = 40
+    static let nameMaxWidth: Float = 160
 
     var content: some ElementGroup {
         let attachment = attachment, bitmap = bitmap, remove = remove
+        let length = attachment.clip.map { ClipPolicy.timeText($0.seconds) }
         HStack(spacing: Pixels(4)) {
-            if let bitmap {
-                Image(bitmap, scale: Float(max(bitmap.width, bitmap.height)) / Self.side, label: Text(attachment.name))
-                    .frame(width: Pixels(Self.side), height: Pixels(Self.side))
-                    .clipped()
-            } else {
-                Color.markdownCodeFill.frame(width: Pixels(Self.side), height: Pixels(Self.side))
+            ZStack {
+                if let bitmap {
+                    // A video's picture keeps its shape, so the play mark sits at its middle.
+                    let height = length == nil ? Self.side : Self.side * Float(bitmap.height) / Float(max(bitmap.width, bitmap.height))
+                    Image(bitmap, scale: Float(max(bitmap.width, bitmap.height)) / Self.side, label: Text(attachment.name))
+                        .frame(width: Pixels(Self.side), height: Pixels(height))
+                        .clipped()
+                } else {
+                    Color.markdownCodeFill.frame(width: Pixels(Self.side), height: Pixels(Self.side))
+                }
+                if length != nil {
+                    // The play mark: a video is not a picture.
+                    Text(verbatim: "\u{25B6}").font(size: 14).foregroundColor(.white)
+                        .padding(inset(5, 3)).background(Color.black.opacity(0.55)).cornerRadius(Pixels(8))
+                        .accessibilityIdentifier("attachment-play-\(attachment.id.uuidString)")
+                }
             }
+            .frame(width: Pixels(Self.side), height: Pixels(length == nil || bitmap == nil ? Self.side
+                   : Self.side * Float(bitmap!.height) / Float(max(bitmap!.width, bitmap!.height))))
+            // The name gives way (down to a few letters, up to a sensible length); the length never does.
             Text(attachment.name).foregroundColor(.mutedInk).lineLimit(1)
+                .frame(minWidth: Pixels(48), maxWidth: Pixels(Self.nameMaxWidth), alignment: .leading)
+            if let length {
+                Text(verbatim: length).font(size: 11).foregroundColor(.mutedInk).lineLimit(1).fixedSize()
+                    .accessibilityIdentifier("attachment-length-\(attachment.id.uuidString)")
+            }
             Button("\u{00D7}") { remove() }
+                .accessibilityLabel("Remove \(attachment.name)")
                 .accessibilityIdentifier("attachment-remove-\(attachment.id.uuidString)")
         }
         .accessibilityElement(children: .contain)
+        .accessibilityLabel(length.map { "Video, \(attachment.name), \($0) long" } ?? attachment.name)
         .accessibilityIdentifier("attachment-chip-\(attachment.id.uuidString)")
+    }
+}
+
+/// A picture or video that is still being taken in: its name (or "image") and a remove button that stops the work.
+struct PendingChip: Component, @MainActor Equatable {
+    let item: PendingAttachment
+    let cancel: @MainActor () -> Void
+
+    static func == (l: PendingChip, r: PendingChip) -> Bool { l.item == r.item }
+
+    var content: some ElementGroup {
+        let item = item, cancel = cancel
+        let what = item.isVideo ? "video" : "image"
+        let text = item.name.map { "Adding \($0)\u{2026}" } ?? "Adding \(what)\u{2026}"
+        HStack(spacing: Pixels(4)) {
+            Text(verbatim: text).foregroundColor(.mutedInk).lineLimit(1)
+                .frame(minWidth: Pixels(48), maxWidth: Pixels(AttachmentChip.nameMaxWidth + 40), alignment: .leading)
+                .accessibilityIdentifier("attachment-pending")
+            Button("\u{00D7}") { cancel() }
+                .accessibilityLabel("Stop adding \(item.name ?? what)")
+                .accessibilityIdentifier("attachment-pending-remove-\(item.id.uuidString)")
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("attachment-pending-\(item.id.uuidString)")
     }
 }
 

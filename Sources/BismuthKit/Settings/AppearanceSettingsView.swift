@@ -13,6 +13,7 @@ struct AppearanceSettingsView: Component {
         let app = app
         let forcedOff = !AppearanceStyle.glassEnabledAtLaunch
         let glass = Binding(get: { app.appearance.glass }, set: { app.setGlass($0) })
+        let hidePictures = Binding(get: { app.hideToolPicturesInNewChats }, set: { app.setHideToolPicturesInNewChats($0) })
         ScrollView {
             VStack(alignment: .leading, spacing: Pixels(8)) {
                 Toggle(isOn: glass) { Text("Glass").font(size: 13) }
@@ -20,6 +21,8 @@ struct AppearanceSettingsView: Component {
                     .accessibilityIdentifier("settings-appearance-glass")
                 Text(verbatim: forcedOff ? Self.forcedOffNote : Self.note).font(size: 11).foregroundColor(.mutedInk)
                     .accessibilityIdentifier("settings-appearance-glass-note")
+                Toggle(isOn: hidePictures) { Text("Start new chats with pictures from tools hidden").font(size: 13) }
+                    .accessibilityIdentifier("settings-appearance-hide-tool-pictures")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Pixels(14))

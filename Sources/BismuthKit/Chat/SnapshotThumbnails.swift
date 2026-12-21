@@ -24,6 +24,8 @@ public final class SnapshotThumbnails {
     private(set) var full: (blockID: String, bitmap: ImageBitmap)?
     @ObservationIgnored private var order: [String] = []
     @ObservationIgnored private var inFlight: Set<String> = []
+    /// Bumped by `drop`, so a decode started before it is told apart when it lands.
+    @ObservationIgnored private var generations: [String: Int] = [:]
     @ObservationIgnored private var store: SnapshotStore?
     @ObservationIgnored private var chatID: UUID?
 
@@ -49,11 +51,20 @@ public final class SnapshotThumbnails {
             return
         }
         guard let url = url(for: file), inFlight.insert(blockID).inserted else { return }
+        let generation = generations[blockID, default: 0]
         Task { [weak self] in
             let pixels = Int((Double(Self.thumbnailWidth) * max(1, scale)).rounded())
             let bitmap = await Task.detached(priority: .utility) { Self.decode(url, maxPixels: pixels) }.value
-            self?.landed(blockID, bitmap)
+            self?.landed(blockID, bitmap, generation: generation)
         }
+    }
+
+    /// Lets go of a block's thumbnail (its picture was hidden). A decode still on its way is discarded when it lands.
+    func drop(blockID: String) {
+        generations[blockID, default: 0] += 1
+        inFlight.remove(blockID)
+        order.removeAll { $0 == blockID }
+        if bitmaps[blockID] != nil { bitmaps[blockID] = nil }
     }
 
     /// Starts decoding the snapshot the sheet shows, at its full size.
@@ -69,7 +80,9 @@ public final class SnapshotThumbnails {
     /// Lets go of the sheet's full-size snapshot.
     func dropFull() { full = nil }
 
-    private func landed(_ blockID: String, _ bitmap: ImageBitmap?) {
+    private func landed(_ blockID: String, _ bitmap: ImageBitmap?, generation: Int) {
+        // A drop since the decode started: it is not wanted, and `inFlight` belongs to a newer load.
+        guard generations[blockID, default: 0] == generation else { return }
         inFlight.remove(blockID)
         guard let bitmap else { return }
         bitmaps[blockID] = bitmap

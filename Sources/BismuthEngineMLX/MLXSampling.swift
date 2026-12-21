@@ -6,7 +6,8 @@ enum MLXSampling {
     /// temperature, topP, topK, minP; seed → UInt64; maxTokens nil (the loop enforces it).
     static func parameters(_ s: Sampling) -> GenerateParameters {
         GenerateParameters(maxTokens: nil, temperature: Float(s.temperature), topP: Float(s.topP), topK: s.topK,
-                           minP: Float(s.minP), seed: s.seed.map { UInt64($0) })
+                           minP: Float(s.minP),
+                           presencePenalty: s.activePresence, presenceContextSize: Sampling.presenceWindow, seed: s.seed.map { UInt64($0) })
     }
 
     /// eosTokenIds ∪ tokenizer.eosTokenId ∪ extraEOSTokens ids.

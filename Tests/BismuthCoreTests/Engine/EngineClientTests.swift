@@ -333,6 +333,14 @@ import Testing
             Sampling(temperature: 0, topP: 1, topK: 1, minP: 0, ignoreEOS: true)))
         #expect(round.ignoreEOS == true)
     }
+
+    @Test func samplingWithoutPresenceDecodes() throws {
+        let json = #"{"temperature":0.7,"topP":0.9,"topK":40,"minP":0.05}"#
+        #expect(try JSONDecoder().decode(Sampling.self, from: Data(json.utf8)).presencePenalty == nil)
+        let round = try JSONDecoder().decode(Sampling.self, from: JSONEncoder().encode(
+            Sampling(temperature: 0.7, topP: 0.9, topK: 40, minP: 0.05, presencePenalty: 1.5)))
+        #expect(round.presencePenalty == 1.5)
+    }
 }
 
 @Suite struct EngineLocatorMLXTests {

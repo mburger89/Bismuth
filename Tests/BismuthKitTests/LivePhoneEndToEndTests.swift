@@ -169,7 +169,7 @@ struct LivePhoneEndToEndTests {
         }
         var settings = app.modelSettings(for: model)
         settings.thinking = false
-        app.updateSettings(settings, for: model)
+        app.updateByHand(settings, for: model)
         await app.select(model: model)
         #expect(app.loadedModelID == model.id)
 

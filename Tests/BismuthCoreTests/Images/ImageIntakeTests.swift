@@ -108,8 +108,8 @@ import UniformTypeIdentifiers
 
     @Test func userTexts() {
         #expect(ImageIntakeError.unreadable.userMessage == "Couldn't read that image.")
-        #expect(ImageIntakeError.tooMany.userMessage == "Up to 8 images per message.")
-        #expect(ImageIntakeError.tooMany.localizedDescription == "Up to 8 images per message.")
+        #expect(ImageIntakeError.tooMany.userMessage == "Up to 8 pictures or videos per message.")
+        #expect(ImageIntakeError.tooMany.localizedDescription == "Up to 8 pictures or videos per message.")
     }
 
     // MARK: store
@@ -235,6 +235,51 @@ import UniformTypeIdentifiers
             #expect((b.pixelWidth, b.pixelHeight) == (1000, 2000))
             let copy = try await ImageScaling.modelCopy(of: store.url(chatID: chat, file: b.file))
             #expect(size(of: copy) == (672, 1344))
+        }
+    }
+
+    /// The colour at (x, y) of `url` as displayed, y from the top, after the orientation tag is applied.
+    static func displayedPixel(of url: URL, x: Int, y: Int) -> (r: Int, g: Int, b: Int) {
+        let source = CGImageSourceCreateWithURL(url as CFURL, nil)!
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                        kCGImageSourceCreateThumbnailWithTransform: true,
+                                        kCGImageSourceThumbnailMaxPixelSize: 10_000]
+        let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)!
+        var bytes = [UInt8](repeating: 0, count: image.width * image.height * 4)
+        let ctx = CGContext(data: &bytes, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width * 4,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let i = (y * image.width + x) * 4
+        return (Int(bytes[i]), Int(bytes[i + 1]), Int(bytes[i + 2]))
+    }
+
+    /// A phone photo is stored sideways with a tag saying how to turn it. The copy the engine gets must be upright with no
+    /// tag, even when the picture is small enough to need no scaling: neither engine reads the tag.
+    @Test func smallTaggedJpegGetsAnUprightCopy() async throws {
+        try await withStore { store, chat in
+            // Stored 60 x 30; the white block is at the bottom-left of the stored pixels. Tag 6: turn clockwise to display,
+            // so it shows 30 x 60 with the white block at the top-left.
+            let data = Self.oriented(Self.makeImage(60, 30), as: .jpeg, orientation: 6)
+            let a = try await ImageIntake.ingest(data, typeHint: nil, name: nil, chatID: chat, store: store)
+            let original = store.url(chatID: chat, file: a.file)
+            let copy = try await ImageScaling.modelCopy(of: original)
+            #expect(copy != original, "a tagged picture is never sent as it is")
+            #expect(size(of: copy) == (30, 60))
+            let source = CGImageSourceCreateWithURL(copy as CFURL, nil)!
+            #expect(ImageIntake.orientation(of: source) == 1)
+            let top = Self.displayedPixel(of: copy, x: 3, y: 3)
+            let bottom = Self.displayedPixel(of: copy, x: 26, y: 56)
+            #expect(top.r > 240 && top.g > 240 && top.b > 240, "white block at the top-left once upright")
+            #expect(bottom.g < 100, "the other corner is the coloured background")
+        }
+    }
+
+    @Test func untaggedSmallJpegIsStillSentAsItIs() async throws {
+        try await withStore { store, chat in
+            let a = try await ImageIntake.ingest(Self.encode([Self.makeImage(60, 30)], as: .jpeg), typeHint: nil, name: nil,
+                                                 chatID: chat, store: store)
+            let original = store.url(chatID: chat, file: a.file)
+            #expect(try await ImageScaling.modelCopy(of: original) == original)
         }
     }
 

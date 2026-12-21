@@ -22,7 +22,6 @@ package struct PromptRenderer {
     private final class ProbedFormat: @unchecked Sendable {
         private let lock = NSLock()
         private var value: ToolFormat?
-        private var placement: CardPlacement = .ownMessage
         private var effort: String?
         /// The word for Thinking off that `probe()` confirmed renders; nil until then.
         var effortWord: String? {
@@ -33,20 +32,8 @@ package struct PromptRenderer {
             get { lock.lock(); defer { lock.unlock() }; return value }
             set { lock.lock(); value = newValue; lock.unlock() }
         }
-        var cardPlacement: CardPlacement {
-            get { lock.lock(); defer { lock.unlock() }; return placement }
-            set { lock.lock(); placement = newValue; lock.unlock() }
-        }
     }
 
-    /// Where the task card goes: its own final `user` message, or appended to the last message when the model's
-    /// template cannot render a `user` message after a tool result.
-    package enum CardPlacement: Equatable { case ownMessage, appendedToLast }
-
-    /// What `probe()` settled on. `.ownMessage` before it runs, and on the legacy and ChatML paths.
-    package var cardPlacement: CardPlacement { probed.cardPlacement }
-
-    private static let probeCardText = "[Task card probe]"
     private static let probeToolText = "probe-tool-result-7f3a"
 
     /// `template` is `llama_model_chat_template(model, nil)`. `bosToken` and `eosToken` are the vocab's token texts.
@@ -117,39 +104,37 @@ package struct PromptRenderer {
         let works = renderJinja(turn, tools: [sample], thinking: true, addGenerationPrompt: true) != nil
         let format = works ? detectedFormat : .generic
         probed.format = format
-        if works {
-            let withCard = turn + [WireMessage(role: "user", content: Self.probeCardText)]
-            let rendered = renderJinja(withCard, tools: [sample], thinking: true, addGenerationPrompt: true)
-            let tail = rendered.flatMap { text in text.range(of: Self.probeToolText).map { text[$0.upperBound...] } }
-            probed.cardPlacement = tail?.contains(Self.probeCardText) == true ? .ownMessage : .appendedToLast
-        }
         return (false, format, opens)
     }
 
-    /// The prompt with the task card last. `card == nil` renders exactly as `render(_:tools:thinking:)`.
+    /// The prompt with the task card at the end of the newest `tool` or `user` message, so the template's last-query index
+    /// stays on the real turn and the prefix before the card stays stable. It becomes its own final `user` message only
+    /// when no such message exists, and never goes inside an assistant message (after Continue on a loop-guard pause the
+    /// last message is the model's own partial reply). `card == nil` renders exactly as `render(_:tools:thinking:)`.
     /// `cardSuffix` runs from the last occurrence of the card's first line to the end of the prompt (the card, its
     /// end-of-turn and the generation prompt), nil without a card. The card never carries images.
-    package func render(_ messages: [WireMessage], tools: [ToolSpec]?, thinking: Bool, card: String?)
-        -> (prompt: String, usedFallback: Bool, cardSuffix: String?) {
+    package func render(_ messages: [WireMessage], tools: [ToolSpec]?, thinking: Bool, preserveThinking: Bool = false,
+                        card: String?) -> (prompt: String, usedFallback: Bool, cardSuffix: String?) {
         guard let card else {
-            let (prompt, usedFallback) = render(messages, tools: tools, thinking: thinking)
+            let (prompt, usedFallback) = render(messages, tools: tools, thinking: thinking, preserveThinking: preserveThinking)
             return (prompt, usedFallback, nil)
         }
         var sent = messages
-        if cardPlacement == .appendedToLast, !sent.isEmpty {
-            sent[sent.count - 1].content += "\n\n" + card
+        if let at = sent.lastIndex(where: { $0.role == "tool" || $0.role == "user" }) {
+            sent[at].content += "\n\n" + card
         } else {
             sent.append(WireMessage(role: "user", content: card))
         }
-        let (prompt, usedFallback) = render(sent, tools: tools, thinking: thinking)
+        let (prompt, usedFallback) = render(sent, tools: tools, thinking: thinking, preserveThinking: preserveThinking)
         let firstLine = card.split(separator: "\n", omittingEmptySubsequences: false).first.map(String.init) ?? card
         let suffix = prompt.range(of: firstLine, options: .backwards).map { String(prompt[$0.lowerBound...]) }
         return (prompt, usedFallback, suffix)
     }
 
-    package func render(_ messages: [WireMessage], tools: [ToolSpec]? = nil, thinking: Bool)
+    package func render(_ messages: [WireMessage], tools: [ToolSpec]? = nil, thinking: Bool, preserveThinking: Bool = false)
         -> (prompt: String, usedFallback: Bool) {
-        if let rendered = renderJinja(messages, tools: tools, thinking: thinking, addGenerationPrompt: true) {
+        if let rendered = renderJinja(messages, tools: tools, thinking: thinking, preserveThinking: preserveThinking,
+                                      addGenerationPrompt: true) {
             return (rendered, false)
         }
         // The legacy path: tools go into the system message as text, and the model's `<think>` block is closed by hand.
@@ -169,8 +154,23 @@ package struct PromptRenderer {
     }
 
     /// The prompt from the Jinja template, nil when there is none, it does not parse or rendering throws.
-    package func renderJinja(_ messages: [WireMessage], tools: [ToolSpec]?, thinking: Bool, addGenerationPrompt: Bool,
-                             effortWord: String? = nil) -> String? {
+    package func renderJinja(_ messages: [WireMessage], tools: [ToolSpec]?, thinking: Bool, preserveThinking: Bool = false,
+                             addGenerationPrompt: Bool, effortWord: String? = nil) -> String? {
+        if let rendered = renderJinjaOnce(messages, tools: tools, thinking: thinking, preserveThinking: preserveThinking,
+                                          addGenerationPrompt: addGenerationPrompt, effortWord: effortWord) {
+            return rendered
+        }
+        // A template that rejects `reasoning_content` or `preserve_thinking` renders once more without both, so it never
+        // falls to the legacy or ChatML path because of them.
+        guard preserveThinking || messages.contains(where: { !($0.reasoningContent ?? "").isEmpty }) else { return nil }
+        var bare = messages
+        for i in bare.indices { bare[i].reasoningContent = nil }
+        return renderJinjaOnce(bare, tools: tools, thinking: thinking, preserveThinking: false,
+                               addGenerationPrompt: addGenerationPrompt, effortWord: effortWord)
+    }
+
+    private func renderJinjaOnce(_ messages: [WireMessage], tools: [ToolSpec]?, thinking: Bool, preserveThinking: Bool,
+                                 addGenerationPrompt: Bool, effortWord: String?) -> String? {
         guard let parsed else { return nil }
         // A template with no tool syntax of its own gets the tools as text instead.
         let own = toolFormat != .generic
@@ -185,6 +185,7 @@ package struct PromptRenderer {
         ]
         // The user's thinking switch for a template that takes an effort level (Inkling 2): off is the template's own word
         // ("none", or "off" when the template lists it). On leaves the variable undefined, so the template uses its default.
+        if preserveThinking { context["preserve_thinking"] = .boolean(true) }
         if !thinking, let word = effortWord ?? probed.effortWord ?? effortWhenOff { context["reasoning_effort"] = .string(word) }
         if let strftimeNow {
             context["strftime_now"] = .function { args, _, _ in
@@ -195,13 +196,14 @@ package struct PromptRenderer {
         return try? parsed.render(context)
     }
 
-    /// The prompt text that a card render shares with the same render without the card: everything before the card turn
-    /// begins (the turn opener included, as the next step puts an assistant turn there). It is a prefix of the next
+    /// The prompt text that a card render shares with the same render without the card: everything before the card, inside
+    /// the newest tool or user message (the next step's prompt keeps it as a prefix). It is a prefix of the next
     /// step's prompt, so a checkpoint may sit at its end. nil when the two renders share nothing usable, meaning
     /// "no checkpoint position". Costs one extra render per call.
-    package func stablePrefix(_ messages: [WireMessage], tools: [ToolSpec]?, thinking: Bool, card: String) -> String? {
-        let with = render(messages, tools: tools, thinking: thinking, card: card)
-        let without = render(messages, tools: tools, thinking: thinking)
+    package func stablePrefix(_ messages: [WireMessage], tools: [ToolSpec]?, thinking: Bool, preserveThinking: Bool = false,
+                              card: String) -> String? {
+        let with = render(messages, tools: tools, thinking: thinking, preserveThinking: preserveThinking, card: card)
+        let without = render(messages, tools: tools, thinking: thinking, preserveThinking: preserveThinking)
         guard !with.usedFallback, !without.usedFallback else { return nil }
         let common = String(zip(with.prompt, without.prompt).prefix { $0 == $1 }.map(\.0))
         return common.isEmpty || common.count >= with.prompt.count ? nil : common
@@ -209,14 +211,39 @@ package struct PromptRenderer {
 
     // MARK: - Image markers
 
+    /// The moments of a message's videos that have a frame to send, in order.
+    package static func moments(of message: WireMessage) -> [WireMoment] {
+        (message.clips ?? []).flatMap { $0 }.filter { !$0.paths.isEmpty }
+    }
+
+    /// The time written before a moment, one decimal as Qwen3-VL writes it.
+    package static func timeText(_ seconds: Double) -> String {
+        String(format: "<%.1f seconds>", seconds.isFinite ? max(0, seconds) : 0)
+    }
+
     /// The messages with one `marker + "\n"` per image path at the start of each message's content, so the template
     /// renders them as part of the text; the markers are where the image chunks go.
     /// When any message has images, a literal marker already in a message's content or tool-call arguments (a web page, a
     /// file, pasted text) gets a zero-width space after its first character, so the tokenizer sees only the real markers.
-    package static func insertingMarkers(_ messages: [WireMessage], marker: String) -> [WireMessage] {
-        guard messages.contains(where: { !($0.imagePaths ?? []).isEmpty }) else { return messages }
-        let neutral = String(marker.prefix(1)) + "\u{200B}" + String(marker.dropFirst())
-        func neutralised(_ text: String) -> String { text.replacingOccurrences(of: marker, with: neutral) }
+    /// `clipFrames` says how many markers a video moment gets: 2 where the engine merges a moment's two frames into one
+    /// chunk, 1 where it sends the first frame as a picture, nil where the engine does not take videos (clips are then
+    /// left out, as they have always been). Each moment is its time, `<3.5 seconds>`, directly followed by its markers; a
+    /// message's markers are its pictures first, then its clips in order, then its text. The time text between two moments
+    /// is what keeps the engine from merging the second frame of one with the first of the next.
+    /// `momentMarker`, when given, is the one marker a moment gets whatever `clipFrames` says (a model whose processor takes
+    /// the two frames as a video, like Qwen on MLX); it is made harmless in typed text like the picture marker.
+    package static func insertingMarkers(_ messages: [WireMessage], marker: String,
+                                         alsoNeutralising extra: [String] = [], clipFrames: Int? = nil,
+                                         momentMarker: String? = nil) -> [WireMessage] {
+        guard messages.contains(where: { !($0.imagePaths ?? []).isEmpty || (clipFrames != nil && !Self.moments(of: $0).isEmpty) }) else { return messages }
+        // Text a user typed that looks like a picture marker (or, with `extra`, a piece of one) gets a zero-width space
+        // after its first character, so it is plain text to the tokenizer and cannot shift which picture goes where.
+        let guarded = ([marker] + extra + (momentMarker.map { [$0] } ?? [])).filter { !$0.isEmpty }
+        func neutralised(_ text: String) -> String {
+            guarded.reduce(text) { result, piece in
+                result.replacingOccurrences(of: piece, with: String(piece.prefix(1)) + "\u{200B}" + String(piece.dropFirst()))
+            }
+        }
         func neutralised(_ value: JSONValue) -> JSONValue {
             switch value {
             case .string(let text): .string(neutralised(text))
@@ -228,14 +255,28 @@ package struct PromptRenderer {
         return messages.map { original in
             var message = original
             message.content = neutralised(message.content)
+            message.reasoningContent = message.reasoningContent.map { neutralised($0) }
             message.toolCalls = message.toolCalls?.map { call in
                 var call = call
                 call.arguments = call.arguments.mapValues(neutralised)
                 return call
             }
-            guard let paths = message.imagePaths, !paths.isEmpty else { return message }
+            let paths = message.imagePaths ?? []
+            let clips = clipFrames == nil ? [] : (message.clips ?? [])
+            if paths.isEmpty && (clipFrames == nil || Self.moments(of: message).isEmpty) { return message }
             var marked = message
-            let block = String(repeating: marker + "\n", count: paths.count)
+            var block = String(repeating: marker + "\n", count: paths.count)
+            if let frames = clipFrames {
+                for clip in clips {
+                    let usable = clip.filter { !$0.paths.isEmpty }
+                    if usable.isEmpty { continue }
+                    for moment in usable {
+                        block += timeText(moment.seconds)
+                        + (momentMarker ?? String(repeating: marker, count: max(1, min(frames, 2))))
+                    }
+                    block += "\n"
+                }
+            }
             if message.role == "tool" {
                 // A tool result opens with its untrusted-content wrapper line; the image comes after it.
                 if let end = message.content.firstIndex(of: "\n") {
@@ -269,6 +310,7 @@ package struct PromptRenderer {
                 ] as OrderedDictionary<String, Value>)
             })
         }
+        if let reasoning = message.reasoningContent, !reasoning.isEmpty { object[.string("reasoning_content")] = .string(reasoning) }
         if let id = message.toolCallID { object[.string("tool_call_id")] = .string(id) }
         if let name = message.name { object[.string("name")] = .string(name) }
         return .object(object)
@@ -329,11 +371,14 @@ package struct PromptRenderer {
             case "tool":
                 return WireMessage(role: "user", content: "<tool_response>\n\(message.content)\n</tool_response>")
             case "assistant":
-                guard let calls = message.toolCalls, !calls.isEmpty else { return WireMessage(role: "assistant", content: message.content) }
+                guard let calls = message.toolCalls, !calls.isEmpty else {
+                    return WireMessage(role: "assistant", content: message.content, reasoningContent: message.reasoningContent)
+                }
                 let text = calls.map { call in
                     "<tool_call>\n{\"name\": \(json(.string(call.name))), \"arguments\": \(json(.object(call.arguments)))}\n</tool_call>"
                 }.joined(separator: "\n")
-                return WireMessage(role: "assistant", content: message.content.isEmpty ? text : message.content + "\n" + text)
+                return WireMessage(role: "assistant", content: message.content.isEmpty ? text : message.content + "\n" + text,
+                                   reasoningContent: message.reasoningContent)
             default:
                 return message
             }

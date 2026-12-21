@@ -103,24 +103,25 @@ private func callText() -> String {
 
     @Test func defaultLimitIs50() async throws {
         let r = try await rig(calls: 60, thenAnswer: false, tool: GateTool(holdAt: 0))
+        defer { await r.finish() }
         await r.f.send("loop")
         #expect(r.generates == 50)
         #expect(r.notices.last == notice50)
         #expect(ToolTurn.stepCapNotice(50) == notice50)
-        await r.finish()
     }
 
     @Test func noLimitNeverShowsNotice() async throws {
         let r = try await rig(calls: 60, thenAnswer: true, tool: GateTool(holdAt: 0), limit: 0)
+        defer { await r.finish() }
         await r.f.send("loop")
         #expect(r.generates == 61)
         #expect(!r.notices.contains { $0.hasPrefix("Stopped after") })
-        await r.finish()
     }
 
     @Test func limitChangeAppliesNextStep() async throws {
         let gate = GateTool(holdAt: 3)
         let r = try await rig(calls: 60, thenAnswer: false, tool: gate)
+        defer { await r.finish() }
         r.session.send("loop")
         #expect(await waitUntil { gate.calls == 3 })
         r.f.app.updatePermissions { $0.maxToolSteps = 5 }
@@ -128,6 +129,5 @@ private func callText() -> String {
         #expect(await waitUntil { !r.session.isGenerating })
         #expect(r.generates == 5)
         #expect(r.notices.last == "Stopped after 5 tool steps. Send a message to let it continue.")
-        await r.finish()
     }
 }

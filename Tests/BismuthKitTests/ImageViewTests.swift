@@ -10,8 +10,12 @@ import Testing
 @Suite(.serialized) struct ImageViewTests {
     private func png() -> Data { ComposerImageTests.png(width: 400, height: 300) }
 
-    private func ready(_ f: AppFixture) async throws -> ChatSession {
+    private func ready(_ f: AppFixture, context: Int? = nil) async throws -> ChatSession {
         await f.app.refreshModels()
+        if let context {
+            let small = try f.model(AppFixture.small)
+            f.app.setByHand(small) { $0.contextLength = context }
+        }
         await f.app.select(model: try f.model(AppFixture.small))
         let session = try #require(f.app.current)
         session.ui.composer.host = session
@@ -71,9 +75,11 @@ import Testing
         }
     }
 
-    @Test func onlyTheTwoNewestImageMessagesAreSeen() async throws {
-        try await withFixture(script: ["tokens": ["ok"], "delayMs": 1, "canSeeImages": true]) { f in
-            let session = try await ready(f)
+    @Test func oldestPictureGoesAsTextPastHalfTheContext() async throws {
+        try await withFixture(script: ["tokens": ["ok"], "delayMs": 1, "canSeeImages": true,
+                                         "loadImageMinTokens": 1_500]) { f in
+            // The projector's minimum makes each picture cost 1,500: two fit half of 8,192, three do not.
+            let session = try await ready(f, context: 8_192)
             var all: [ImageAttachment] = []
             for n in 0..<3 {
                 let image = try await attachment(f, session, name: "p\(n).png")
@@ -83,7 +89,7 @@ import Testing
             }
             var flags: [Bool?] = []
             for case .user(_, _, let images) in session.log.blocks { flags.append(images[0].sentAsImage) }
-            #expect(flags == [false, true, true], "the last send decides: the oldest message now goes as text")
+            #expect(flags == [false, true, true], "the last send decides: the oldest message now goes as text, as pictures outgrow half the context")
         }
     }
 
@@ -111,6 +117,32 @@ import Testing
             window.tick()
             for model in seeing { #expect(has(window, "model-can-see-\(model.id)"), "\(model.displayName) shows the eye") }
             for model in blind { #expect(!has(window, "model-can-see-\(model.id)"), "\(model.displayName) shows none") }
+        }
+    }
+
+    @Test func eyeMarkOnASightedMLXFolder() async throws {
+        try await withFixture { f in
+            try MLXFolderWriter.writeSighted(to: f.modelsDirectory.appendingPathComponent("Eyes-MLX", isDirectory: true))
+            await f.app.refreshModels()
+            let eyes = try f.model("Eyes-MLX")
+            #expect(eyes.projectorURL == nil && eyes.canSee)
+            let window = try TestWindow(size: Size(width: Pixels(500), height: Pixels(500))) { VStack { ModelPickerView(app: f.app) } }
+            window.tick()
+            window.tick()
+            #expect(has(window, "model-can-see-\(eyes.id)"))
+            #expect(!has(window, "model-can-see-\(try f.model(AppFixture.small).id)"))
+        }
+    }
+
+    @Test func aSightedMLXModelIsSuggestedInTheNotice() async throws {
+        try await withFixture(mlxEngine: true) { f in
+            try MLXFolderWriter.writeSighted(to: f.modelsDirectory.appendingPathComponent("Eyes-MLX", isDirectory: true))
+            let session = try await ready(f)
+            let eyes = try f.model("Eyes-MLX")
+            #expect(f.app.currentModelCanSee == false)
+            #expect(eyes.projectorURL == nil && eyes.canSee)
+            #expect(f.app.imageNotice()?.hasSuffix("Switch to Eyes-MLX to show it the image.") == true)
+            _ = session
         }
     }
 
@@ -223,7 +255,10 @@ import Testing
             let again = try window.element(identifier: "get-image-support")
             #expect(again.isEnabled, "the button is active again")
             try window.click(again)
-            _ = await waitUntil { f.app.models.first { $0.id == model.id }?.projectorURL != nil }
+            // The model list is refreshed a moment before the download state is cleared.
+            _ = await waitUntil {
+                f.app.models.first { $0.id == model.id }?.projectorURL != nil && f.app.projectorStates[model.id] == nil
+            }
             #expect(f.app.models.first { $0.id == model.id }?.projectorURL != nil)
             #expect(f.app.projectorStates[model.id] == nil)
             #expect(attempts.next() == 3)

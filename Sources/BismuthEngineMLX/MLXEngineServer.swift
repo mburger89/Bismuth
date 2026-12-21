@@ -56,11 +56,17 @@ actor MLXEngineState: EngineBackend {
             cancels.finish(p.requestID)
             return .failure(JSONRPCError(code: -32001, message: "no model loaded"))
         }
+        // The MLX engine has no checkpoints: a read of the next prompt returns at once and touches nothing.
+        if p.prefillOnly == true {
+            cancels.finish(p.requestID)
+            return .success(EngineReply.encode(GenerateResult(stopReason: .maxTokens, promptTokens: 0, generatedTokens: 0,
+                                                              timeToFirstTokenMs: 0, tokensPerSecond: 0, promptTokensPerSecond: 0)))
+        }
         guard running == nil else {
             cancels.finish(p.requestID)
             return .failure(JSONRPCError(code: -32002, message: "a generation is already running"))
         }
-        if let message = EngineReply.imageError(for: p.messages, canSeeImages: false) {
+        if let message = EngineReply.imageError(for: p.messages, canSeeImages: loaded.canSeeImages) {
             cancels.finish(p.requestID)
             return .failure(JSONRPCError(code: -32003, message: message))
         }
@@ -69,7 +75,10 @@ actor MLXEngineState: EngineBackend {
             running = nil
             cancels.finish(p.requestID)
         }
-        let rendered = loaded.renderer.render(p.messages, tools: p.tools, thinking: p.thinking, card: p.taskCard)
+        // Markers go in only when there are pictures or clips; a text-only request keeps its text exactly.
+        let media = loaded.mediaPlan(p.messages)
+        let rendered = loaded.renderer.render(media.messages, tools: p.tools, thinking: p.thinking,
+                                          preserveThinking: p.preserveThinking == true, card: p.taskCard)
         let (sink, forwarder) = TokenForwarder.start(requestID: p.requestID, connection: connection)
         let cancels = cancels
         let id = p.requestID
@@ -78,7 +87,7 @@ actor MLXEngineState: EngineBackend {
         let inkling = loaded.toolFormat == .inklingJSON
         let work = Task.detached {
             try await MLXGeneration.generate(
-                loaded, prompt: prompt, sampling: sampling, inkling: inkling,
+                loaded, prompt: prompt, inputs: media.inputs, sampling: sampling, inkling: inkling,
                 isCancelled: { cancels.isCancelled(id) }, emit: { sink.yield($0) })
         }
         tasks.set(id, work)
@@ -90,7 +99,8 @@ actor MLXEngineState: EngineBackend {
         switch outcome {
         case .success(let result): return .success(EngineReply.encode(result))
         case .failure(let error):
-            EngineReply.diagnostic("generate failed: \(error)", prefix: Self.prefix)
+            // A picture's file name is the user's; keep it out of stderr.
+            EngineReply.diagnostic(error is MLXPictureError ? "a picture or video frame couldn't be read" : "generate failed: \(error)", prefix: Self.prefix)
             return .failure(JSONRPCError(code: -32003, message: "\(error)"))
         }
     }
@@ -107,8 +117,12 @@ actor MLXEngineState: EngineBackend {
             EngineReply.diagnostic("loaded in \(Int(ms)) ms, context \(model.contextLength), template fallback \(probe.usedFallback)", prefix: Self.prefix)
             return .success(EngineReply.encode(LoadResult(loadMilliseconds: ms, contextLength: model.contextLength,
                                                           chatTemplateFallback: probe.usedFallback,
-                                                          toolFormat: probe.toolFormat.appFormat, canSeeImages: false,
-                                                          opensThinking: probe.opensThinking)))
+                                                          toolFormat: probe.toolFormat.appFormat, canSeeImages: model.canSeeImages,
+                                                          opensThinking: probe.opensThinking,
+                                                          imageMinTokens: model.imageMinTokens,
+                                                          imageTokenPixels: model.imageTokenPixels,
+                                                          imageMaxTokens: model.imageMaxTokens,
+                                                          mergesVideoFrames: model.canSeeImages ? model.vision?.mergesVideoFrames : nil)))
         } catch {
             EngineReply.diagnostic("load failed: \(error)", prefix: Self.prefix)
             return .failure(JSONRPCError(code: -32000, message: "\(error)"))

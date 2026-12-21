@@ -74,7 +74,7 @@ struct LiveServeTests {
             }
             var settings = app.modelSettings(for: model)
             settings.contextLength = LiveServeTests.context
-            app.updateSettings(settings, for: model)
+            app.updateByHand(settings, for: model)
             // A model that does not fit at this context is not loaded; the server would refuse it anyway.
             let row = app.row(for: model)
             print("LIVE_SERVE model \(model.displayName) fit badge at \(LiveServeTests.context) context: \(String(describing: row.badge)) \(row.disabledReason ?? "")")

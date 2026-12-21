@@ -84,6 +84,7 @@ extension ProcessSuites {
         @Test func lookupThenCall() async throws {
             let r = try await rig(replies: [[callText("find_tools", ["query": "add two numbers"])],
                                             [callText("add", ["a": 1, "b": 2])], ["three"]])
+            defer { await r.finish() }
             await r.f.send("go")
             #expect(r.records.map(\.status) == [.done, .done])
             let found = try #require(r.records[0].result)
@@ -95,11 +96,11 @@ extension ProcessSuites {
                 #expect(params.tools?.map(\.name) == ["run_shell", "find_tools", "task_update"])
             }
             #expect(r.sent.count == 3)
-            await r.finish()
         }
 
         @Test func unfoundButRealNameRuns() async throws {
             let r = try await rig(safe: [], replies: [[callText("tool_42", ["number": 1])], ["done"]])
+            defer { await r.finish() }
             r.session.send("go")
             #expect(await waitUntil { r.records.first?.status == .awaitingApproval })
             r.session.approve(r.toolIDs[0], always: false)
@@ -110,36 +111,36 @@ extension ProcessSuites {
             let first = try #require(r.sent.first)
             #expect(first.grammarToolNames?.count == 100 && first.grammarToolNames?.contains("tool_42") == true)
             #expect(first.tools?.count == 3)
-            await r.finish()
         }
 
         @Test func unknownNameSuggests() async throws {
             let r = try await rig(replies: [[callText("search_issue", [:])], ["done"]])
+            defer { await r.finish() }
             await r.f.send("go")
             let result = try #require(r.records.first?.result)
             #expect(r.records.first?.status == .failed)
             #expect(result.hasPrefix(ChatLog.noSuchToolPrefix + "search_issue. Closest matches: search_issues"), "\(result)")
             #expect(result.hasSuffix("."))
-            await r.finish()
         }
 
         @Test func noMatchLine() async throws {
             let r = try await rig(replies: [[callText("find_tools", ["query": "zzzz qqqq"])], ["done"]])
+            defer { await r.finish() }
             await r.f.send("go")
             #expect(r.records.first?.result == "No tools matched \"zzzz qqqq\". Servers: fake.")
             #expect(r.records.first?.status == .done)
-            await r.finish()
         }
 
         @Test func missingQueryFails() async throws {
             let r = try await rig(replies: [[callText("find_tools", [:])], ["done"]])
+            defer { await r.finish() }
             await r.f.send("go")
             #expect(r.records.first?.status == .failed)
-            await r.finish()
         }
 
         @Test func modeHeldForRun() async throws {
             let r = try await rig(replies: [[callText("find_tools", ["query": "issue"])], ["done"], ["again"]], delayMs: 40)
+            defer { await r.finish() }
             r.session.send("go")
             #expect(await waitUntil { r.records.count == 1 })
             // A second server comes on mid-run.
@@ -159,40 +160,40 @@ extension ProcessSuites {
             let last = try #require(r.sent.last)
             #expect(last.grammarToolNames?.count == 103)
             #expect(last.messages.first?.content.contains("- extra:") == true)
-            await r.finish()
         }
 
         @Test func smallSetStaysDirect() async throws {
             let r = try await rig(tools: 3, replies: [["hi"]])
+            defer { await r.finish() }
             await r.f.send("go")
             let params = try #require(r.sent.first)
             #expect(params.tools?.map(\.name) == ["run_shell", "echo", "add", "picture", "task_update"])
             #expect(params.grammarToolNames == nil)
             #expect(params.messages.first?.role != "system")
-            await r.finish()
         }
 
         @Test func alwaysLookUpForcesLookupForASmallSet() async throws {
             let r = try await rig(tools: 3, replies: [["hi"]], alwaysLookUp: true)
+            defer { await r.finish() }
             await r.f.send("go")
             let params = try #require(r.sent.first)
             #expect(params.tools?.map(\.name) == ["run_shell", "find_tools", "task_update"])
             #expect(params.messages.first?.content.contains("- fake: ") == true)
-            await r.finish()
         }
 
         @Test func catalogueInSystemPrompt() async throws {
             let r = try await rig(replies: [["hi"]])
+            defer { await r.finish() }
             await r.f.send("go")
             let system = try #require(r.sent.first?.messages.first)
             #expect(system.role == "system")
             #expect(system.content.contains(MCPCatalogue.header))
             #expect(system.content.contains("- fake: A fake server for tests. (100 tools)"), "\(system.content)")
-            await r.finish()
         }
 
         @Test func toolsInUseOnCard() async throws {
             let r = try await rig(replies: [["hi"], ["ok"]])
+            defer { await r.finish() }
             let add = ToolBlockRecord(call: ToolCall(id: "c1", name: "add", arguments: [:]), status: .done, result: "3",
                                       origin: ToolOrigin(server: "fake", tool: "add", outsideContent: true, unsandboxed: true))
             r.session.log = ChatLog(blocks: [.user(id: "u1", text: "start"), .tool(id: "k2", record: add)])
@@ -204,30 +205,30 @@ extension ProcessSuites {
             #expect(summary.content.contains("Tools in use: add"))
             // The live card does not repeat what the summary already carries.
             #expect(r.sent.first?.taskCard?.contains("Tools in use") != true)
-            await r.finish()
         }
 
         @Test func liveCardNamesFoundTools() async throws {
             let r = try await rig(replies: [[callText("find_tools", ["query": "add two numbers"])], ["done"]])
+            defer { await r.finish() }
             await r.f.send("go")
             let sent = r.sent
             #expect(sent[0].taskCard?.contains("Tools in use") != true)
             #expect(sent[1].taskCard?.contains("Tools in use: add") == true)
-            await r.finish()
         }
 
         @Test func lookupDoesNotRunWhatWasNotOffered() async throws {
             let look = VisionOnlyTool()
             let r = try await rig(replies: [[callText("web_look", [:])], ["done"]], extraTools: [look])
+            defer { await r.finish() }
             await r.f.send("go")
             #expect(look.calls == 0)
             #expect(r.records.first?.status == .failed)
             #expect(r.records.first?.result?.hasPrefix(ChatLog.noSuchToolPrefix + "web_look") == true)
-            await r.finish()
         }
 
         @Test func catalogueCountsAsFixedTokensAndFingerprint() async throws {
             let r = try await rig(replies: [["hi"]])
+            defer { await r.finish() }
             let session = r.session
             let app = r.f.app
             let permissions = await r.f.permissions.settings
@@ -248,12 +249,12 @@ extension ProcessSuites {
             #expect(after.tokens > before.tokens)
             #expect(after.fingerprint != before.fingerprint)
             session.currentOffer = nil
-            await r.finish()
         }
 
         /// A tool switched off mid-run is gone from the next step, though the run holds its specs.
         @Test func toolSwitchedOffMidRunLeavesTheNextStep() async throws {
             let r = try await rig(tools: 3, safe: [], replies: [[callText("echo", ["text": "x"])], ["done"]])
+            defer { await r.finish() }
             r.session.send("go")
             #expect(await waitUntil { r.records.first?.status == .awaitingApproval })
             var settings = r.f.app.mcp.currentSettings
@@ -266,13 +267,13 @@ extension ProcessSuites {
             #expect(sent.first?.tools?.map(\.name) == ["run_shell", "echo", "add", "picture", "task_update"])
             #expect(sent.last?.tools?.map(\.name) == ["run_shell", "echo", "picture", "task_update"])
             #expect(r.session.currentOffer?.mcpNames.contains("add") != true)
-            await r.finish()
         }
 
         /// The shortcut check for 500 tools with about 2 MB of schemas, once the registry's spec sizes are known. Gated on
         /// BISMUTH_PERF=1 like the other timing tests.
         @Test(.enabled(if: ProcessInfo.processInfo.environment["BISMUTH_PERF"] == "1")) func offerForABigListIsCheap() async throws {
             let r = try await rig(tools: 500, replies: [["hi"]], fakeArguments: ["--schema-bytes", "4000"])
+            defer { await r.finish() }
             let app = r.f.app, session = r.session
             let permissions = await r.f.permissions.settings
             let specs = app.tools.specs.filter { $0.group == .mcp }
@@ -297,7 +298,6 @@ extension ProcessSuites {
             print("PERF mcp.offer 500 tools ~2 MB: shortcut check median \(check) (encoding every spec: \(encode)); "
                   + "whole offer with the find_tools index median \(offer)")
             #expect(check <= .milliseconds(2), "the shortcut check took \(check)")
-            await r.finish()
         }
     }
 }

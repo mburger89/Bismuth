@@ -28,6 +28,18 @@ public struct SnapshotStore: Sendable {
         folder(chatID).appendingPathComponent((file as NSString).lastPathComponent)
     }
 
+    /// Removes the named files and the scaled copies made next to them (`<file>.model*`). Missing files are fine.
+    public func delete(files: some Sequence<String>, chatID: UUID) {
+        let fm = FileManager.default
+        let folder = folder(chatID)
+        let names = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+        for file in files {
+            let name = (file as NSString).lastPathComponent
+            try? fm.removeItem(at: folder.appendingPathComponent(name))
+            for copy in names where copy.hasPrefix(name + ".model") { try? fm.removeItem(at: folder.appendingPathComponent(copy)) }
+        }
+    }
+
     /// Removes the chat's whole folder.
     public func deleteAll(chatID: UUID) {
         try? FileManager.default.removeItem(at: folder(chatID))

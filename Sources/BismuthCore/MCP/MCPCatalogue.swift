@@ -74,8 +74,8 @@ extension MCPToolsInUse {
             guard case .tool(let id, let record) = block, include(id), record.status == .done || record.status == .failed else { continue }
             if record.origin != nil {
                 order.append(record.call.name)
-            } else if record.call.name == findTools, record.status == .done, let result = record.result,
-                      !result.hasPrefix("No tools matched") {
+            } else if record.call.name == findTools, record.status == .done, let stored = record.result,
+                      case let result = ContextMarks.withoutNote(stored), !result.hasPrefix("No tools matched") {
                 for line in result.split(separator: "\n") where !line.hasPrefix(" ") {
                     if let token = line.split(separator: " ", maxSplits: 1).first { order.append(String(token)) }
                 }

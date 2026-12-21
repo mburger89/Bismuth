@@ -10,6 +10,10 @@ server for other apps, and a terminal client.
 
 Models in LM Studio, Ollama, Hermes and the Hugging Face cache are found by themselves. To use a model somewhere else, choose Add model… at the bottom of the model picker (or Add… in Settings › Models) and pick GGUF files, an MLX model folder, or a folder of models. Bismuth only remembers where they are; it never copies, moves or deletes them.
 
+**Pictures and MLX models.** These MLX model families can see pictures: Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5 and Qwen3.8 (with the mixture-of-experts versions of Qwen3.5 and Qwen3.8) and Gemma 3. Gemma 4 and the Qwen3-VL mixture-of-experts model are not on the list: its MLX library code reads a prompt with a picture in one pass and works out scores for every position, which can run the helper out of memory on a long chat, so Gemma 4 folders run as text-only models, and so do Qwen3-VL mixture-of-experts folders (the same library behaviour). GGUF versions of Gemma 4 can see pictures only where the picture code of the llama.cpp engine supports it today; that has not been tried on real files here. Bismuth decides from the model's files, so a conversion that kept the settings but dropped the picture weights counts as text-only. Only Qwen3.5 (4B and 2B, 4-bit) has been tried on real model files. The others were checked with the picture code of the MLX library but not with a model, so treat them as untested. Mistral 3, Pixtral, PaliGemma and Idefics3 stay text-only in MLX. A Qwen picture costs about 1,030 to 1,280 tokens, and the MLX helper has no prompt cache, so every picture in the chat is read again on every reply: pictures eat context and slow each reply down. Chats with pictures that are switched to a model that cannot see send the text read from the pictures instead.
+
+**Videos.** Drop, paste or pick a video the way you would a picture. Any file macOS can open works: mp4, m4v, mov, qt, 3gp, avi, mpg and mpeg. Bismuth pulls frames from the file itself, so nothing is installed and the file is read where it is, never copied, changed or uploaded. The model sees frames with their times, not the sound: it can tell you what happens when, but not what is said. How many frames go depends on the context length: they may use up to a quarter of it, which is about 8 frames in a short context and 17 or more in a long one, picked at the scene changes first and then spread over the rest. A model that can see can also look closer at one part of a video with the `watch_video` tool, which gives it up to 16 more frames for a start and end time you or the model choose; the original file has to be where it was. On Qwen vision models two neighbouring frames cost about as much as one picture, so a video is cheaper than the same frames as pictures. On MLX, when a picture comes after a video in the same request, each moment goes as one frame instead of two (same cost, less detail). A model that cannot see gets a short text line instead. Not working yet: sound, WebM and MKV files, and videos sent from the phone app (the phone shows a chat with a video as a chat with a picture).
+
 ## For developers
 
 A native macOS chat app for local LLMs, built on MetalUI. Models run in a separate `bismuth-engine` process
@@ -44,6 +48,8 @@ Requires macOS 14, Swift 6.1 and a sibling checkout of MetalUI at `../MetalUI`.
     swift build
     swift test
     swiftlint lint --strict
+
+A few tests have time limits and can miss them when every test starts at once. With Swift 6.4, `swift test --experimental-maximum-parallelization-width 12` runs at most 12 at a time.
 
 ## Layout
 

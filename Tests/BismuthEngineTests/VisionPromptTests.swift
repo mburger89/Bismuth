@@ -74,6 +74,24 @@ import Testing
         #expect(Self.count(of: literal, in: prompt) == 1)
     }
 
+    @Test func literalMarkersInReasoningAreNeutralised() throws {
+        let literal = Self.marker
+        let messages = [
+            WireMessage(role: "user", content: "look", imagePaths: ["/tmp/a.png"]),
+            WireMessage(role: "assistant", content: "ok", reasoningContent: "the page says \(literal) twice \(literal)"),
+            WireMessage(role: "user", content: "and now?"),
+        ]
+        let marked = PromptBuilder.insertingMarkers(messages, marker: literal)
+        #expect(marked[1].reasoningContent == "the page says <\u{200B}__media__> twice <\u{200B}__media__>")
+        let t = JinjaPromptTests.tokens["qwen3.6"]!
+        let builder = PromptBuilder(template: JinjaPromptTests.template("qwen3.6"), bosToken: t.bos, eosToken: t.eos)
+        // Preserve on, so the template renders the earlier turn's reasoning too.
+        let prompt = try #require(builder.renderJinja(marked, tools: nil, thinking: true, preserveThinking: true,
+                                                      addGenerationPrompt: true))
+        #expect(prompt.contains("the page says <\u{200B}__media__> twice"))
+        #expect(Self.count(of: literal, in: prompt) == 1)
+    }
+
     @Test func requestWithoutImagesKeepsLiteralMarkers() {
         let messages = [WireMessage(role: "user", content: "what is \(Self.marker)?")]
         #expect(PromptBuilder.insertingMarkers(messages, marker: Self.marker) == messages)

@@ -371,3 +371,16 @@ import Testing
         #expect(narrow.replacingOccurrences(of: "\n  ", with: " ").contains("needs approval [a]pprove once [A]lways [d]eny"))
     }
 }
+
+@Suite struct WatchVideoRenderTests {
+    @Test func aWatchedClipReadsAsATitleAndItsText() {
+        let call = ToolCall(id: "c", name: "watch_video", arguments: ["path": .string("/Users/a/demo.mp4"), "start": .number(60), "end": .number(90)])
+        let clip = VideoClip(seconds: 120, start: 60, end: 90, moments: [VideoMoment(seconds: 60, files: ["f.jpg"], startsScene: true)])
+        let record = ToolBlockRecord(call: call, status: .done, result: "Frames from 1:00 to 1:30 of \"demo.mp4\", 2:00.", clip: clip)
+        let renderer = BlockRenderer(width: 100, style: Style(color: false), showThinking: false)
+        let lines = renderer.render(RemoteBlock(block: .tool(id: "t", record: record)), stepNumber: 1)
+        #expect(lines.first?.hasPrefix("▸ watch_video") == true)
+        #expect(lines.first?.hasSuffix("done") == true)
+        #expect(lines.contains("  Frames from 1:00 to 1:30 of \"demo.mp4\", 2:00."))
+    }
+}

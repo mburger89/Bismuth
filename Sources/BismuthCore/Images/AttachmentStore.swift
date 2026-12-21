@@ -29,7 +29,39 @@ public struct AttachmentStore: Sendable {
     /// How many original images the chat's folder holds (scaled model copies are not counted).
     public func imageCount(chatID: UUID) -> Int {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory(chatID: chatID).path)) ?? []
-        return names.filter { !$0.contains(".model") && !$0.hasPrefix(Self.answerPrefix) }.count
+        return names.filter { !$0.contains(".model") && !$0.hasPrefix(Self.answerPrefix) && !$0.hasPrefix(Self.framePrefix) }.count
+    }
+
+    // MARK: Video frames
+
+    static let framePrefix = "frame-"
+
+    /// Writes one frame of a video as `frame-<uuid>.jpg` in the chat's folder and returns the file name. Frames are
+    /// attachment files like any other: they go with their attachment and with the chat.
+    public func saveFrame(_ jpeg: Data, chatID: UUID) throws -> String {
+        let dir = directory(chatID: chatID)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = "\(Self.framePrefix)\(UUID().uuidString).jpg"
+        try jpeg.write(to: dir.appendingPathComponent(file), options: .atomic)
+        return file
+    }
+
+    /// Removes an attachment's files: its own, every frame of its clip, and the scaled copies of each. Missing files are fine.
+    public func delete(_ attachment: ImageAttachment, chatID: UUID) {
+        delete(files: attachment.allFiles, chatID: chatID)
+    }
+
+    /// Removes the named files and the scaled copies of each. Missing files are fine.
+    public func delete(files: some Sequence<String>, chatID: UUID) {
+        let fm = FileManager.default
+        let dir = directory(chatID: chatID)
+        let names = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
+        for file in files {
+            try? fm.removeItem(at: dir.appendingPathComponent(file))
+            for copy in names where copy.hasPrefix(file + ".model") {
+                try? fm.removeItem(at: dir.appendingPathComponent(copy))
+            }
+        }
     }
 
     /// The chats that have a folder here.

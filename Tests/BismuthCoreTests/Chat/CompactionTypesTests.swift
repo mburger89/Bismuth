@@ -10,6 +10,16 @@ import Testing
         .tool(id: id, record: ToolBlockRecord(call: ToolCall(id: "call-\(id)", name: name, arguments: args), status: status))
     }
 
+    @Test func aRunningCallBehindAnEarlierUnfinishedOneIsWaiting() {
+        func block(_ id: String, _ status: ToolStatus, reply: Int?) -> ChatBlock {
+            .tool(id: id, record: ToolBlockRecord(call: ToolCall(id: id, name: "watch_video", arguments: [:]), status: status, reply: reply))
+        }
+        let blocks = [block("a", .awaitingApproval, reply: 1), block("b", .running, reply: 1), block("c", .running, reply: 1),
+                      block("d", .running, reply: 2), block("e", .done, reply: 3), block("f", .running, reply: 3),
+                      block("g", .running, reply: nil), block("h", .running, reply: nil)]
+        #expect(ToolSteps.waitingIDs(in: blocks) == ["b", "c"])
+    }
+
     private func roundTrip(_ record: ChatRecord) throws -> (ChatRecord, String) {
         let data = try ChatDates.encoder().encode(record)
         return (try ChatDates.decoder().decode(ChatRecord.self, from: data), String(decoding: data, as: UTF8.self))

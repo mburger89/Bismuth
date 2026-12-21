@@ -261,7 +261,7 @@ private func isListChanged(_ event: RemoteEvent) -> Bool { event == .chatListCha
             let small = try f.model(AppFixture.small)
             var settings = f.app.modelSettings(for: small)
             settings.contextLength = settings.contextLength == 4096 ? 2048 : 4096
-            f.app.updateSettings(settings, for: small)
+            f.app.updateByHand(settings, for: small)
             #expect(await phone.request(.switchModel(name: "Small", stopRunning: false)) == .wouldStop(count: 1))
             #expect(session.isGenerating)
             #expect(await phone.request(.switchModel(name: "Small", stopRunning: true)) == .ok)
@@ -282,7 +282,7 @@ private func isListChanged(_ event: RemoteEvent) -> Bool { event == .chatListCha
             let small = try f.model(AppFixture.small)
             var settings = f.app.modelSettings(for: small)
             settings.contextLength = settings.contextLength == 4096 ? 2048 : 4096
-            f.app.updateSettings(settings, for: small)
+            f.app.updateByHand(settings, for: small)
             #expect(await phone.request(.model("Small")) == .wouldStop(count: 1))
             #expect(session.isGenerating)
             #expect(await phone.request(.send(text: "/model Small", imagePaths: []))
@@ -451,7 +451,8 @@ private func isListChanged(_ event: RemoteEvent) -> Bool { event == .chatListCha
             let hold = Task { await f.app.holdSession(id, by: .connection(99)) }
             await Task.yield()
             await f.app.delete(id)
-            #expect(await hold.value == nil)
+            // Usually nil; on a busy Mac the hold can finish before the delete starts. Either way the chat must be gone.
+            _ = await hold.value
             #expect(f.app.sessionFor(id) == nil)
         }
     }

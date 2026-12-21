@@ -11,7 +11,7 @@ extension WebKitSuites {
     @MainActor @Suite(.serialized)
     struct HiddenBrowserTests {
         private let fast = WebKitSuites.fastReadiness
-        private func prepare() { WebKitSuites.prepare() }
+        private func prepare() async throws { try await WebKitSuites.prepare() }
         private func withBrowser(readiness: PageReadiness.Config? = nil, _ body: (HiddenBrowser, LocalPageServer) async throws -> Void) async throws {
             try await WebKitSuites.withBrowser(readiness: readiness ?? fast, body)
         }
@@ -28,7 +28,7 @@ extension WebKitSuites {
         /// This only proves the fix when run alone in a fresh process (other tests start WebKit first, which hides the
         /// crash): `swift test --filter clearDataOnNeverOpenedStoreIsSafe`.
         @Test func clearDataOnNeverOpenedStoreIsSafe() async throws {
-            prepare()
+            try await prepare()
             try await HiddenBrowser.clearData(dataStoreID: UUID())
         }
 
@@ -62,7 +62,7 @@ extension WebKitSuites {
             }
         }
 
-        @Test func neverQuietTimesOut() async throws {
+        @Test(.needsAwakeScreen) func neverQuietTimesOut() async throws {
             try await withBrowser(readiness: .init(quietWindow: .milliseconds(300), timeout: .seconds(2))) { browser, server in
                 let clock = ContinuousClock()
                 let start = clock.now
@@ -73,7 +73,7 @@ extension WebKitSuites {
             }
         }
 
-        @Test func timersAndAnimationFramesRunWhileHidden() async throws {
+        @Test(.needsAwakeScreen) func timersAndAnimationFramesRunWhileHidden() async throws {
             try await withBrowser(readiness: .init(quietWindow: .milliseconds(150), timeout: .seconds(10))) { browser, server in
                 _ = await browser.load(server.url("/timers.html"))
                 // The page counts for one second from its own start; wait for it to say it is done.
@@ -149,7 +149,7 @@ extension WebKitSuites {
         }
 
         @Test func releaseDropsView() async throws {
-            prepare()
+            try await prepare()
             let server = try await LocalPageServer()
             let id = UUID()
             let browser = HiddenBrowser(dataStoreID: id, readiness: fast)
@@ -164,7 +164,7 @@ extension WebKitSuites {
         }
 
         @Test func idleReleaseDropsViewAndNextCallRecreatesIt() async throws {
-            prepare()
+            try await prepare()
             let server = try await LocalPageServer()
             let id = UUID()
             let browser = HiddenBrowser(dataStoreID: id, readiness: fast, idleTimeout: .milliseconds(400))
@@ -181,7 +181,7 @@ extension WebKitSuites {
         }
 
         @Test func instanceCounterCounts() async throws {
-            prepare()
+            try await prepare()
             let server = try await LocalPageServer()
             let id = UUID()
             let browser = HiddenBrowser(dataStoreID: id, readiness: fast)
@@ -221,7 +221,7 @@ extension WebKitSuites {
         }
 
         @Test func releaseIsIdempotent() async throws {
-            prepare()
+            try await prepare()
             let server = try await LocalPageServer()
             let id = UUID()
             let browser = HiddenBrowser(dataStoreID: id, readiness: fast)

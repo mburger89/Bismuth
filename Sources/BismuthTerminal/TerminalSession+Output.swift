@@ -107,7 +107,11 @@ extension TerminalSession {
 
     /// A block as lines; tool blocks are numbered for `/show N`.
     func render(_ block: RemoteBlock) -> [String] {
-        if case .tool(let id, _) = block.block { return renderer.render(block, stepNumber: number(id)) }
+        if case .tool(let id, let record) = block.block {
+            noteTool(id, record)
+            let waiting = ToolSteps.waitingIDs(in: toolOrder.compactMap { key in toolRecords[key].map { .tool(id: key, record: $0) } })
+            return renderer.render(block, stepNumber: number(id), waiting: waiting.contains(id))
+        }
         return renderer.render(block, stepNumber: nil)
     }
 
@@ -129,7 +133,14 @@ extension TerminalSession {
         }
     }
 
+    /// Remembers a tool block's latest record, awaiting ones too (they print no header, but later calls wait for them).
+    func noteTool(_ id: String, _ record: ToolBlockRecord) {
+        if toolRecords[id] == nil { toolOrder.append(id) }
+        toolRecords[id] = record
+    }
+
     private func tool(_ block: RemoteBlock, id: String, record: ToolBlockRecord) {
+        noteTool(id, record)
         switch record.status {
         case .awaitingApproval:
             return  // the approval line says it
@@ -312,6 +323,8 @@ extension TerminalSession {
         modelName = snapshot.modelName
         stopRequested = false
         toolPrinted = [:]
+        toolOrder = []
+        toolRecords = [:]
         sentEchoes = []
         oldestBlockID = snapshot.blocks.first?.block.blockID
         hasMoreBefore = snapshot.hasMoreBefore
@@ -331,6 +344,7 @@ extension TerminalSession {
         var awaiting: (id: String, tool: String, arguments: String, origin: ToolOrigin?)?
         for block in snapshot.blocks {
             if case .tool(let id, let record) = block.block, record.status == .awaitingApproval {
+                noteTool(id, record)
                 awaiting = (id, record.call.name, BlockRenderer.argumentText(record.call.arguments), record.origin)
                 continue
             }

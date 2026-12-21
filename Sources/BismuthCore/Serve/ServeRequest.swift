@@ -25,6 +25,8 @@ public struct ServeRequest: Sendable {
     public var includeUsage: Bool
     public var temperature: Double?
     public var topP: Double?
+    /// Chat Completions `presence_penalty`; the Responses API has no such field.
+    public var presencePenalty: Double?
     public var maxTokens: Int?
     public var seed: UInt32?
     /// Nil means the model's saved setting.
@@ -38,7 +40,7 @@ public struct ServeRequest: Sendable {
     public init(api: ServeAPI, model: String, messages: [WireMessage] = [], tools: [ToolSpec] = [],
                 toolNames: [String: ServeToolName] = [:], stream: Bool = false, includeUsage: Bool = false,
                 temperature: Double? = nil, topP: Double? = nil, maxTokens: Int? = nil, seed: UInt32? = nil,
-                thinking: Bool? = nil, toolChoiceNone: Bool = false, imageDirectory: URL? = nil,
+                presencePenalty: Double? = nil, thinking: Bool? = nil, toolChoiceNone: Bool = false, imageDirectory: URL? = nil,
                 skipped: [String] = []) {
         self.api = api
         self.model = model
@@ -49,6 +51,7 @@ public struct ServeRequest: Sendable {
         self.includeUsage = includeUsage
         self.temperature = temperature
         self.topP = topP
+        self.presencePenalty = presencePenalty
         self.maxTokens = maxTokens
         self.seed = seed
         self.thinking = thinking

@@ -29,6 +29,7 @@ final class EngineTurnLine {
             return true
         }
         guard !waiting.contains(where: { $0.id == holder.id }) else { return false }
+        askBackgroundToStop()
         if atFront { waiting.insert(holder, at: 0) } else { waiting.append(holder) }
         let id = holder.id
         let token = UUID()
@@ -39,6 +40,33 @@ final class EngineTurnLine {
         } onCancel: {
             Task { @MainActor [weak self] in self?.withdrawWaiter(id, token: token) }
         }
+    }
+
+    /// A background holder (a read of the next prompt): gets the turn only when nobody holds or waits for it; otherwise it is
+    /// refused at once and never queued. It is never shown as waiting. When anyone else calls `take`, `onStop` is called once
+    /// (it must only ask the work to stop); the taker waits as usual and gets the turn when the holder releases it.
+    func takeBackground(_ holder: Holder, onStop: @escaping @MainActor () -> Void) -> Bool {
+        guard current == nil, waiting.isEmpty else { return false }
+        current = holder
+        background = BackgroundHold(id: holder.id, onStop: onStop)
+        return true
+    }
+
+    /// True while the background holder has the turn.
+    var backgroundHeld: Bool { background != nil }
+
+    private struct BackgroundHold {
+        let id: UUID
+        let onStop: @MainActor () -> Void
+        var stopAsked = false
+    }
+    @ObservationIgnored private var background: BackgroundHold?
+
+    private func askBackgroundToStop() {
+        guard var hold = background, !hold.stopAsked else { return }
+        hold.stopAsked = true
+        background = hold
+        hold.onStop()
     }
 
     /// Removes a waiter (its `take` returns false), or releases the turn when it holds it. Does nothing for an unknown id.
@@ -63,6 +91,7 @@ final class EngineTurnLine {
     /// Gives the turn up and hands it to the next waiter. Does nothing when the id does not hold it.
     func release(_ id: UUID) {
         guard current?.id == id else { return }
+        if background?.id == id { background = nil }
         current = nil
         guard !waiting.isEmpty else { return }
         let next = waiting.removeFirst()

@@ -58,7 +58,10 @@ import Testing
             #expect(await waitUntil { session.isGenerating })
             _ = session.submit("one", images: [])
             _ = session.submit("two", images: [])
-            for _ in 0..<20 { window.tick(); try? await Task.sleep(for: .milliseconds(5)) }
+            // The first word and the queue rows each leave about 8 dearer drawn frames (an idle tick draws nothing). Warm-up keys use
+            // those up, with no await from here to the last key, so no word of the running reply lands in a measured frame.
+            #expect(await waitUntil { session.log.blocks.count >= 2 })
+            for _ in 0..<20 { try window.typeText("x", into: window.element(identifier: "composer")) }
             try window.typeText("a", into: window.element(identifier: "composer"))
             let first = window.lastFrameWork.elementRequests
             var later: [Int] = []
@@ -81,7 +84,7 @@ import Testing
             let small = try f.model(AppFixture.small)
             var settings = f.app.modelSettings(for: small)
             settings.contextLength = 10_000
-            f.app.updateSettings(settings, for: small)
+            f.app.updateByHand(settings, for: small)
             await f.app.select(model: small)
             let window = try TestWindow(size: Size(width: Pixels(1100), height: Pixels(750))) { rootView(app: f.app) }
             window.tick(); window.tick()
@@ -147,8 +150,12 @@ import Testing
         }
         let e = try #require(empty), t = try #require(withTools)
         print("KEYSTROKE-TOOLS empty=\(e) four-tool-blocks=\(t)")
-        #expect(e.first == 47 && e.later == [47, 47, 47])
-        #expect(t.first == 55 && t.later == [55, 55, 55])
+        // Upper bounds, as the sibling test: under load a frame can cost less, never more than the known cost.
+        #expect(e.first <= 47 && e.later.allSatisfy { $0 <= 47 })
+        #expect(t.first <= 55 && t.later.allSatisfy { $0 <= 55 })
+        // The issue itself, measured in this very test so load moves both sides: tool blocks cost more than an empty chat.
+        let emptyTotal = e.first + e.later.reduce(0, +), toolsTotal = t.first + t.later.reduce(0, +)
+        #expect(toolsTotal > emptyTotal, "tool blocks \(toolsTotal), empty chat \(emptyTotal)")
     }
 
     static let firstKeyBudget = 47

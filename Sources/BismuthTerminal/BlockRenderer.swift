@@ -17,7 +17,7 @@ public struct BlockRenderer: Sendable {
     }
 
     /// `stepNumber` is the block's number for `/show N`, when the caller numbers blocks.
-    public func render(_ block: RemoteBlock, stepNumber: Int?) -> [String] {
+    public func render(_ block: RemoteBlock, stepNumber: Int?, waiting: Bool = false) -> [String] {
         switch block.block {
         case .user(_, let text, let images):
             var lines = prefixed(Wrap.sanitized(text), first: "> ", rest: "  ")
@@ -33,7 +33,7 @@ public struct BlockRenderer: Sendable {
             let attrs: TextAttrs = kind == .error ? .red : []
             return prefixed(Wrap.sanitized(text), first: "· ", rest: "  ").map { style.apply(attrs, to: $0) }
         case .tool(_, let record):
-            return tool(record, clipped: block.resultClipped, stepNumber: stepNumber)
+            return tool(record, clipped: block.resultClipped, stepNumber: stepNumber, waiting: waiting)
         case .compaction(_, let record):
             let steps = record.coveredSteps
             let line = "── Compacted \(steps) \(steps == 1 ? "step" : "steps") ──"
@@ -103,8 +103,8 @@ public struct BlockRenderer: Sendable {
         return [style.apply(.dim, to: "Thinking… \(count) words")]
     }
 
-    private func tool(_ record: ToolBlockRecord, clipped: Bool, stepNumber: Int?) -> [String] {
-        var lines = [toolHeader(record)]
+    private func tool(_ record: ToolBlockRecord, clipped: Bool, stepNumber: Int?, waiting: Bool) -> [String] {
+        var lines = [toolHeader(record, waiting: waiting)]
         guard let result = record.result, !result.isEmpty else { return lines }
         let all = Wrap.sanitized(result).split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         // At most `maxResultLines` display rows, counting each wrapped piece.
@@ -121,12 +121,12 @@ public struct BlockRenderer: Sendable {
         return lines
     }
 
-    private func toolHeader(_ record: ToolBlockRecord) -> String {
+    private func toolHeader(_ record: ToolBlockRecord, waiting: Bool) -> String {
         // An MCP step names its server; the untrusted names and the argument go through the same sanitizer.
         let name = Wrap.sanitizedLine(record.mcpStepName ?? record.call.name)
         let tagText = record.origin?.unsandboxed == true ? "[Unsandboxed]" : ""
         let tagWidth = tagText.isEmpty ? 0 : 1 + displayWidth(tagText)
-        let (statusText, attrs) = Self.statusText(record.status)
+        let (statusText, attrs) = Self.statusText(record.status, waiting: waiting)
         let statusWidth = displayWidth(statusText)
         // Keep the status when the name leaves room for it; otherwise the name gets the line.
         let nameRoom = (width - 2 - (2 + statusWidth) >= 8 ? width - 4 - statusWidth : width - 2) - tagWidth
@@ -144,11 +144,12 @@ public struct BlockRenderer: Sendable {
         return line
     }
 
-    static func statusText(_ status: ToolStatus) -> (String, TextAttrs) {
+    /// `waiting`: marked running, but an earlier call of its reply has to finish first (`ToolSteps.waitingIDs`).
+    static func statusText(_ status: ToolStatus, waiting: Bool = false) -> (String, TextAttrs) {
         switch status {
         case .awaitingApproval: ("needs approval", .yellow)
         case .waitingForBrowser: ("waiting for browser", [])
-        case .running: ("running", [])
+        case .running: (waiting ? "waiting" : "running", [])
         case .done: ("done", .dim)
         case .denied: ("denied", .red)
         case .failed: ("failed", .red)

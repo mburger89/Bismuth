@@ -1,4 +1,5 @@
 import BismuthCore
+import BismuthEngineCommon
 import Foundation
 import MLX
 import MLXLMCommon
@@ -71,8 +72,13 @@ extension MLXGeneration {
         do { return (try build(), nil) } catch is CancellationError { return (nil, stopped) }
     }
 
+    static func cancelledResult(promptCount: Int) -> EngineGenerateResult {
+        EngineGenerateResult(stopReason: .cancelled, promptTokens: promptCount, generatedTokens: 0, timeToFirstTokenMs: 0,
+                             tokensPerSecond: 0, promptTokensPerSecond: 0, cachedPromptTokens: 0)
+    }
+
     /// Runs one reply on the model. All MLXArray work stays inside `container.perform`.
-    static func generate(_ loaded: MLXLoadedModel, prompt: String, sampling: Sampling, inkling: Bool,
+    static func generate(_ loaded: MLXLoadedModel, prompt: String, inputs: [EngineReply.MediaInput] = [], sampling: Sampling, inkling: Bool,
                          isCancelled: @escaping @Sendable () -> Bool,
                          emit: @escaping @Sendable (String) -> Void) async throws -> EngineGenerateResult {
         let contextLength = loaded.contextLength
@@ -85,17 +91,39 @@ extension MLXGeneration {
             if sampling.ignoreEOS == true {
                 components.logitProcessorFactory = { EOSBanProcessor(stopTokens: stops) }
             }
+            // With pictures the model's own processor reads them and expands each marker, so the prompt is longer than `tokens`.
+            var input = LMInput(tokens: MLXArray(tokens))
+            var imageTokens: [Int]?
+            var momentTokens: [Int]?
+            var promptCount = tokens.count
+            if !inputs.isEmpty, let prepared = loaded.prepared {
+                if isCancelled() { return cancelledResult(promptCount: promptCount) }
+                let made = try await MLXPictures.prepare(context: context, prepared: prepared, tokens: tokens,
+                                                         inputs: inputs, limits: loaded.imageLimits,
+                                                         tokenSide: loaded.imageTokenPixels)
+                input = made.input
+                imageTokens = made.imageTokens
+                momentTokens = made.momentTokens
+                promptCount = input.text.tokens.dim(-1)
+            }
+            if promptCount >= contextLength {
+                var full = run(promptCount: promptCount, contextLength: contextLength, sampling: sampling, stopTokens: stops,
+                               next: { nil }, decode: { _ in "" }, finishDecode: { "" }, isCancelled: isCancelled, emit: { _ in })
+                full.imageTokens = imageTokens
+                full.momentTokens = momentTokens
+                return full
+            }
             // The constructor prefills in chunks and checks the task's cancellation between them, so a cancelled task
             // stops the prefill at the next chunk boundary instead of after the whole prompt.
-            let prefilled = try prefill(promptCount: tokens.count, isCancelled: isCancelled) {
-                try TokenIterator(input: LMInput(tokens: MLXArray(tokens)), model: context.model,
+            let prefilled = try prefill(promptCount: promptCount, isCancelled: isCancelled) {
+                try TokenIterator(input: input, model: context.model,
                                   parameters: MLXSampling.parameters(sampling), components: components)
             }
             guard var iterator = prefilled.value else { return prefilled.stopped! }
             var decoder = MLXStreamDecoder(tokenizer: context.tokenizer, keepSpecialTokens: inkling)
             var translator = inkling ? InklingStreamTranslator() : nil
-            let result = try run(
-                promptCount: tokens.count, contextLength: contextLength, sampling: sampling, stopTokens: stops,
+            var result = try run(
+                promptCount: promptCount, contextLength: contextLength, sampling: sampling, stopTokens: stops,
                 next: { iterator.next() },
                 decode: { decoder.append($0) },
                 finishDecode: { decoder.finish() },
@@ -113,6 +141,8 @@ extension MLXGeneration {
                 let rest = translator!.finish()
                 if !rest.isEmpty { emit(rest) }
             }
+            result.imageTokens = imageTokens
+            result.momentTokens = momentTokens
             return result
         }
     }

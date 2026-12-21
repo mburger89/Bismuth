@@ -76,8 +76,9 @@ private func image(_ name: String) -> ImageAttachment {
                                    lookBlock("k2", file: "b.jpg", url: "https://b.test/"),
                                    .user(id: "u1", text: "hi", images: [image("pic")]),
                                    lookBlock("k3", file: "c.jpg", url: "https://c.test/")]
-        // Tool images count with user images: the two most recent are the user message and the last look.
-        #expect(ImagePolicy.imageMessageIndices(in: blocks) == [2, 3])
+        // Tool images count with user images, at their cost: in 8,192 the newest look (2,308) and the small user picture fit
+        // half the context; the older looks would not.
+        #expect(ImagePolicy.imageMessageIndices(in: blocks, contextLength: 8_192) == [2, 3])
         let context = ImageSendContext(canSee: true, contextLength: 8_192, path: { "/img/\($0.file)" }, lookPath: { "/snap/\($0)" })
         let tools = ChatLog(blocks: blocks).wireMessages(systemPrompt: "", images: context).filter { $0.role == "tool" }
         #expect(tools.count == 3)
@@ -94,9 +95,10 @@ private func image(_ name: String) -> ImageAttachment {
         #expect(blind.allSatisfy { $0.imagePaths == nil && $0.content.contains("[Earlier page image from") })
     }
 
-    @Test func lastTwoLooksKeepTheirImages() {
+    @Test func looksKeepTheirImagesWhileTheyFit() {
         let blocks: [ChatBlock] = [lookBlock("k1", file: "a.jpg"), lookBlock("k2", file: "b.jpg"), lookBlock("k3", file: "c.jpg")]
-        #expect(ImagePolicy.imageMessageIndices(in: blocks) == [1, 2])
+        #expect(ImagePolicy.imageMessageIndices(in: blocks, contextLength: 8_192) == [2])
+        #expect(ImagePolicy.imageMessageIndices(in: blocks, contextLength: 32_768) == [0, 1, 2])
     }
 
     private func withLookRig(script extra: [String: Any], replies: [[String]], rules: [String: ToolRule] = [:],
@@ -118,7 +120,7 @@ private func image(_ name: String) -> ImageAttachment {
             if let contextLength {
                 var model = f.app.modelSettings(for: small)
                 model.contextLength = contextLength
-                f.app.updateSettings(model, for: small)
+                f.app.updateByHand(model, for: small)
             }
             await f.app.select(model: small)
             var settings = await f.permissions.settings
@@ -255,18 +257,16 @@ private func image(_ name: String) -> ImageAttachment {
     }
 
     @Test func deadImageTakesNoSlot() {
-        // The newest look is dead: the two slots go to the two before it, and the user image older still is text.
-        let blocks: [ChatBlock] = [.user(id: "u0", text: "", images: [image("a")]), lookBlock("k1", file: "a.jpg"),
-                                   lookBlock("k2", file: "b.jpg"), lookBlock("k3", file: "dead.jpg")]
+        // The newest look is dead: the room it would take goes to the two before it. 9,800 holds two looks (2 x 2,308) in half.
+        let blocks: [ChatBlock] = [lookBlock("k1", file: "a.jpg"), lookBlock("k2", file: "b.jpg"), lookBlock("k3", file: "dead.jpg")]
         let dead: (ChatBlock) -> Bool = { if case .tool(_, let r) = $0 { r.snapshotFile != "dead.jpg" } else { true } }
-        #expect(ImagePolicy.imageMessageIndices(in: blocks) == [2, 3])
-        #expect(ImagePolicy.imageMessageIndices(in: blocks, available: dead) == [1, 2])
-        let context = ImageSendContext(canSee: true, contextLength: 8_192, path: { "/img/\($0.file)" },
+        #expect(ImagePolicy.imageMessageIndices(in: blocks, contextLength: 9_800) == [1, 2])
+        #expect(ImagePolicy.imageMessageIndices(in: blocks, available: dead, contextLength: 9_800) == [0, 1])
+        let context = ImageSendContext(canSee: true, contextLength: 9_800, path: { "/img/\($0.file)" },
                                        lookPath: { $0 == "dead.jpg" ? nil : "/snap/\($0)" })
         let messages = ChatLog(blocks: blocks).wireMessages(systemPrompt: "", images: context)
         let tools = messages.filter { $0.role == "tool" }
         #expect(tools[0].imagePaths == ["/snap/a.jpg"] && tools[1].imagePaths == ["/snap/b.jpg"])
         #expect(tools[2].imagePaths == nil && tools[2].content.contains("[Earlier page image from"))
-        #expect(messages.first { $0.role == "user" }?.imagePaths == nil)
     }
 }

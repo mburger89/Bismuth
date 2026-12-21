@@ -83,3 +83,5 @@ Bismuth runs models through its own engine (`bismuth-engine`, a helper process) 
 ## Left to the builder
 
 Exact type names; where shared prompt code lives (a new small target or `BismuthCore`); how the helper is chosen in `EngineLocator`; fixture layout.
+
+Pictures for MLX models were added later: see `docs/superpowers/plans/2026-12-19-mlx-pictures.md` and "Pictures" in `docs/mlx-followups.md`.

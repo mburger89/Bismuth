@@ -243,3 +243,153 @@ import Testing
         }
     }
 }
+
+/// The background holder: a read of the next prompt that yields to everyone.
+@MainActor
+@Suite struct EngineTurnLineBackgroundTests {
+    private func holder(_ label: String, chat: Bool = false) -> EngineTurnLine.Holder {
+        .init(id: UUID(), label: label, isChat: chat)
+    }
+
+    @MainActor private final class Taker {
+        var result: Bool?
+        init(_ line: EngineTurnLine, _ holder: EngineTurnLine.Holder, atFront: Bool = false) {
+            Task { @MainActor in self.result = await line.take(holder, atFront: atFront) }
+        }
+    }
+
+    @MainActor private final class Counter { var stops = 0 }
+
+    private func settle() async { for _ in 0..<5 { await Task.yield() } }
+
+    @Test func getsTheTurnWhenTheLineIsFree() {
+        let line = EngineTurnLine()
+        let bg = holder("Read-ahead", chat: true)
+        #expect(line.takeBackground(bg) {})
+        #expect(line.current == bg)
+        #expect(line.backgroundHeld)
+        #expect(line.waiting.isEmpty)
+        #expect(line.waitingAPICount == 0)
+    }
+
+    @Test func isRefusedWhenAnotherHoldsTheTurn() async {
+        let line = EngineTurnLine()
+        let a = holder("a")
+        _ = await line.take(a)
+        #expect(!line.takeBackground(holder("bg", chat: true)) {})
+        #expect(line.current == a)
+        #expect(line.waiting.isEmpty)   // never queued
+        line.release(a.id)
+        #expect(line.current == nil)    // and nothing is handed to it later
+    }
+
+    @Test func isRefusedWhenSomeoneWaits() async {
+        let line = EngineTurnLine()
+        let a = holder("a"), b = holder("b")
+        _ = await line.take(a)
+        _ = Taker(line, b)
+        await settle()
+        line.release(a.id)   // b now holds, nobody waits, but b holds
+        await settle()
+        #expect(!line.takeBackground(holder("bg", chat: true)) {})
+        let c = holder("c")
+        _ = Taker(line, c)
+        await settle()
+        #expect(line.waiting == [c])
+        #expect(!line.takeBackground(holder("bg2", chat: true)) {})
+        #expect(line.waiting == [c])
+    }
+
+    @Test func aTakerAsksItToStopOnceAndGetsTheTurnOnRelease() async {
+        let line = EngineTurnLine()
+        let bg = holder("bg", chat: true)
+        let counter = Counter()
+        #expect(line.takeBackground(bg) { counter.stops += 1 })
+        let chat = holder("Chat", chat: true)
+        let taker = Taker(line, chat)
+        await settle()
+        #expect(counter.stops == 1)
+        #expect(taker.result == nil)   // waits as usual
+        #expect(line.waiting == [chat])
+        let second = holder("Chat2", chat: true)
+        _ = Taker(line, second)
+        await settle()
+        #expect(counter.stops == 1)    // asked once
+        line.release(bg.id)
+        await settle()
+        #expect(taker.result == true)
+        #expect(line.current == chat)
+        #expect(!line.backgroundHeld)
+    }
+
+    @Test func anAPITakerWaitsAndIsServedAfterRelease() async {
+        let line = EngineTurnLine()
+        let bg = holder("bg", chat: true)
+        let counter = Counter()
+        _ = line.takeBackground(bg) { counter.stops += 1 }
+        let api = holder("Codex")
+        let taker = Taker(line, api)
+        await settle()
+        #expect(counter.stops == 1)
+        #expect(line.waitingAPICount == 1)   // the API client, never the read
+        #expect(line.current?.isChat == true)
+        line.release(bg.id)
+        await settle()
+        #expect(taker.result == true)
+        #expect(line.current == api)
+    }
+
+    @Test func aTakerThatWithdrawsLeavesTheReadRunning() async {
+        let line = EngineTurnLine()
+        let bg = holder("bg", chat: true)
+        let counter = Counter()
+        _ = line.takeBackground(bg) { counter.stops += 1 }
+        let chat = holder("Chat", chat: true)
+        let taker = Taker(line, chat)
+        await settle()
+        line.withdraw(chat.id)
+        await settle()
+        #expect(taker.result == false)
+        #expect(line.current == bg)
+        #expect(line.backgroundHeld)
+        #expect(counter.stops == 1)
+        // A later taker does not ask again: the read was told to stop already.
+        _ = Taker(line, holder("Chat2", chat: true))
+        await settle()
+        #expect(counter.stops == 1)
+    }
+
+    @Test func aCancelledTakerLeavesTheLine() async {
+        let line = EngineTurnLine()
+        let bg = holder("bg", chat: true)
+        _ = line.takeBackground(bg) {}
+        let chat = holder("Chat", chat: true)
+        var result: Bool?
+        let task = Task { @MainActor in result = await line.take(chat) }
+        await settle()
+        task.cancel()
+        await settle()
+        #expect(result == false)
+        #expect(line.waiting.isEmpty)
+        #expect(line.current == bg)
+    }
+
+    @Test func withdrawingTheReadReleasesTheTurn() async {
+        let line = EngineTurnLine()
+        let bg = holder("bg", chat: true)
+        _ = line.takeBackground(bg) {}
+        let chat = holder("Chat", chat: true)
+        let taker = Taker(line, chat)
+        await settle()
+        line.withdraw(bg.id)
+        await settle()
+        #expect(taker.result == true)
+        #expect(line.current == chat)
+    }
+
+    @Test func aSecondReadIsRefusedWhileOneRuns() {
+        let line = EngineTurnLine()
+        #expect(line.takeBackground(holder("bg", chat: true)) {})
+        #expect(!line.takeBackground(holder("bg2", chat: true)) {})
+    }
+}

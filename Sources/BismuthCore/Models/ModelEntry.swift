@@ -17,17 +17,20 @@ public struct ModelEntry: Identifiable, Codable, Sendable, Equatable {
     public var modifiedAt: Date?
     /// Why the model cannot be loaded although its first file is here (for example a missing part of a split model).
     public var unavailableReason: String?
-    /// The projector (mmproj GGUF) that lets this model see images; non-nil means the model can see.
+    /// The projector (mmproj GGUF) that lets a GGUF model see images.
     public var projectorURL: URL?
     /// Set for a model that can see in principle but has no projector here; says which one to download.
     public var knownVisionModel: KnownProjector?
+    /// An MLX model whose vision weights are in its own folder: it can see with no projector file.
+    public var seesWithoutProjector: Bool
     /// For an MLX entry `fileURL` is the model folder (the snapshot folder in the Hugging Face cache).
     public var format: ModelFormat
 
     public init(id: String, displayName: String, source: ModelSource, fileURL: URL,
                 info: GGUFInfo? = nil, isOffline: Bool = false, modifiedAt: Date? = nil,
                 unavailableReason: String? = nil, projectorURL: URL? = nil,
-                knownVisionModel: KnownProjector? = nil, format: ModelFormat = .gguf) {
+                knownVisionModel: KnownProjector? = nil, format: ModelFormat = .gguf,
+                seesWithoutProjector: Bool = false) {
         self.id = id
         self.displayName = displayName
         self.source = source
@@ -39,7 +42,11 @@ public struct ModelEntry: Identifiable, Codable, Sendable, Equatable {
         self.projectorURL = projectorURL
         self.knownVisionModel = knownVisionModel
         self.format = format
+        self.seesWithoutProjector = seesWithoutProjector
     }
+
+    /// Whether the model can be shown pictures: it has a projector, or its own folder holds the vision weights.
+    public var canSee: Bool { projectorURL != nil || seesWithoutProjector }
 
     /// Cache files written before MLX support have no `format`; they are GGUF.
     public init(from decoder: Decoder) throws {
@@ -55,5 +62,6 @@ public struct ModelEntry: Identifiable, Codable, Sendable, Equatable {
         projectorURL = try c.decodeIfPresent(URL.self, forKey: .projectorURL)
         knownVisionModel = try c.decodeIfPresent(KnownProjector.self, forKey: .knownVisionModel)
         format = try c.decodeIfPresent(ModelFormat.self, forKey: .format) ?? .gguf
+        seesWithoutProjector = try c.decodeIfPresent(Bool.self, forKey: .seesWithoutProjector) ?? false
     }
 }

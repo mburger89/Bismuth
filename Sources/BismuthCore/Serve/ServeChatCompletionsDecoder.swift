@@ -81,7 +81,8 @@ enum ServeChatCompletionsDecoder {
             includeUsage: root["stream_options"]?["include_usage"]?.boolValue ?? false,
             temperature: root["temperature"]?.doubleValue, topP: root["top_p"]?.doubleValue,
             maxTokens: (root["max_completion_tokens"] ?? root["max_tokens"])?.intValue,
-            seed: ServeDecodeCommon.seed(root["seed"]), thinking: thinking, toolChoiceNone: none,
+            seed: ServeDecodeCommon.seed(root["seed"]),
+            presencePenalty: root["presence_penalty"]?.doubleValue.map { min(max($0, 0), 2) }, thinking: thinking, toolChoiceNone: none,
             imageDirectory: images.directory, skipped: skipped)
     }
 

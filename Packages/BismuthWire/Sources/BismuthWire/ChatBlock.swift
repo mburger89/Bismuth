@@ -26,10 +26,25 @@ public struct ToolBlockRecord: Codable, Sendable, Equatable {
     public var finishedAt: Date?
     /// Set when the call went to an MCP tool; nil in files from before this was kept.
     public var origin: ToolOrigin?
+    /// True when the step's picture is collapsed; nil shows it (never stored as false).
+    public var pictureHidden: Bool?
+    /// True when `snapshotFile` is also the picture the model was given; nil in older files.
+    public var modelImage: Bool?
+    /// The frames of a video the model was shown with this result (`watch_video`); nil otherwise and in older files.
+    public var clip: VideoClip?
+    /// Which reply of the model made this call: a number that grows by one with every reply of the chat. Calls with the same
+    /// number came from one reply and go to the model in one assistant message; a call with another number is a later step
+    /// and gets a message of its own. Nil in files from before this was kept (such a call joins the message before it).
+    public var reply: Int?
 
     public init(call: ToolCall, status: ToolStatus, result: String? = nil, url: String? = nil,
                 snapshotFile: String? = nil, askReason: String? = nil, finishedAt: Date? = nil,
-                origin: ToolOrigin? = nil) {
+                origin: ToolOrigin? = nil, pictureHidden: Bool? = nil, modelImage: Bool? = nil, clip: VideoClip? = nil,
+                reply: Int? = nil) {
+        self.reply = reply
+        self.clip = clip
+        self.pictureHidden = pictureHidden
+        self.modelImage = modelImage
         self.origin = origin
         self.finishedAt = finishedAt
         self.call = call
@@ -43,8 +58,11 @@ public struct ToolBlockRecord: Codable, Sendable, Equatable {
     /// True for a finished `web_look`, whose snapshot file is also the image the model was shown.
     public var isPageLook: Bool { call.name == "web_look" && status == .done && snapshotFile != nil }
 
-    /// True for a finished call whose saved image the model is shown: a page look or an MCP tool's picture.
-    public var hasModelImage: Bool { isPageLook || (origin != nil && status == .done && snapshotFile != nil) }
+    /// True for a finished call that carries a video's frames for the model.
+    public var hasModelClip: Bool { status == .done && clip != nil }
+
+    /// True for a finished call whose saved image the model is shown: a page look, an MCP tool's picture or a flagged read.
+    public var hasModelImage: Bool { isPageLook || (status == .done && snapshotFile != nil && (origin != nil || modelImage == true)) }
 }
 
 extension ToolBlockRecord {

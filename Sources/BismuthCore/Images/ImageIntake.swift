@@ -15,7 +15,7 @@ public enum ImageIntakeError: Error, Equatable, Sendable, LocalizedError {
     public var userMessage: String {
         switch self {
         case .unreadable: "Couldn't read that image."
-        case .tooMany: "Up to 8 images per message."
+        case .tooMany: "Up to 8 pictures or videos per message."
         }
     }
 
@@ -40,8 +40,27 @@ public enum ImageIntake {
 
     private static func ingestSync(_ data: Data, typeHint: String?, name: String?, chatID: UUID,
                                    store: AttachmentStore) throws(ImageIntakeError) -> ImageAttachment {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0 else {
+        guard let ready = modelReady(data, typeHint: typeHint) else { throw .unreadable }
+        let file: String
+        do {
+            file = try store.save(ready.data, ext: ready.ext, chatID: chatID)
+        } catch {
             throw .unreadable
+        }
+        let given = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let displayName = given.isEmpty ? "Image \(store.imageCount(chatID: chatID))" : given
+        return ImageAttachment(name: displayName, file: file, pixelWidth: ready.width, pixelHeight: ready.height,
+                               byteCount: ready.data.count)
+    }
+
+    /// The most image bytes a file or fetched URL may hold.
+    public static let maxFileBytes = 50 << 20
+
+    /// PNG and JPEG unchanged; any other decodable format as PNG (first frame, orientation applied). nil when it does
+    /// not decode.
+    public static func modelReady(_ data: Data, typeHint: String?) -> (data: Data, ext: String, width: Int, height: Int)? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0 else {
+            return nil
         }
         let sourceType = CGImageSourceGetType(source).flatMap { UTType($0 as String) }
             ?? typeHint.flatMap { UTType($0) ?? UTType(mimeType: $0) }
@@ -52,36 +71,26 @@ public enum ImageIntake {
             ext = "jpg"
         } else if sourceType != .png {
             // The thumbnail path applies the EXIF orientation, so the PNG is upright and needs no tag.
-            guard let raw = pixelSize(of: source) else { throw .unreadable }
+            guard let raw = pixelSize(of: source) else { return nil }
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: max(raw.0, raw.1),
             ]
-            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-                throw .unreadable
-            }
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
             let out = NSMutableData()
             guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
-                throw .unreadable
+                return nil
             }
             CGImageDestinationAddImage(dest, image, nil)
-            guard CGImageDestinationFinalize(dest) else { throw .unreadable }
+            guard CGImageDestinationFinalize(dest) else { return nil }
             bytes = out as Data
             converted = (image.width, image.height)
         }
-        guard let (rawW, rawH) = pixelSize(of: source) else { throw .unreadable }
+        guard let (rawW, rawH) = pixelSize(of: source) else { return nil }
         // Report the upright size: a kept file may carry an orientation tag; a converted PNG is already upright.
         let (w, h) = converted ?? (orientation(of: source) >= 5 ? (rawH, rawW) : (rawW, rawH))
-        let file: String
-        do {
-            file = try store.save(bytes, ext: ext, chatID: chatID)
-        } catch {
-            throw .unreadable
-        }
-        let given = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let displayName = given.isEmpty ? "Image \(store.imageCount(chatID: chatID))" : given
-        return ImageAttachment(name: displayName, file: file, pixelWidth: w, pixelHeight: h, byteCount: bytes.count)
+        return (bytes, ext, w, h)
     }
 
     static func orientation(of source: CGImageSource) -> Int {
@@ -103,7 +112,7 @@ public enum ImageIntake {
 /// Makes the copy of an image that is sent to a model.
 public enum ImageScaling {
     /// Writes a scaled PNG next to the original and returns the path to send; the original itself when it
-    /// already fits. The copy is `<file>.model.png` for the default side and `<file>.model-<side>.png` for any
+    /// already fits and carries no orientation tag (a tagged picture always gets an upright PNG copy). The copy is `<file>.model.png` for the default side and `<file>.model-<side>.png` for any
     /// other, is made once, and is reused.
     public static func modelCopy(of url: URL, longestSide: Int = 1344) async throws -> URL {
         try await Task.detached(priority: .userInitiated) {
@@ -124,12 +133,15 @@ public enum ImageScaling {
         if FileManager.default.fileExists(atPath: copy.path) { return copy }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), let (w, h) = ImageIntake.pixelSize(of: source)
         else { throw ImageIntakeError.unreadable }
-        let upright = ImageIntake.orientation(of: source) >= 5 ? (h, w) : (w, h)
-        guard max(upright.0, upright.1) > longestSide else { return url }
+        let tag = ImageIntake.orientation(of: source)
+        let upright = tag >= 5 ? (h, w) : (w, h)
+        // A picture that fits and has no orientation tag goes as it is. One with a tag always gets an upright copy: neither
+        // engine reads the tag, so the original would reach the model sideways.
+        guard max(upright.0, upright.1) > longestSide || tag > 1 else { return url }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: longestSide,
+            kCGImageSourceThumbnailMaxPixelSize: min(longestSide, max(upright.0, upright.1)),
         ]
         guard let scaled = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             throw ImageIntakeError.unreadable

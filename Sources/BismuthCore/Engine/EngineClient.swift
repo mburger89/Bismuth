@@ -15,13 +15,31 @@ public enum EngineError: Error, Equatable, Sendable {
     case decoding(String)
 }
 
+/// Where one generate's events go: a plain stream, or a `GenerateBatches` mailbox.
+private struct GenerateSink: Sendable {
+    let put: @Sendable (GenerateEvent) -> Void
+    let finish: @Sendable ((any Error)?) -> Void
+
+    init(_ continuation: AsyncThrowingStream<GenerateEvent, Error>.Continuation) {
+        put = { continuation.yield($0) }
+        finish = { error in
+            if let error { continuation.finish(throwing: error) } else { continuation.finish() }
+        }
+    }
+
+    init(_ box: GenerateMailbox) {
+        put = { box.put($0) }
+        finish = { box.finish(throwing: $0) }
+    }
+}
+
 /// Routes `chat.token` notifications to the open `generate` streams. Notifications are yielded synchronously from the
 /// connection's read loop, so every piece reaches its stream before the final result does.
 private final class TokenRouter: @unchecked Sendable {
     private let lock = NSLock()
-    private var sinks: [String: AsyncThrowingStream<GenerateEvent, Error>.Continuation] = [:]
+    private var sinks: [String: GenerateSink] = [:]
 
-    func register(_ id: String, _ sink: AsyncThrowingStream<GenerateEvent, Error>.Continuation) {
+    func register(_ id: String, _ sink: GenerateSink) {
         lock.lock(); defer { lock.unlock() }
         sinks[id] = sink
     }
@@ -35,7 +53,7 @@ private final class TokenRouter: @unchecked Sendable {
         lock.lock()
         let sink = sinks[id]
         lock.unlock()
-        sink?.yield(.text(text))
+        sink?.put(.text(text))
     }
 
     func failAll(_ error: EngineError) {
@@ -43,7 +61,101 @@ private final class TokenRouter: @unchecked Sendable {
         let all = sinks
         sinks = [:]
         lock.unlock()
-        for (_, sink) in all { sink.finish(throwing: error) }
+        for (_, sink) in all { sink.finish(error) }
+    }
+}
+
+/// Collects one generate's events until the consumer takes them. The consumer is woken once per batch, not once per piece:
+/// a signal goes out only when the mailbox turns from empty to non-empty.
+final class GenerateMailbox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: [GenerateEvent] = []
+    private var signalled = false
+    private let signal: AsyncThrowingStream<Void, Error>.Continuation
+
+    init(signal: AsyncThrowingStream<Void, Error>.Continuation) { self.signal = signal }
+
+    func put(_ event: GenerateEvent) {
+        lock.lock()
+        pending.append(event)
+        let wake = !signalled
+        signalled = true
+        lock.unlock()
+        if wake { signal.yield() }
+    }
+
+    /// Everything that arrived since the last take, in order.
+    func take() -> [GenerateEvent] {
+        lock.lock(); defer { lock.unlock() }
+        signalled = false
+        let out = pending
+        pending = []
+        return out
+    }
+
+    func finish(throwing error: (any Error)?) {
+        if let error { signal.finish(throwing: error) } else { signal.finish() }
+    }
+}
+
+/// One generate's events, in batches: each step hands over every piece that arrived since the last step. A consumer on a
+/// busy actor (the main actor while the window draws) then pays one hop per batch instead of one per piece. Pieces keep
+/// their order and their boundaries; pieces sent before an error come before it.
+///
+/// Supports a single consumer: one iterator, used from one task. A second iterator would share the same mailbox and
+/// split the pieces between them. A consumer that stops (breaks out, or whose task is cancelled) cancels the request at
+/// the engine, as `generate` does.
+public struct GenerateBatches: AsyncSequence, Sendable {
+    public typealias Element = [GenerateEvent]
+    fileprivate let signals: AsyncThrowingStream<Void, Error>
+    fileprivate let box: GenerateMailbox
+    /// Cancels the request at the engine; nil when no request was started.
+    fileprivate let cancelRequest: (@Sendable () -> Void)?
+
+    public func makeAsyncIterator() -> AsyncIterator {
+        AsyncIterator(signals: signals.makeAsyncIterator(), box: box, cancelRequest: cancelRequest)
+    }
+
+    public struct AsyncIterator: AsyncIteratorProtocol {
+        fileprivate var signals: AsyncThrowingStream<Void, Error>.AsyncIterator
+        fileprivate let box: GenerateMailbox
+        private let cancelRequest: (@Sendable () -> Void)?
+        private var failure: (any Error)?
+        private var done = false
+
+        fileprivate init(signals: AsyncThrowingStream<Void, Error>.AsyncIterator, box: GenerateMailbox,
+                         cancelRequest: (@Sendable () -> Void)?) {
+            self.signals = signals
+            self.box = box
+            self.cancelRequest = cancelRequest
+        }
+
+        public mutating func next() async throws -> [GenerateEvent]? {
+            while !done {
+                // Pieces may keep arriving, so the wait below would never see the cancellation: check it here.
+                if Task.isCancelled {
+                    done = true
+                    cancelRequest?()
+                    return nil
+                }
+                let ready = box.take()
+                if !ready.isEmpty { return ready }
+                if let failure {
+                    done = true
+                    throw failure
+                }
+                do {
+                    if try await signals.next() == nil {
+                        done = true
+                        let rest = box.take()
+                        return rest.isEmpty ? nil : rest
+                    }
+                } catch {
+                    failure = error
+                }
+            }
+            return nil
+        }
     }
 }
 
@@ -228,33 +340,59 @@ public actor EngineClient {
     /// Streams text pieces, then the result; throws `EngineError.crashed` if the helper dies, `.rpc` for an engine error.
     public func generate(_ p: GenerateParams) -> AsyncThrowingStream<GenerateEvent, Error> {
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: GenerateEvent.self)
+        guard let task = startGenerate(p, GenerateSink(continuation)) else { return stream }
+        continuation.onTermination = cancelOnTermination(p.requestID, task)
+        return stream
+    }
+
+    /// `generate`, handed over in batches (see `GenerateBatches`); for consumers on the main actor.
+    public func generateBatches(_ p: GenerateParams) -> GenerateBatches {
+        let (signals, continuation) = AsyncThrowingStream.makeStream(of: Void.self)
+        let box = GenerateMailbox(signal: continuation)
+        var cancelRequest: (@Sendable () -> Void)?
+        if let task = startGenerate(p, GenerateSink(box)) {
+            let onTermination: @Sendable (AsyncThrowingStream<Void, Error>.Continuation.Termination) -> Void =
+                cancelOnTermination(p.requestID, task)
+            continuation.onTermination = onTermination
+            cancelRequest = { onTermination(.cancelled) }
+        }
+        return GenerateBatches(signals: signals, box: box, cancelRequest: cancelRequest)
+    }
+
+    /// Sends the generate request and feeds `sink` until the result; nil (and `sink` finished) when no helper is ready.
+    private func startGenerate(_ p: GenerateParams, _ sink: GenerateSink) -> Task<Void, Never>? {
         let live: Session
         do { live = try liveSession() } catch {
-            continuation.finish(throwing: error)
-            return stream
+            sink.finish(error)
+            return nil
         }
         let id = p.requestID
         let router = router
-        router.register(id, continuation)
-        let task = Task { [weak self] in
+        router.register(id, sink)
+        return Task { [weak self] in
             guard let self else { return }
             do {
                 let result: GenerateResult = try await self.call(live, EngineMethod.generate, params: p, timeout: Self.noTimeout)
                 router.unregister(id)
-                continuation.yield(.finished(result))
-                continuation.finish()
+                sink.put(.finished(result))
+                sink.finish(nil)
             } catch {
                 router.unregister(id)
-                continuation.finish(throwing: error)
+                sink.finish(error)
             }
         }
-        continuation.onTermination = { [weak self] termination in
+    }
+
+    /// A consumer that stops listening cancels the request.
+    private nonisolated func cancelOnTermination<T>(_ id: String, _ task: Task<Void, Never>)
+        -> @Sendable (AsyncThrowingStream<T, Error>.Continuation.Termination) -> Void {
+        let router = router
+        return { [weak self] termination in
             router.unregister(id)
             guard case .cancelled = termination else { return }
             task.cancel()
             Task { await self?.cancel(requestID: id) }
         }
-        return stream
     }
 
     public func cancel(requestID: String) async {

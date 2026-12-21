@@ -45,5 +45,8 @@ import Testing
         #expect(try JSONDecoder().decode(LoadResult.self, from: Data(json.utf8)).canSeeImages == false)
         let seen = LoadResult(loadMilliseconds: 1, contextLength: 4096, chatTemplateFallback: false, canSeeImages: true)
         #expect(try JSONDecoder().decode(LoadResult.self, from: JSONEncoder().encode(seen)).canSeeImages)
+        #expect(try JSONDecoder().decode(LoadResult.self, from: Data(json.utf8)).imageMaxTokens == nil)
+        let capped = LoadResult(loadMilliseconds: 1, contextLength: 4096, chatTemplateFallback: false, canSeeImages: true, imageMaxTokens: 1_280)
+        #expect(try JSONDecoder().decode(LoadResult.self, from: JSONEncoder().encode(capped)).imageMaxTokens == 1_280)
     }
 }

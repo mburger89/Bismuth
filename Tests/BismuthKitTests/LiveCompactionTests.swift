@@ -111,7 +111,7 @@ struct LiveCompactionTests {
         }
         var settings = app.modelSettings(for: model)
         settings.contextLength = Self.contextLength
-        app.updateSettings(settings, for: model)
+        app.updateByHand(settings, for: model)
         return Rig(root: root, folder: folder, app: app, model: model, serials: serials)
     }
 

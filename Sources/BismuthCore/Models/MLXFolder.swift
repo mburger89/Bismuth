@@ -11,6 +11,8 @@ public struct MLXFolderInfo: Sendable, Equatable {
     public var eosToken: String
     /// "Missing weight file <name>" when a weight file the folder lists is not there.
     public var missingWeights: String?
+    /// Non-nil when the folder can see pictures: its vision weights are in the folder and Bismuth knows the family's marker.
+    public var vision: MLXVisionFamily? = nil
 }
 
 public enum MLXFolder {
@@ -87,14 +89,55 @@ public enum MLXFolder {
         if missing == nil, statted.isEmpty { missing = dangling.first }
 
         let template = chatTemplate(folder: folder, tokenizer: tokenizer)
+        let generation = json(folder.appendingPathComponent("generation_config.json")) ?? [:]
+        let sampling = FileSampling.sanitised(
+            temperature: number(generation["temperature"]), topP: number(generation["top_p"]),
+            topK: number(generation["top_k"]), minP: number(generation["min_p"]),
+            presence: number(generation["presence_penalty"]))
         let info = GGUFInfo(
             architecture: modelType, name: nil, fileType: nil, blockCount: layers, contextLength: context ?? 8192,
             embeddingLength: hidden, headCount: heads, headCountKV: headCountKV, keyLength: headDim, valueLength: headDim,
             expertCount: int("num_experts") ?? int("num_local_experts") ?? int("n_routed_experts"),
-            expertUsedCount: int("num_experts_per_tok"), chatTemplate: template, fileSize: size)
+            expertUsedCount: int("num_experts_per_tok"), chatTemplate: template, fileSize: size,
+            sampling: sampling)
         return MLXFolderInfo(modelType: modelType, info: info, chatTemplate: template,
                              bosToken: token(tokenizer["bos_token"]), eosToken: token(tokenizer["eos_token"]),
-                             missingWeights: missing.map { "Missing weight file \($0)" })
+                             missingWeights: missing.map { "Missing weight file \($0)" },
+                             vision: vision(folder: folder, modelType: modelType, config: config, weightNames: weightNames))
+    }
+
+    private static let visionWeightMarkers = ["vision_tower", "vision_model", "vision_encoder", "vision_embedder", "visual."]
+    /// The largest safetensors header Bismuth will read; real ones are well under a megabyte.
+    private static let maxHeaderBytes: UInt64 = 64 << 20
+
+    /// The family when `folder` can see: a known `model_type`, a `vision_config`, a processor file and vision weights.
+    private static func vision(folder: URL, modelType: String, config: [String: Any], weightNames: [String]) -> MLXVisionFamily? {
+        guard let family = MLXVisionFamily.family(for: modelType), config["vision_config"] is [String: Any] else { return nil }
+        guard exists(folder.appendingPathComponent("preprocessor_config.json"))
+                || exists(folder.appendingPathComponent("processor_config.json")) else { return nil }
+        func hasVision(_ names: some Sequence<String>) -> Bool {
+            names.contains { name in visionWeightMarkers.contains { name.contains($0) } }
+        }
+        if let index = json(folder.appendingPathComponent("model.safetensors.index.json")),
+           let map = index["weight_map"] as? [String: Any] {
+            return hasVision(map.keys) ? family : nil
+        }
+        return weightNames.contains { hasVision(tensorNames(folder.appendingPathComponent($0))) } ? family : nil
+    }
+
+    /// The tensor names in a safetensors header: 8 bytes of little-endian length, then that much JSON. Never reads tensor
+    /// data; an impossible length (zero, past the file's end, over 64 MiB) or unreadable header gives no names.
+    static func tensorNames(_ file: URL) -> [String] {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return [] }
+        defer { try? handle.close() }
+        var st = stat()
+        guard fstat(handle.fileDescriptor, &st) == 0, st.st_size >= 8,
+              let lengthBytes = try? handle.read(upToCount: 8), lengthBytes.count == 8 else { return [] }
+        let length = lengthBytes.enumerated().reduce(UInt64(0)) { $0 | UInt64($1.element) << (8 * UInt64($1.offset)) }
+        guard length > 0, length <= maxHeaderBytes, length <= UInt64(st.st_size) - 8,
+              let header = try? handle.read(upToCount: Int(length)), header.count == Int(length),
+              let object = (try? JSONSerialization.jsonObject(with: header)) as? [String: Any] else { return [] }
+        return Array(object.keys)
     }
 
     /// The `model_type` of `folder` when it is a folder of `.safetensors` weights whose type Bismuth can't run; nil otherwise.

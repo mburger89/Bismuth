@@ -1,0 +1,1 @@
+In this folder (@DIR@), read script.txt and look at frame-1.png to frame-6.png. Say which frames don't match the script and why. Write a corrected image prompt for each of them to prompts-fixed.txt in that folder. Then build a contact sheet, contact.html in that folder, that shows all six frames in a grid with their captions.

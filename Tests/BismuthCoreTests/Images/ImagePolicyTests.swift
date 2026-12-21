@@ -25,7 +25,7 @@ import Testing
         #expect(wire[0].content == "[No text found in image \"photo\".]\n\n[No text found in image \"blank\".]\n\nwhat is this")
     }
 
-    @Test func visionModelGetsLastTwoImageMessagesAsImages() {
+    @Test func visionModelKeepsPicturesWhileTheyFitHalfTheContext() {
         let log = ChatLog(blocks: [
             .user(id: "u1", text: "one", images: [image("a", text: "AAA")]),
             .assistantText(id: "a2", text: "ok", modelName: "m"),
@@ -33,7 +33,10 @@ import Testing
             .user(id: "u4", text: "two", images: [image("b", text: "BBB"), image("c")]),
             .user(id: "u5", text: "three", images: [image("d", text: "DDD")]),
         ])
-        let wire = log.wireMessages(systemPrompt: "", images: context(canSee: true))
+        // Each picture costs the projector's minimum, 1,100: the newest three (3,300) fit half of 8,192; the fourth (4,400) would not.
+        let costed = ImageSendContext(canSee: true, contextLength: 8_192, path: { "/data/\($0.file).model.png" },
+                                      costs: ImageCosts(minimum: 1_100))
+        let wire = log.wireMessages(systemPrompt: "", images: costed)
         #expect(wire[0].imagePaths == nil)
         #expect(wire[0].content == "[Earlier image \"a\", text read from it:]\nAAA\n\none")
         #expect(wire[2].imagePaths == nil)

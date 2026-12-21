@@ -14,6 +14,37 @@ import Foundation
                                               status: status, result: result))
     }
 
+    private func goalCard() -> TaskCard { TaskCard(goal: CardLine(text: "Ship it", by: .model)) }
+
+    @Test func lineFormat() {
+        #expect(TaskCardRenderer.contextLine(used: 18_400, of: 32_768) == "Context: 18,400 of 32,768 tokens used (56%).")
+    }
+
+    @Test func percentRoundsDown() {
+        #expect(TaskCardRenderer.contextLine(used: 8_499, of: 10_000) == "Context: 8,499 of 10,000 tokens used (84%).")
+        #expect(TaskCardRenderer.contextLine(used: 12_000, of: 10_000).hasSuffix("(100%)."))
+    }
+
+    @Test func lineSitsBeforeClosing() {
+        let lines = TaskCardRenderer.renderLive(goalCard(), contextLength: 32_768, contextUsed: 18_400)?.components(separatedBy: "\n")
+        #expect(lines?.last == "[End of task card]")
+        #expect(lines?[(lines?.count ?? 2) - 2] == "Context: 18,400 of 30,720 tokens used (59%).")
+        #expect(TaskCardRenderer.renderLive(goalCard(), contextLength: 32_768)?.contains("Context:") == false)
+    }
+
+    @Test func lineNeverMakesACard() {
+        #expect(TaskCardRenderer.renderLive(TaskCard(), contextLength: 32_768, contextUsed: 18_400) == nil)
+    }
+
+    @Test func lineSurvivesTightBudget() {
+        var card = goalCard()
+        card.decisions = (0..<40).map { CardLine(text: "decision number \($0) with some words to fill the card", by: .model) }
+        let facts = (1...3).map { fact($0) }
+        let text = TaskCardRenderer.renderLive(card, contextLength: 2_048, recent: facts, contextUsed: 1_500)
+        #expect(text?.contains("Context: 1,500 of 1,792 tokens used (83%).\n[End of task card]") == true)
+        #expect(text?.contains("Goal: Ship it") == true)
+    }
+
     @Test func emptyCardRendersNil() {
         #expect(TaskCardRenderer.renderLive(TaskCard(), contextLength: 8_192) == nil)
         #expect(TaskCardRenderer.renderPinned(TaskCard(), facts: [], contextLength: 8_192) == nil)
@@ -305,14 +336,11 @@ import Foundation
         #expect(TaskCard.goalText(fromRequest: String(repeating: "x", count: 500))?.count == TaskCard.requestGoalLimit + 1)
     }
 
-    @Test func planNudgeNeedsTwoCallsAndNoPlan() {
-        let nudge = "Plan: none yet — call task_update with your plan."
+    @Test func planNudgeIsGone() throws {
         let bare = TaskCard(goal: CardLine(text: "G", by: .app))
-        #expect(TaskCardRenderer.renderLive(bare, contextLength: 8_192, toolCallsThisRun: 1)?.contains(nudge) == false)
-        let lines = TaskCardRenderer.renderLive(bare, contextLength: 8_192, toolCallsThisRun: 2)?.components(separatedBy: "\n")
-        #expect(lines?[2] == nudge)
-        let planned = TaskCard(goal: bare.goal, plan: [PlanItem(text: "a", status: .todo)])
-        #expect(TaskCardRenderer.renderLive(planned, contextLength: 8_192, toolCallsThisRun: 5)?.contains(nudge) == false)
+        let text = try #require(TaskCardRenderer.renderLive(bare, contextLength: 8_192))
+        #expect(!text.contains("Plan:"))
+        #expect(!text.contains("task_update"))
     }
 
     // MARK: - P14: facts keep names, skip malformed calls, show on the live card

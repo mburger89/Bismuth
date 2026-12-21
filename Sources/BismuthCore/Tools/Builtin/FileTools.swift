@@ -7,7 +7,7 @@ public struct ReadFileTool: BismuthTool {
     public var spec: ToolSpec {
         ToolSpec(
             name: "read_file",
-            description: "Read a text file. Long files are cut; the result says which offset to continue from.",
+            description: "Read a text file or an image. Long text files are cut; the result says which offset to continue from.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -33,23 +33,48 @@ public struct ReadFileTool: BismuthTool {
             return ToolOutput(text: error.message, isError: true)
         }
         return await Task.detached {
-            Self.read(path: path, offset: offset, limit: limit, context: context)
+            await Self.read(path: path, offset: offset, limit: limit, context: context)
         }.value
     }
 
-    private static func read(path: String, offset: Int, limit: Int?, context: ToolContext) -> ToolOutput {
+    /// The image read, or nil when the file is not an image this read can hand over (then it reads as any file).
+    private static func readImage(_ url: URL, path: String, images: ToolImages, budgetChars: Int) async -> ToolOutput? {
+        guard ImageIntake.imageExtensions.contains(url.pathExtension.lowercased()),
+              let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              values.isRegularFile == true, (values.fileSize ?? .max) <= ImageIntake.maxFileBytes,
+              let data = try? Data(contentsOf: url),
+              let ready = ImageIntake.modelReady(data, typeHint: nil),
+              let saved = try? images.save(ready.data, ready.ext) else { return nil }
+        if images.canSee { return ToolOutput(text: "", imageForModel: saved) }
+        let recognized = await TextRecognizer.recognize(saved)
+        return ToolOutput(text: ImagePolicy.textOnlyContent(name: (path as NSString).lastPathComponent,
+                                                            recognized: recognized, budgetChars: budgetChars),
+                          imageShown: saved)
+    }
+
+    private static func read(path: String, offset: Int, limit: Int?, context: ToolContext) async -> ToolOutput {
         let url: URL
-        switch PathScope.check(path, scopes: context.scopes, home: context.home,
-                               workDirectory: context.workDirectory, dataDirectory: context.dataDirectory) {
-        case .failure(let denied): return ToolOutput(text: denied.message, isError: true)
-        case .success(let u): url = u
-        }
+        let verdict = ReadCheck.verdict(path, subject: .file, context: context)
+        if let text = verdict.failure { return ToolOutput(text: text, isError: true) }
+        guard let u = verdict.url else { return ToolOutput(text: "Cannot read \(path).", isError: true) }
+        url = u
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
             return ToolOutput(text: "No such file: \(path)", isError: true)
         }
         if isDir.boolValue {
             return ToolOutput(text: "\(path) is a folder. Use list_directory.", isError: true)
+        }
+        if VideoFrames.extensions.contains(url.pathExtension.lowercased()),
+           let values = try? url.resourceValues(forKeys: [.isRegularFileKey]), values.isRegularFile == true,
+           let info = try? await VideoFrames.info(url) {
+            var text = "Video, \(ClipPolicy.timeText(info.seconds)), \(info.width)x\(info.height)."
+            if context.images?.canSee == true { text += " Use watch_video to see it." }
+            return ToolOutput(text: text)
+        }
+        if let images = context.images,
+           let out = await readImage(url, path: path, images: images, budgetChars: max(1, context.resultBudgetTokens * 4)) {
+            return out
         }
         guard let handle = try? FileHandle(forReadingFrom: url) else {
             return ToolOutput(text: "Cannot read \(path).", isError: true)
@@ -199,11 +224,10 @@ public struct ListDirectoryTool: BismuthTool {
 
     private static func list(path: String, context: ToolContext) -> ToolOutput {
         let url: URL
-        switch PathScope.check(path, scopes: context.scopes, home: context.home,
-                               workDirectory: context.workDirectory, dataDirectory: context.dataDirectory) {
-        case .failure(let denied): return ToolOutput(text: denied.message, isError: true)
-        case .success(let u): url = u
-        }
+        let verdict = ReadCheck.verdict(path, subject: .folder, context: context)
+        if let text = verdict.failure { return ToolOutput(text: text, isError: true) }
+        guard let u = verdict.url else { return ToolOutput(text: "Cannot list \(path).", isError: true) }
+        url = u
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
             return ToolOutput(text: "No such folder: \(path)", isError: true)
@@ -227,7 +251,7 @@ struct ArgumentError: Error { let message: String }
 
 /// A JSON number or numeric string as an integer. Absent or null gives nil. Non-integral,
 /// non-finite or out-of-range values (a model can send 1e20) throw, never trap.
-private func intArgument(_ value: JSONValue?, name: String) throws -> Int? {
+func intArgument(_ value: JSONValue?, name: String) throws -> Int? {
     let bad = ArgumentError(message: "The argument \"\(name)\" must be a whole number between -1000000000000 and 1000000000000.")
     let number: Double
     switch value {

@@ -89,7 +89,7 @@ struct ModelRowView: Component {
                     .accessibilityLabel("MLX model")
                     .accessibilityIdentifier("model-format-\(model.id)")
             }
-            if model.projectorURL != nil {
+            if model.canSee {
                 Image(systemName: "eye").font(.system(size: 11)).foregroundColor(.mutedInk)
                     .padding(inset(0, 5))
                     .accessibilityLabel("Can see images")

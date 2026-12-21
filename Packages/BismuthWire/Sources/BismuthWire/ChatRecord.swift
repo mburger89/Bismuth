@@ -126,6 +126,8 @@ public struct ChatRecord: Codable, Identifiable, Sendable, Equatable {
     public var taskCard: TaskCardState?
     /// Ids of user messages that were sent while the turn ran; nil in older files.
     public var steeredUserIDs: [String]?
+    /// True when the user collapsed this chat's tool pictures; nil otherwise.
+    public var hidesToolPictures: Bool?
     /// File format version; a file without one is version 1.
     public var version = ChatRecord.currentVersion
 
@@ -176,7 +178,7 @@ public struct ChatRecord: Codable, Identifiable, Sendable, Equatable {
     /// Keys inside known blocks that this build does not know, by block id, written back unchanged.
     public var blockExtras: [String: [String: RawJSON]] = [:]
 
-    private enum CodingKeys: String, CodingKey { case id, title, createdAt, updatedAt, modelID, blocks, version, permissionLevel, taskCard, steeredUserIDs }
+    private enum CodingKeys: String, CodingKey { case id, title, createdAt, updatedAt, modelID, blocks, version, permissionLevel, taskCard, steeredUserIDs, hidesToolPictures }
 
     private struct AnyKey: CodingKey {
         var stringValue: String
@@ -186,7 +188,7 @@ public struct ChatRecord: Codable, Identifiable, Sendable, Equatable {
         init?(intValue: Int) { nil }
     }
 
-    private static let knownTopKeys: Set<String> = ["id", "title", "createdAt", "updatedAt", "modelID", "blocks", "version", "permissionLevel", "taskCard", "steeredUserIDs"]
+    private static let knownTopKeys: Set<String> = ["id", "title", "createdAt", "updatedAt", "modelID", "blocks", "version", "permissionLevel", "taskCard", "steeredUserIDs", "hidesToolPictures"]
     private static let knownBlockKeys: Set<String> = ["kind", "id", "text", "modelName", "noticeKind", "record", "images"]
 
     private enum Slot: Decodable {
@@ -221,6 +223,7 @@ public struct ChatRecord: Codable, Identifiable, Sendable, Equatable {
         permissionLevel = try c.decodeIfPresent(PermissionLevel.self, forKey: .permissionLevel)
         taskCard = try c.decodeIfPresent(TaskCardState.self, forKey: .taskCard)
         steeredUserIDs = try c.decodeIfPresent([String].self, forKey: .steeredUserIDs)
+        hidesToolPictures = try c.decodeIfPresent(Bool.self, forKey: .hidesToolPictures)
         if case .object(let fields) = try RawJSON(from: decoder) {
             extraFields = fields.filter { !Self.knownTopKeys.contains($0.key) }
         }
@@ -247,6 +250,7 @@ public struct ChatRecord: Codable, Identifiable, Sendable, Equatable {
         try c.encodeIfPresent(permissionLevel, forKey: AnyKey("permissionLevel"))
         try c.encodeIfPresent(taskCard, forKey: AnyKey("taskCard"))
         try c.encodeIfPresent(steeredUserIDs, forKey: AnyKey("steeredUserIDs"))
+        try c.encodeIfPresent(hidesToolPictures, forKey: AnyKey("hidesToolPictures"))
         for (key, value) in extraFields where !Self.knownTopKeys.contains(key) {
             try c.encode(value, forKey: AnyKey(key))
         }

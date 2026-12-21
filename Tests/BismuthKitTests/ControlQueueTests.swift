@@ -292,7 +292,8 @@ private func queueEvents(_ client: TestClient) -> [[RemoteQueueItem]] {
             #expect(await terminal.request(.takeQueued(itemID: "q1")) == .takenMessage(itemID: "q1", text: "later", imageCount: 1))
             #expect(FileManager.default.fileExists(atPath: url.path))
             #expect(await terminal.request(.confirmTaken(itemID: "q1")) == .ok)
-            #expect(!FileManager.default.fileExists(atPath: url.path))
+            // The file is deleted in the background.
+            #expect(await waitUntil { !FileManager.default.fileExists(atPath: url.path) })
             session.stop()
         }
     }

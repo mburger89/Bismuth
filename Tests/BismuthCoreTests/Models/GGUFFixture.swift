@@ -5,6 +5,8 @@ enum GGUFFixture {
     enum Value {
         case u32(UInt32)
         case u64(UInt64)
+        case f32(Float)
+        case i32(Int32)
         case string(String)
         case u32Array([UInt32])
         case stringArray([String])
@@ -25,6 +27,8 @@ enum GGUFFixture {
             switch value {
             case .u32(let number): data.append(le(UInt32(4))); data.append(le(number))
             case .u64(let number): data.append(le(UInt32(10))); data.append(le(number))
+            case .f32(let number): data.append(le(UInt32(6))); data.append(le(number.bitPattern))
+            case .i32(let number): data.append(le(UInt32(5))); data.append(le(number))
             case .string(let text): data.append(le(UInt32(8))); data.append(str(text))
             case .u32Array(let list):
                 data.append(le(UInt32(9))); data.append(le(UInt32(4))); data.append(le(UInt64(list.count)))

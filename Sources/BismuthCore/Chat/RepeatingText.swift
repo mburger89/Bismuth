@@ -24,7 +24,7 @@ public struct RepeatingText: Sendable {
     /// The last `maxStretch` scalars of the block's text, as a ring.
     private var ring: [UInt32] = []
     /// `run[p]`: the length of the current run of positions where a scalar equals the one p places back.
-    private var run: [Int32] = []
+    private var run: [Int] = []
     private var seen = 0
 
     public init() {}
@@ -71,32 +71,40 @@ public struct RepeatingText: Sendable {
     private mutating func feed(_ text: String, stopAtHit: Bool) -> Hit? {
         if ring.isEmpty {
             ring = [UInt32](repeating: 0, count: Self.maxStretch)
-            run = [Int32](repeating: 0, count: Self.maxStretch + 1)
+            run = [Int](repeating: 0, count: Self.maxStretch + 1)
         }
         let cap = Self.maxStretch, minP = Self.minStretch, minTotal = Self.minRepeatedScalars
         var seen = self.seen
         var hit: Hit?
         var index = 0
-        ring.withUnsafeMutableBufferPointer { ring in
-            run.withUnsafeMutableBufferPointer { run in
+        ring.withUnsafeMutableBufferPointer { ringBuffer in
+            run.withUnsafeMutableBufferPointer { runBuffer in
+                // Raw pointers, Int counts and a while loop: this loop runs up to 512 times per scalar on the main actor, and in
+                // a debug build (every test run) a buffer subscript, an integer conversion or a range iterator is a call that
+                // costs many times the compare-and-add itself.
+                guard let ring = ringBuffer.baseAddress, let run = runBuffer.baseAddress else { return }
                 for scalar in text.unicodeScalars {
                     let x = scalar.value
-                    let top = min(seen, cap)
+                    let top = seen < cap ? seen : cap
                     var found = 0, foundRun = 0
-                    if top > 0 {
-                        // Position of the scalar p places back: (seen - p) mod cap, walked down without a division.
-                        var at = seen % cap
-                        for p in 1...top {
-                            at = at == 0 ? cap - 1 : at - 1
-                            let r = ring[at] == x ? run[p] &+ 1 : 0
+                    // Position of the scalar p places back: (seen - p) mod cap, walked down without a division.
+                    var at = seen % cap
+                    var p = 1
+                    while p <= top {
+                        at = at == 0 ? cap &- 1 : at &- 1
+                        if ring[at] == x {
+                            let r = run[p] &+ 1
                             run[p] = r
                             // Fires once, as the run passes the larger of 5 copies and 2000 scalars in all.
-                            if p >= minP, r >= Int32(4 &* p), found == 0, Int(r) == max(4 * p, minTotal - p),
+                            if found == 0, p >= minP, r >= 4 &* p, r == (4 &* p > minTotal &- p ? 4 &* p : minTotal &- p),
                                Self.isStretch(p, run, ring, seen, x) {
                                 found = p
-                                foundRun = Int(r)
+                                foundRun = r
                             }
+                        } else {
+                            run[p] = 0
                         }
+                        p &+= 1
                     }
                     index += 1
                     if found > 0, stopAtHit {
@@ -113,9 +121,9 @@ public struct RepeatingText: Sendable {
     }
 
     /// Whether a run of 4p at period p is a real stretch: not itself a shorter repeat, and holding a letter.
-    private static func isStretch(_ p: Int, _ run: UnsafeMutableBufferPointer<Int32>, _ ring: UnsafeMutableBufferPointer<UInt32>,
+    private static func isStretch(_ p: Int, _ run: UnsafeMutablePointer<Int>, _ ring: UnsafeMutablePointer<UInt32>,
                                   _ seen: Int, _ x: UInt32) -> Bool {
-        for q in 1..<minStretch where Int(run[q]) >= p - q { return false }
+        for q in 1..<minStretch where run[q] >= p - q { return false }
         if let u = Unicode.Scalar(x), isLetter(u) { return true }
         for k in 1..<p {
             if let u = Unicode.Scalar(ring[(seen - k) % maxStretch]), isLetter(u) { return true }

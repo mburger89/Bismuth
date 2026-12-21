@@ -27,11 +27,34 @@ public enum PromptEstimate {
     /// Room kept for the reply.
     public static func replyReserve(contextLength: Int) -> Int { min(2_048, contextLength / 8) }
 
-    /// Tokens one image may cost: a full-size one, and never more than the context allows an image.
+    /// The prompt size at which Bismuth compacts: the context less the reply reserve. The task card's context line and the
+    /// context marks measure against this, so "100%" is when compaction starts. The app's own status meter does not.
+    public static func usableLimit(contextLength: Int) -> Int { max(0, contextLength - replyReserve(contextLength: contextLength)) }
+
+    /// How much of the usable limit a prompt of `promptTokens` takes, in whole percent (rounded down, at most 100); nil when
+    /// either figure is unknown.
+    public static func usedPercent(promptTokens: Int, contextLength: Int) -> Int? {
+        let limit = usableLimit(contextLength: contextLength)
+        guard promptTokens > 0, limit > 0 else { return nil }
+        return min(100, promptTokens * 100 / limit)
+    }
+
+    /// Tokens one image may cost when the engine has not counted it: a full-size one, and never more than the context
+    /// allows an image. A counted path, and the projector's minimum, come from `ImageCosts`.
     private static func imageTokens(contextLength: Int) -> Int {
         let largest = ImageAttachment(name: "", file: "", pixelWidth: ImagePolicy.defaultLongestSide,
                                       pixelHeight: ImagePolicy.defaultLongestSide, byteCount: 0)
         return min(ImagePolicy.estimatedTokens(largest), ImagePolicy.cap(contextLength: contextLength))
+    }
+
+    /// Tokens a message's video moments cost: each one's counted or estimated frame, plus its time. An uncounted moment is
+    /// estimated as a 896 x 504 frame.
+    private static func clipTokens(_ clips: [[WireMoment]], imageCosts: ImageCosts) -> Int {
+        guard !clips.isEmpty else { return 0 }
+        let frame = ClipPolicy.frameTokens(width: 896, height: 504, longestSide: 896, costs: imageCosts)
+        return clips.reduce(0) { total, clip in
+            total + clip.reduce(0) { $0 + imageCosts.momentTokens(path: $1.paths.first, estimate: frame) + ClipPolicy.timeTokens }
+        }
     }
 
     /// Tokens added per message for its role header and end token.
@@ -66,17 +89,19 @@ public enum PromptEstimate {
     }
 
     /// Tokens `messages` cost: each one's content, call names and call arguments (at the margin), 8 per message, 24 per
-    /// call, and its images.
-    private static func tokens(of messages: ArraySlice<WireMessage>, contextLength: Int) -> Int {
+    /// call, and its images (each at its `imageCosts` price).
+    private static func tokens(of messages: ArraySlice<WireMessage>, contextLength: Int, imageCosts: ImageCosts) -> Int {
         var total = 0
         let image = imageTokens(contextLength: contextLength)
         for message in messages {
-            var chars = message.content.count
+            var chars = message.content.count + (message.reasoningContent?.count ?? 0)
             let calls = message.toolCalls ?? []
             for call in calls {
                 chars += call.name.count + CompactionPlanner.argumentChars(of: ToolCall(id: call.id, name: call.name, arguments: call.arguments))
             }
-            total += messageTokens(chars: chars, calls: calls.count) + (message.imagePaths?.count ?? 0) * image
+            total += messageTokens(chars: chars, calls: calls.count)
+                + (message.imagePaths ?? []).reduce(0) { $0 + imageCosts.tokens(path: $1, estimate: image) }
+                + clipTokens(message.clips ?? [], imageCosts: imageCosts)
         }
         return total
     }
@@ -105,7 +130,7 @@ public enum PromptEstimate {
         chars > 0 ? tokens(chars: chars) * toolsScale.numerator / toolsScale.denominator + toolsPreambleTokens : 0
     }
 
-    /// Tokens the card costs as a message of its own.
+    /// Tokens the card costs; counted with a message's overhead, a safe over-estimate now that it rides inside the newest message.
     private static func cardTokens(chars: Int) -> Int {
         chars > 0 ? tokens(chars: chars * contentMarginPercent / 100) + messageOverheadTokens : 0
     }
@@ -119,18 +144,20 @@ public enum PromptEstimate {
     /// model changed (`fingerprint`), or `newMessagesFrom` is nil. `toolsChars` is the full serialized tool JSON.
     public static func estimate(messages: [WireMessage], newMessagesFrom: Int?, baseline: PromptBaseline?, toolsChars: Int,
                                 card: String?, compactionID: String?, blockCount: Int, contextLength: Int,
-                                fingerprint: Int = 0) -> Int {
+                                fingerprint: Int = 0, imageCosts: ImageCosts = ImageCosts()) -> Int {
         let reserve = replyReserve(contextLength: contextLength)
         let cardChars = card?.count ?? 0
         if let baseline, let from = newMessagesFrom, baseline.compactionID == compactionID, baseline.fingerprint == fingerprint,
            blockCount >= baseline.blockCount {
-            let added = tokens(of: messages[min(max(from, 0), messages.count)...], contextLength: contextLength)
+            let added = tokens(of: messages[min(max(from, 0), messages.count)...], contextLength: contextLength, imageCosts: imageCosts)
             let cardGrowth = max(0, cardTokens(chars: cardChars) - cardTokens(chars: baseline.cardChars))
             return baseline.promptTokens + added + cardGrowth + reserve
         }
-        return tokens(of: messages[...], contextLength: contextLength) + toolsTokens(chars: toolsChars)
+        return tokens(of: messages[...], contextLength: contextLength, imageCosts: imageCosts) + toolsTokens(chars: toolsChars)
             + cardTokens(chars: cardChars) + reserve
     }
 
-    public static func needsCompaction(_ estimate: Int, contextLength: Int) -> Bool { estimate > contextLength }
+    public static func needsCompaction(_ estimate: Int, contextLength: Int) -> Bool {
+        estimate - replyReserve(contextLength: contextLength) > usableLimit(contextLength: contextLength)
+    }
 }

@@ -108,6 +108,7 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         try "hi".write(to: folder.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
         let r = try await rig(replies: [[readFileCall(folder.appendingPathComponent("a.txt").path)], ["The file says hi."]],
                               tools: [ReadFileTool()], level: .fullAccess, folder: folder)
+        defer { await r.finish() }
         await r.f.send("read it")
         let blocks = r.session.log.blocks
         #expect(blocks.count == 3)
@@ -119,12 +120,12 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(sent.last?.messages.contains { $0.role == "tool" } == true)
         #expect(sent.first?.tools?.map(\.name) == ["read_file", "task_update"])
         #expect(sent.first?.toolGrammar == true)
-        await r.finish()
     }
 
     @Test func askFirstWaitsThenRunsOnApprove() async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let r = try await rig(replies: [[callText("read_file")], ["done"]], tools: [stub], level: .askFirst)
+        defer { await r.finish() }
         r.f.app.current?.send("go")
         #expect(await waitUntil { r.records.first?.status == .awaitingApproval })
         #expect(stub.calls.isEmpty)
@@ -133,7 +134,6 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(r.records.first?.status == .done)
         #expect(stub.calls.count == 1)
         #expect(await r.f.permissions.settings.rules.isEmpty)
-        await r.finish()
     }
 
     @Test func stopRightAfterSendWhileAnotherHoldsTheLineReturnsPromptly() async throws {
@@ -154,6 +154,7 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
     @Test func stopDuringAToolCallDoesNotQueueBehindTheHolder() async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let r = try await rig(replies: [[callText("read_file")], ["done"]], tools: [stub], level: .askFirst)
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await waitUntil { r.records.first?.status == .awaitingApproval })
         let api = EngineTurnLine.Holder(id: UUID(), label: "api", isChat: false)
@@ -162,12 +163,12 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(await waitUntil(timeout: .seconds(1)) { !r.session.isGenerating })
         #expect(r.f.app.turnLine.waiting.isEmpty)
         r.f.app.turnLine.release(api.id)
-        await r.finish()
     }
 
     @Test func approvedChatResumesBeforeAQueuedAPIRequest() async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let r = try await rig(replies: [[callText("read_file")], ["done"]], tools: [stub], level: .askFirst)
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await waitUntil { r.records.first?.status == .awaitingApproval })
         let line = r.f.app.turnLine
@@ -192,12 +193,12 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(await waitUntil { line.current == api2 && api2Got })   // api2 gets the turn once the chat is done
         #expect(generatesWhenApi2Got == 2)   // and only after the chat's generate
         line.release(api2.id)
-        await r.finish()
     }
 
     @Test func theMacStaysAwakeThroughAnApprovalWaitAndIsReleasedAfterTheRun() async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let r = try await rig(replies: [[callText("read_file")], ["done"]], tools: [stub], level: .askFirst)
+        defer { await r.finish() }
         let backend = FakeSleepBackend()
         let clock = ManualClock()
         r.f.app.sleepGuard = SleepGuard(backend: backend, approvalCap: .seconds(7200), clock: clock)
@@ -210,12 +211,12 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(!r.f.app.sleepGuard.isHeld)
         #expect(backend.held == 0 && backend.acquired == 1)
         #expect(clock.sleeperCount == 0)
-        await r.finish()
     }
 
     @Test func stopDuringAnApprovalWaitReleasesTheMac() async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let r = try await rig(replies: [[callText("read_file")], ["done"]], tools: [stub], level: .askFirst)
+        defer { await r.finish() }
         let backend = FakeSleepBackend()
         r.f.app.sleepGuard = SleepGuard(backend: backend, clock: ManualClock())
         r.f.app.current?.send("go")
@@ -224,23 +225,23 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(await waitUntil { !r.session.isGenerating })
         #expect(!r.f.app.sleepGuard.isHeld)
         #expect(backend.held == 0)
-        await r.finish()
     }
 
     @Test func approveAlwaysWritesRule() async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let r = try await rig(replies: [[callText("read_file")], ["done"]], tools: [stub], level: .askFirst)
+        defer { await r.finish() }
         r.f.app.current?.send("go")
         #expect(await waitUntil { r.records.first?.status == .awaitingApproval })
         r.session.approve(r.toolIDs[0], always: true)
         #expect(await waitUntil { !r.session.isGenerating })
         #expect(await r.f.permissions.settings.rules["read_file"] == .always)
-        await r.finish()
     }
 
     @Test func denyFeedsDenialToModel() async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let r = try await rig(replies: [[callText("read_file")], ["ok then"]], tools: [stub], level: .askFirst)
+        defer { await r.finish() }
         r.f.app.current?.send("go")
         #expect(await waitUntil { r.records.first?.status == .awaitingApproval })
         r.session.deny(r.toolIDs[0])
@@ -248,18 +249,17 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(r.records.first?.status == .denied)
         #expect(stub.calls.isEmpty)
         #expect(r.params.last?.messages.last { $0.role == "tool" }?.content == "The user denied this tool call.")
-        await r.finish()
     }
 
     @Test func chatOnlySendsNoTools() async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let r = try await rig(replies: [["plain"]], tools: [stub], level: .chatOnly)
+        defer { await r.finish() }
         await r.f.send("hello")
         #expect(r.params.count == 1)
         #expect(r.params.first?.tools == nil)
         #expect(r.params.first?.toolGrammar == nil)
         #expect(r.texts == ["plain"])
-        await r.finish()
     }
 
     @Test func taintAsksForShellAfterWebEvenIfAlways() async throws {
@@ -267,6 +267,7 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         let shell = StubTool(name: "run_shell", group: .shell, readOnly: false)
         let r = try await rig(replies: [[callText("web_search")], [callText("run_shell")], ["done"]], tools: [web, shell],
                               level: .trusted, rules: ["run_shell": .always])
+        defer { await r.finish() }
         r.f.app.current?.send("go")
         #expect(await waitUntil { r.records.count == 2 && r.records[1].status == .awaitingApproval })
         #expect(r.records[0].status == .done)
@@ -274,7 +275,6 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(shell.calls.isEmpty)
         r.session.deny(r.toolIDs[1])
         #expect(await waitUntil { !r.session.isGenerating })
-        await r.finish()
     }
 
     @Test func newTurnIsUntainted() async throws {
@@ -283,22 +283,22 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         let shell = StubTool(name: "run_shell", group: .shell, readOnly: false)
         let r = try await rig(replies: [[callText("read_file")], ["read it"], [callText("run_shell")], ["ran it"]],
                               tools: [read, shell], level: .trusted, rules: ["run_shell": .always])
+        defer { await r.finish() }
         await r.f.send("look")
         #expect(read.calls.count == 1)
         await r.f.send("now run")
         #expect(shell.calls.count == 1)
         #expect(r.records.map(\.status) == [.done, .done])
-        await r.finish()
     }
 
     @Test func chatWithoutWebIsNotTainted() async throws {
         let shell = StubTool(name: "run_shell", group: .shell, readOnly: false)
         let r = try await rig(replies: [[callText("run_shell")], ["ran it"]], tools: [shell], level: .trusted,
                               rules: ["run_shell": .always])
+        defer { await r.finish() }
         await r.f.send("run")
         #expect(shell.calls.count == 1)
         #expect(r.records.first?.askReason == nil)
-        await r.finish()
     }
 
     @Test func taintCarriesAcrossMessagesAfterWeb() async throws {
@@ -306,6 +306,7 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         let shell = StubTool(name: "run_shell", group: .shell, readOnly: false)
         let r = try await rig(replies: [[callText("web_search")], ["read it"], [callText("run_shell")], ["ran it"]],
                               tools: [web, shell], level: .trusted, rules: ["run_shell": .always])
+        defer { await r.finish() }
         await r.f.send("search")
         #expect(web.calls.count == 1)
         r.f.app.current?.send("now run")
@@ -314,7 +315,6 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(shell.calls.isEmpty)
         r.session.deny(r.toolIDs[1])
         #expect(await waitUntil { !r.session.isGenerating })
-        await r.finish()
     }
 
     private func openAsk(url: String, level: PermissionLevel, rules: [String: ToolRule] = ["web_open": .always]) async throws -> (String?, Int) {
@@ -362,6 +362,7 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let bad = "<tool_call>{nope</tool_call>"
         let r = try await rig(replies: [[bad], [bad]], tools: [stub], level: .fullAccess)
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(r.records.count == 1)
         #expect(r.records.first?.status == .failed)
@@ -369,35 +370,35 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(r.records.first?.result?.hasSuffix("). Call the tool again with valid arguments.") == true)
         #expect(r.notices.last?.hasPrefix("The model kept writing tool calls Bismuth couldn't read: ") == true)
         #expect(r.params.count == 2)
-        await r.finish()
     }
 
     @Test func malformedThenValidContinues() async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let r = try await rig(replies: [["<tool_call>{nope</tool_call>"], [callText("read_file")], ["fine"]], tools: [stub],
                               level: .fullAccess)
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(r.records.map(\.status) == [.failed, .done])
         #expect(r.texts == ["fine"])
         let ids = r.records.map(\.call.id)
         #expect(Set(ids).count == ids.count)
-        await r.finish()
     }
 
     @Test func callInsideThinkingNeverRuns() async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let reply = "<think>I could \(callText("read_file"))</think>Done."
         let r = try await rig(replies: [[reply]], tools: [stub], level: .fullAccess)
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(r.records.isEmpty)
         #expect(stub.calls.isEmpty)
         #expect(r.texts == ["Done."])
-        await r.finish()
     }
 
     @Test func stopWhileAwaitingApproval() async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let r = try await rig(replies: [[callText("read_file")], ["never"]], tools: [stub], level: .askFirst)
+        defer { await r.finish() }
         r.f.app.current?.send("go")
         #expect(await waitUntil { r.records.first?.status == .awaitingApproval })
         r.session.stop()
@@ -405,7 +406,6 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(r.records.first?.status == .stopped)
         #expect(stub.calls.isEmpty)
         #expect(r.params.count == 1)
-        await r.finish()
     }
 
     /// Where the shell tool reported its process group and run marker.
@@ -421,6 +421,7 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         let shell = ShellTool(onSpawn: { pid, marker in box.set(pid, marker) })
         let r = try await rig(replies: [[callText("run_shell", ["command": "sleep 100 & sleep 100"])], ["never"]],
                               tools: [shell], level: .fullAccess)
+        defer { await r.finish() }
         r.f.app.current?.send("go")
         #expect(await waitUntil { box.spawned != nil })
         let (pgid, marker) = try #require(box.spawned)
@@ -430,12 +431,12 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(r.records.first?.status == .stopped)
         #expect(kill(-pgid, 0) == -1 && errno == ESRCH)
         #expect(ProcessSweep.find(marker: marker).isEmpty)
-        await r.finish()
     }
 
     @Test(arguments: [false, true]) func approveThenStopNeverRuns(always: Bool) async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let r = try await rig(replies: [[callText("read_file")], ["never"]], tools: [stub], level: .askFirst)
+        defer { await r.finish() }
         r.f.app.current?.send("go")
         #expect(await waitUntil { r.records.first?.status == .awaitingApproval })
         r.session.approve(r.toolIDs[0], always: always)
@@ -444,7 +445,6 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(r.records.first?.status == .stopped)
         #expect(stub.calls.isEmpty)
         #expect(r.params.count == 1)
-        await r.finish()
     }
 
     @Test func policyDenyIsSentWithItsOwnReason() async throws {
@@ -452,6 +452,7 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         let b = StubTool(name: "list_directory", group: .files, readOnly: true)
         let r = try await rig(replies: [[callText("read_file") + callText("list_directory")], ["done"]], tools: [a, b],
                               level: .askFirst)
+        defer { await r.finish() }
         r.f.app.current?.send("go")
         #expect(await waitUntil { r.records.first?.status == .awaitingApproval })
         // The user rules the second tool out while the first waits.
@@ -464,16 +465,15 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(r.records.map(\.status) == [.done, .denied])
         let tools = r.params.last?.messages.filter { $0.role == "tool" }.map(\.content)
         #expect(tools == ["ok", "Blocked by your rule for list_directory."])
-        await r.finish()
     }
 
     @Test func unreadableCallKeepsStreamOrder() async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let r = try await rig(replies: [["<tool_call>{nope</tool_call>" + callText("read_file")], ["fine"]], tools: [stub],
                               level: .fullAccess)
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(r.records.map(\.status) == [.failed, .done])
-        await r.finish()
     }
 
     @Test func stopWhileWaitingForTheEngineReturnsTheComposer() async throws {
@@ -497,6 +497,7 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
     @Test func reopenedChatShowsNotRun() async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
         let r = try await rig(replies: [["next"]], tools: [stub], level: .askFirst)
+        defer { await r.finish() }
         // A chat saved while a call waited for approval.
         let call = ToolCall(id: "call-1", name: "read_file", arguments: [:])
         let saved = ChatBlock.tool(id: "k2", record: ToolBlockRecord(call: call, status: .awaitingApproval))
@@ -517,7 +518,6 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(message?.content == "Not run.")
         #expect(message?.toolCallID == "call-1")
         #expect(reopened.log.blocks.contains { if case .assistantText(_, "next", _) = $0 { true } else { false } })
-        await r.finish()
     }
 
     // MARK: - P14 (D): the repeat-read note
@@ -531,6 +531,7 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
                                         [callText("read_file", ["path": path, "offset": 2])], ["done"],
                                         [readFileCall(path)], ["done"], [readFileCall(path)], ["done"]],
                               tools: [ReadFileTool()], level: .fullAccess, folder: folder)
+        defer { await r.finish() }
         await r.f.send("read it twice")
         let note = "[Bismuth: you already read this file at step 1, and it hasn't changed.]"
         #expect(r.records.map(\.status) == [.done, .done, .done])
@@ -549,7 +550,6 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         #expect(r.records[3].result?.hasPrefix("[Bismuth:") == false)
         await r.f.send("and again")
         #expect(r.records[4].result?.hasPrefix("[Bismuth: you already read this file at step 4, and it hasn't changed.]\n") == true)
-        await r.finish()
     }
 
     @Test func failedReadsGetNoNoteAndCountForNothing() async throws {
@@ -559,6 +559,7 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         let r = try await rig(replies: [[readFileCall(path)], ["missing"], [readFileCall(path)], [readFileCall(path)], ["done"],
                                         [readFileCall(path)], ["gone"]],
                               tools: [ReadFileTool()], level: .fullAccess, folder: folder)
+        defer { await r.finish() }
         // A read of a file that isn't there fails, and gives the later reads nothing to repeat.
         await r.f.send("read it")
         #expect(r.records[0].status == .failed)
@@ -571,7 +572,6 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         await r.f.send("and again")
         #expect(r.records[3].status == .failed)
         #expect(r.records[3].result?.hasPrefix("[Bismuth:") == false)
-        await r.finish()
     }
 
     @Test func partialReadsRepeatOnlyForTheSameRange() async throws {
@@ -583,13 +583,13 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
                                         [callText("read_file", ["path": path, "offset": 2, "limit": 1])],
                                         [callText("read_file", ["path": path, "limit": 1])], ["done"]],
                               tools: [ReadFileTool()], level: .fullAccess, folder: folder)
+        defer { await r.finish() }
         await r.f.send("read it a line at a time")
         #expect(r.records.map(\.status) == [.done, .done, .done])
         // A part of the file is not the whole: the next part is new, the same part again is a repeat.
         #expect(r.records[0].result?.hasPrefix("one\n[… 2 more lines. Call read_file with offset 2.]") == true)
         #expect(r.records[1].result?.hasPrefix("[Bismuth:") == false)
         #expect(r.records[2].result?.hasPrefix("[Bismuth: you already read this file at step 1, and it hasn't changed.]\none") == true)
-        await r.finish()
     }
 
     @Test func repeatReadNoteForgetsReadsNoLongerInTheChat() async throws {
@@ -598,12 +598,12 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         try "text".write(to: file, atomically: true, encoding: .utf8)
         let r = try await rig(replies: [[readFileCall(file.path)], ["done"], [readFileCall(file.path)], ["done"]],
                               tools: [ReadFileTool()], level: .fullAccess, folder: folder)
+        defer { await r.finish() }
         await r.f.send("read it")
         let first = try #require(r.session.log.blocks.first { if case .user = $0 { true } else { false } })
         // Editing the first message drops the earlier read, so the new one gets no note.
         r.session.edit(first.id, newText: "read it, please")
         #expect(await waitUntil { !r.session.isGenerating && r.records.count == 1 && r.records[0].status == .done })
         #expect(r.records[0].result == "text")
-        await r.finish()
     }
 }

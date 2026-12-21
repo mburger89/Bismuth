@@ -221,16 +221,18 @@ extension ChatSession {
         let known = promptBaseline
         let messages = params.messages
         let card = params.taskCard
+        var imageCosts = app?.currentImageCosts ?? ImageCosts()
+        imageCosts.estimated = lastImageContext?.costs.estimated ?? [:]
         if let known, known.baseline.compactionID == compactionID, known.baseline.fingerprint == fingerprint,
            blockCount >= known.baseline.blockCount {
             return PromptEstimate.estimate(messages: messages, newMessagesFrom: known.messageCount, baseline: known.baseline,
                                            toolsChars: toolsChars, card: card, compactionID: compactionID, blockCount: blockCount,
-                                           contextLength: contextLength, fingerprint: fingerprint)
+                                           contextLength: contextLength, fingerprint: fingerprint, imageCosts: imageCosts)
         }
         return await Task.detached {
             PromptEstimate.estimate(messages: messages, newMessagesFrom: nil, baseline: nil, toolsChars: toolsChars, card: card,
                                     compactionID: compactionID, blockCount: blockCount, contextLength: contextLength,
-                                    fingerprint: fingerprint)
+                                    fingerprint: fingerprint, imageCosts: imageCosts)
         }.value
     }
 
@@ -242,6 +244,8 @@ extension ChatSession {
            percent != contextPercent {
             contextPercent = percent
         }
+        if result.promptTokens > 0 { contextUsed = result.promptTokens }
+        lastGeneratedTokens = result.generatedTokens
         replyMeter.add(result)
         if let speed = replyMeter.tokensPerSecond, speed != replySpeed { replySpeed = speed }
     }
@@ -286,8 +290,9 @@ extension ChatSession {
         // What the next prompt carries besides the chat: the tools (with `recall`, offered from the compaction on), the system
         // prompt and the live card. The planner keeps the prompt after the compaction under its target with these counted.
         let fixed = fixedPromptTokens(tools: tools, systemPrompt: settings.systemPrompt, contextLength: length)
+        let pictures = await plannerPictureCost(app: app)
         let input = await Task.detached {
-            Self.summaryInput(blocks: blocks, card: card, contextLength: length, fixedTokens: fixed)
+            Self.summaryInput(blocks: blocks, card: card, contextLength: length, fixedTokens: fixed, pictureCost: pictures)
         }.value
         if stopRequested { return .stopped }
         guard let input else { return .nothingToCover }
@@ -295,6 +300,7 @@ extension ChatSession {
         let cap = CompactionPlanner.summaryCapTokens(contextLength: length)
         var summary = input.previousSummary
         var failed = input.chunks.isEmpty
+        var droppedLoad = false
         let pieces = Double(max(1, input.chunks.count))
         for (done, chunk) in input.chunks.enumerated() {
             if stopRequested { return .stopped }
@@ -307,17 +313,23 @@ extension ChatSession {
             var raw = ""
             var finished: GenerateResult?
             do {
-                for try await event in await app.engine.generate(params) {
-                    switch event {
-                    case .text(let piece):
-                        raw += piece
-                        let written = Double(CompactionPlanner.tokens(chars: raw.utf8.count)) / Double(max(1, cap))
-                        noteCompactionProgress((Double(done) + min(1, written)) / pieces)
-                    case .finished(let result): finished = result
+                for try await batch in await app.engine.generateBatches(params) {
+                    for event in batch {
+                        switch event {
+                        case .text(let piece):
+                            raw += piece
+                            let written = Double(CompactionPlanner.tokens(chars: raw.utf8.count)) / Double(max(1, cap))
+                            noteCompactionProgress((Double(done) + min(1, written)) / pieces)
+                        case .finished(let result): finished = result
+                        }
                     }
                 }
             } catch {
                 if stopRequested { return .stopped }
+                if case .rpc(let rpc)? = error as? EngineError, rpc.code == EngineErrorCode.engineNeedsReload {
+                    app.engineDidStop()
+                    droppedLoad = true
+                }
                 failed = true
                 break
             }
@@ -331,6 +343,9 @@ extension ChatSession {
             noteCompactionProgress(Double(done + 1) / pieces)
         }
 
+        // The engine dropped the broken load: load the model again here, so the step that follows does not meet the error.
+        if droppedLoad { _ = await app.ensureLoaded(model, notify: self) }
+
         let record = CompactionRecord(summary: failed ? SummaryRequest.failedSummary(keeping: summary) : (summary ?? SummaryRequest.standIn),
                                       summarySkipped: failed, covered: input.plan.covered, clipped: input.plan.clipped,
                                       coveredSteps: input.plan.coveredSteps, trigger: trigger, hint: hint,
@@ -340,6 +355,8 @@ extension ChatSession {
         app.persist(self)
         noteCompaction(model: model, app: app)
         if contextPercent != nil { contextPercent = nil }
+        contextUsed = nil
+        contextMarks.reset()
         return .done
     }
 
@@ -353,8 +370,9 @@ extension ChatSession {
 
     /// The plan and what the summary request is built from. A pure function of the chat, run off the main actor.
     nonisolated private static func summaryInput(blocks: [ChatBlock], card: TaskCard, contextLength: Int,
-                                                 fixedTokens: Int) -> SummaryInput? {
-        guard let plan = CompactionPlanner.plan(blocks: blocks, contextLength: contextLength, fixedTokens: fixedTokens) else { return nil }
+                                                 fixedTokens: Int, pictureCost: ((ChatBlock) -> Int)? = nil) -> SummaryInput? {
+        guard let plan = CompactionPlanner.plan(blocks: blocks, contextLength: contextLength, fixedTokens: fixedTokens,
+                                                pictureCost: pictureCost) else { return nil }
         let (chunks, dropped) = SummaryRequest.transcript(blocks: blocks, coveredIDs: plan.coveredIDs, contextLength: contextLength)
         // The card as it will stand after this compaction: the live part and the pinned part, which together fit the budget the
         // chunk size was worked out for.

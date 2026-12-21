@@ -165,9 +165,41 @@ package enum EngineReply {
         messages.flatMap { $0.imagePaths ?? [] }
     }
 
-    /// The error for a request that carries images when the model cannot see them; nil when the request can go ahead.
+    /// One thing the model is shown, in prompt order: a picture, or a video moment whose frames merge into one chunk (a
+    /// moment with a single frame sends it twice) or, for a model that does not merge, just its first frame as a picture.
+    package enum MediaInput: Equatable, Sendable {
+        case picture(String)
+        case moment(frames: [String], merged: Bool)
+
+        /// The files this input reads, in marker order.
+        package var paths: [String] {
+            switch self {
+            case .picture(let path): [path]
+            case .moment(let frames, _): frames
+            }
+        }
+    }
+
+    /// Every picture and moment of the messages in the order their markers are inserted: per message all pictures, then
+    /// its clips' moments in order. A moment with no frame is left out, as `PromptRenderer.insertingMarkers` leaves it out.
+    /// `merging` is true where the engine merges a moment's two frames.
+    package static func mediaInputs(in messages: [WireMessage], merging: Bool) -> [MediaInput] {
+        messages.flatMap { message -> [MediaInput] in
+            let pictures = (message.imagePaths ?? []).map { MediaInput.picture($0) }
+            let moments = PromptRenderer.moments(of: message).map { moment -> MediaInput in
+                let first = moment.paths[0]
+                return merging ? .moment(frames: [first, moment.paths.count > 1 ? moment.paths[1] : first], merged: true)
+                               : .moment(frames: [first], merged: false)
+            }
+            return pictures + moments
+        }
+    }
+
+    /// The error for a request that carries images or videos when the model cannot see them; nil when the request can go ahead.
     package static func imageError(for messages: [WireMessage], canSeeImages: Bool) -> String? {
-        !canSeeImages && !imagePaths(in: messages).isEmpty ? "This model can't see images." : nil
+        guard !canSeeImages else { return nil }
+        let hasClips = messages.contains { !PromptRenderer.moments(of: $0).isEmpty }
+        return !imagePaths(in: messages).isEmpty || hasClips ? "This model can't see images." : nil
     }
 
     /// Writes `<prefix>: <line>` to stderr.

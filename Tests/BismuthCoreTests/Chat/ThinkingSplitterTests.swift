@@ -51,6 +51,20 @@ import Testing
         #expect(run(["x</think>y"], startsInThinking: true) == [.thinking("x"), .answer("y")])
     }
 
+    @Test func anOpeningTagInAReplyThatStartsInThinkingIsDropped() {
+        #expect(run(["<think>\nx</think>y"], startsInThinking: true) == [.thinking("x"), .answer("y")])
+        #expect(run(["<thi", "nk>x", "</think>y"], startsInThinking: true) == [.thinking("x"), .answer("y")])
+        #expect(run(["\n<think>", "x</think>y"], startsInThinking: true) == [.thinking("x"), .answer("y")])
+    }
+
+    @Test func aLaterOpeningTagIsLiteralInThinkingThatStartedOpen() {
+        #expect(run(["a<think>b</think>c"], startsInThinking: true) == [.thinking("a<think>b"), .answer("c")])
+    }
+
+    @Test func aHeldPartOfTheTagThatTurnsOutPlainIsKept() {
+        #expect(run(["<th", "ink about it</think>y"], startsInThinking: true) == [.thinking("<think about it"), .answer("y")])
+    }
+
     @Test func orphanCloseTagReclassifiesWhatCameBefore() {
         #expect(run(["thought</think>answer"]) == [.answer("thought"), .reclassifyAsThinking, .answer("answer")])
     }

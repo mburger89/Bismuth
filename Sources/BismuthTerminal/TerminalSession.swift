@@ -86,6 +86,9 @@ public final class TerminalSession {
     /// An error notice arrived after the first send: a one-shot run that ended in one exits 1.
     var sawErrorNotice = false
     var showThinking = false
+    /// The tool blocks seen so far, in order, to tell a call that waits for an earlier one from one that runs.
+    var toolOrder: [String] = []
+    var toolRecords: [String: ToolBlockRecord] = [:]
     var toolPrinted: [String: Bool] = [:]  // block id to "its result is printed" (false: only the header is)
     var stepNumbers: [String: Int] = [:]
     var stepBlocks: [Int: String] = [:]

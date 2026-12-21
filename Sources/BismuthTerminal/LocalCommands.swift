@@ -66,7 +66,7 @@ enum LocalCommands {
             }
         case "/show": return Int(argument).map(LocalCommand.show) ?? .usage("Use /show <step number>.")
         case "/more": return .more
-        case "/attach": return argument.isEmpty ? .usage("Use /attach <path to an image>.") : .attach(argument)
+        case "/attach": return argument.isEmpty ? .usage("Use /attach <path to an image or video>.") : .attach(argument)
         case "/chats": return .chats
         case "/open": return argument.isEmpty ? .usage("Use /open <number or title>. /chats lists them.") : .open(argument)
         case "/new": return .new(argument.isEmpty ? nil : argument)
@@ -124,7 +124,7 @@ enum LocalCommands {
         Entry(names: ["/thinking"], argument: "show|hide", help: "show the thinking text here, or a count"),
         Entry(names: ["/show"], argument: "N", help: "the full result of step N"),
         Entry(names: ["/more"], argument: "", help: "earlier messages"),
-        Entry(names: ["/attach"], argument: "<path>", help: "add an image to your next message"),
+        Entry(names: ["/attach"], argument: "<path>", help: "add an image or video to your next message"),
         Entry(names: ["/chats"], argument: "", help: "list chats, numbered"),
         Entry(names: ["/open"], argument: "<n|title>", help: "switch to a chat"),
         Entry(names: ["/new"], argument: "[message]", help: "start a new chat"),

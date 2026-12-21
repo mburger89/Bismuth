@@ -112,7 +112,7 @@ import Testing
         // Age the cache the way the first fix left it: lazyBytes 0, no scan version.
         var text = try String(contentsOf: cacheFile, encoding: .utf8)
         text = text.replacingOccurrences(of: "\"lazyBytes\":5368709120", with: "\"lazyBytes\":0")
-        text = text.replacingOccurrences(of: "\"lazyScanVersion\":2", with: "\"lazyScanVersion\":1")
+        text = text.replacingOccurrences(of: "\"lazyScanVersion\":3", with: "\"lazyScanVersion\":1")
         try text.write(to: cacheFile, atomically: true, encoding: .utf8)
         #expect(text.contains("\"lazyBytes\":0"))
         #expect(ModelCatalog(roots: roots, cacheFile: cacheFile).scan().first?.info?.lazyBytes == Int64(5 * gib))

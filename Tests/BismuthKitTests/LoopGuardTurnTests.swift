@@ -108,45 +108,49 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
     @Test func secondSameResultGetsTheNote() async throws {
         let tool = ScriptedTool(name: "stub_tool")
         let r = try await rig(replies: same(2), tools: [tool])
+        defer { await r.finish() }
         await r.f.send("go")
+        try #require(r.records.count > 1)
         #expect(r.records[1].result == LoopGuard.note(step: 1) + "\nok")
         #expect(r.records[0].result == "ok")
         #expect(tool.runs == 2)
-        await r.finish()
     }
 
     @Test func thirdIsSkipped() async throws {
         let tool = ScriptedTool(name: "stub_tool")
         let r = try await rig(replies: same(3), tools: [tool])
+        defer { await r.finish() }
         await r.f.send("go")
         let skip = LoopGuard.skipNote(steps: [1, 2])
         #expect(tool.runs == 2)
+        try #require(r.records.count > 2)
         #expect(r.records[2].status == .done)
         #expect(r.records[2].result == skip)
         #expect(r.params.last?.messages.last { $0.role == "tool" }?.content == skip)
-        await r.finish()
     }
 
     @Test func fourthPauses() async throws {
         let tool = ScriptedTool(name: "stub_tool")
         let r = try await rig(replies: same(4), tools: [tool])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         #expect(r.notices.last == "The model is repeating itself.")
         #expect(r.session.log.blocks.last?.id == r.session.pausedNoticeID)
         #expect(r.session.isGenerating)
         #expect(tool.runs == 2)
+        try #require(r.records.count > 3)
         #expect(r.records[3].result == LoopGuard.skipNote(steps: [1, 2]))
         #expect(r.f.app.awaitingApprovalChatIDs.contains(r.session.id))
         #expect(r.f.app.turnLine.current == nil)
         r.session.stop()
         #expect(await r.waitDone())
-        await r.finish()
     }
 
     @Test func continueResumesWithCountsKept() async throws {
         let tool = ScriptedTool(name: "stub_tool")
         let r = try await rig(replies: same(4), tools: [tool])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         r.session.continueReply()
@@ -155,12 +159,12 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
         #expect(r.session.log.blocks.contains { if case .assistantText(_, "Done.", _) = $0 { true } else { false } })
         #expect(r.f.app.awaitingApprovalChatIDs.isEmpty)
         #expect(r.f.app.sleepGuard.isHeld == false)
-        await r.finish()
     }
 
     @Test func aSecondPauseAfterContinue() async throws {
         let tool = ScriptedTool(name: "stub_tool")
         let r = try await rig(replies: same(5), tools: [tool])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         r.session.continueReply()
@@ -168,7 +172,6 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
         r.session.continueReply()
         #expect(await r.waitDone())
         #expect(r.notices.filter { $0 == "The model is repeating itself." }.count == 2)
-        await r.finish()
     }
 
     @Test func readFileKeepsItsOwnNote() async throws {
@@ -180,21 +183,23 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
         try "hello".write(to: file, atomically: true, encoding: .utf8)
         let call = callText("read_file", ["path": file.path])
         let r = try await rig(replies: same(3, call), tools: [ReadFileTool()], readable: folder)
+        defer { await r.finish() }
         await r.f.send("go")
+        try #require(r.records.count > 2)
         let second = try #require(r.records[1].result)
         #expect(second.hasPrefix("[Bismuth: you already read this file at step 1"))
         #expect(!second.contains("this exact call"))
         #expect(r.records[2].result == LoopGuard.skipNote(steps: [1, 2]))
-        await r.finish()
     }
 
     @Test func failedReadsStillGetTheGuardNote() async throws {
         let call = callText("read_file", ["path": "/nonexistent-loop-fix/none.txt"])
         let r = try await rig(replies: same(2, call), tools: [ReadFileTool()])
+        defer { await r.finish() }
         await r.f.send("go")
+        try #require(r.records.count > 1)
         let second = try #require(r.records[1].result)
         #expect(second.hasPrefix(LoopGuard.note(step: 1)))
-        await r.finish()
     }
 
     @Test func twoToolCyclePauses() async throws {
@@ -203,25 +208,26 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
         let replies = [[callText("tool_a")], [callText("tool_b")], [callText("tool_a")], [callText("tool_b")],
                        [callText("tool_a")], [callText("tool_b")], ["Done."]]
         let r = try await rig(replies: replies, tools: [a, b])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         #expect(r.records.count == 6)
         #expect(a.runs == 2 && b.runs == 2)
         r.session.stop()
         #expect(await r.waitDone())
-        await r.finish()
     }
 
     @Test func alternatingResultsCyclePauses() async throws {
         let tool = ScriptedTool(name: "stub_tool", answers: ["x", "y", "x", "y", "x", "y"])
         let r = try await rig(replies: same(6), tools: [tool])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
+        try #require(r.records.count > 3)
         #expect(r.records[3].result == LoopGuard.note(step: 2) + "\ny")
         #expect(r.records.count == 6)
         r.session.stop()
         #expect(await r.waitDone())
-        await r.finish()
     }
 
     @Test func pauseSettlesTheRestOfTheStep() async throws {
@@ -229,20 +235,21 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
         let other = ScriptedTool(name: "other_tool")
         let step = [String](repeating: callText(), count: 4) + [callText("other_tool")]
         let r = try await rig(replies: [[step.joined(separator: "\n")], ["Done."]], tools: [tool, other])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
-        #expect(r.records.count == 5)
+        try #require(r.records.count == 5)
         #expect(r.records[3].result == LoopGuard.skipNote(steps: [1, 2]))
         #expect(r.records[4].status == .notRun)
         #expect(other.runs == 0)
         r.session.stop()
         #expect(await r.waitDone())
-        await r.finish()
     }
 
     @Test func deniedCallsAreAskedAgain() async throws {
         let tool = ScriptedTool(name: "stub_tool", readOnly: false, group: .shell)
         let r = try await rig(replies: same(3), tools: [tool], level: .askFirst)
+        defer { await r.finish() }
         r.session.send("go")
         for index in 0..<3 {
             #expect(await waitUntil { r.records.count > index && r.records[index].status == .awaitingApproval })
@@ -251,34 +258,34 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
         #expect(await r.waitDone())
         #expect(r.records.allSatisfy { $0.status == .denied && $0.result == ToolTurn.denied })
         #expect(tool.runs == 0)
-        await r.finish()
     }
 
     @Test func newMessageStartsFresh() async throws {
         let tool = ScriptedTool(name: "stub_tool")
         let r = try await rig(replies: [[callText()], [callText()], ["Done."], [callText()], ["Done again."]], tools: [tool])
+        defer { await r.finish() }
         await r.f.send("one")
         await r.f.send("two")
-        #expect(r.records.count == 3)
+        try #require(r.records.count == 3)
         #expect(r.records[2].result == "ok")
         #expect(tool.runs == 3)
-        await r.finish()
     }
 
     @Test func changingResultIsNeverSkipped() async throws {
         let tool = ScriptedTool(name: "stub_tool", answers: (1...5).map { "n=\($0)" })
         let r = try await rig(replies: same(5), tools: [tool])
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(tool.runs == 5)
         #expect(r.records.map(\.result) == (1...5).map { "n=\($0)" })
         #expect(!r.notices.contains("The model is repeating itself."))
-        await r.finish()
     }
 
     @Test(arguments: [ChatSession.StopOrigin.user, .modelSwitch])
     func stopWhilePausedEnds(origin: ChatSession.StopOrigin) async throws {
         let tool = ScriptedTool(name: "stub_tool")
         let r = try await rig(replies: same(4), tools: [tool])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         r.session.stop(origin: origin)
@@ -287,12 +294,12 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
         #expect(r.f.app.awaitingApprovalChatIDs.isEmpty)
         #expect(r.f.app.sleepGuard.isHeld == false)
         #expect(r.session.pausedNoticeID == nil)
-        await r.finish()
     }
 
     @Test func typedMessageWhilePausedSteers() async throws {
         let tool = ScriptedTool(name: "stub_tool")
         let r = try await rig(replies: same(4, then: [[callText()], ["Done."]]), tools: [tool])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         guard case .queued = r.session.submit("try another way", images: []) else { Issue.record("not queued"); return }
@@ -304,7 +311,6 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
         #expect(r.session.isStopping == false)
         #expect(tool.runs == 3)
         #expect(r.notices.filter { $0 == "The model is repeating itself." }.count == 1)
-        await r.finish()
     }
 
     @Test func steerWhosePicturesDontFitStaysPaused() async throws {
@@ -321,7 +327,7 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
             let small = try f.model(AppFixture.small)
             var settings = f.app.modelSettings(for: small)
             settings.contextLength = 2_048
-            f.app.updateSettings(settings, for: small)
+            f.app.updateByHand(settings, for: small)
             await f.app.select(model: small)
             let session = try #require(f.app.current)
             session.permissionLevel = .fullAccess
@@ -332,7 +338,7 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
             #expect(await waitUntil { session.ui.composer.error == ChatSession.steerImagesDontFit })
             #expect(session.pausedNoticeID != nil)
             #expect(session.queue.items.map(\.id) == [id])
-            #expect(session.queue.items[0].state == .queued)
+            #expect(session.queue.items.first?.state == .queued)
             session.stop()
             #expect(await waitUntil { !session.isGenerating })
         } catch {
@@ -345,11 +351,11 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
     @Test func stepLimitWinsOverPause() async throws {
         let tool = ScriptedTool(name: "stub_tool")
         let r = try await rig(replies: same(4, then: []), tools: [tool], limit: 4)
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(r.notices.last == ToolTurn.stepCapNotice(4))
         #expect(!r.notices.contains("The model is repeating itself."))
         #expect(r.session.pausedNoticeID == nil)
-        await r.finish()
     }
 
     // MARK: Final-review fixes
@@ -359,22 +365,23 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
         let shot = ScriptedTool(name: "screenshot", answers: [""])
         shot.pictures = (1...4).map { Data("picture-\($0)".utf8) }
         let r = try await rig(replies: same(4, callText("screenshot")), tools: [shot])
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(shot.runs == 4)
         #expect(r.records.allSatisfy { $0.result == "" && $0.status == .done })
         #expect(!r.notices.contains("The model is repeating itself."))
-        await r.finish()
     }
 
     @Test func screenshotsWithTheSamePictureAreNotedThenSkipped() async throws {
         let shot = ScriptedTool(name: "screenshot", answers: [""])
         shot.pictures = [Data("same".utf8)]
         let r = try await rig(replies: same(3, callText("screenshot")), tools: [shot])
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(shot.runs == 2)
+        try #require(r.records.count > 2)
         #expect(r.records[1].result == LoopGuard.note(step: 1) + "\n")
         #expect(r.records[2].result == LoopGuard.skipNote(steps: [1, 2]))
-        await r.finish()
     }
 
     @Test func differentModelImageFilesAreNeverTheSame() async throws {
@@ -409,12 +416,13 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
         let tool = ScriptedTool(name: "stub_tool", answers: ["boom"])
         tool.fails = true
         let r = try await rig(replies: same(3, callText("stub_tool", ["q": "v"])), tools: [tool])
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(tool.runs == 2)
+        try #require(r.records.count > 2)
         #expect(r.records[2].result == LoopGuard.skipNote(steps: [1, 2]))
         #expect(r.records[2].status == .failed)
         #expect(TaskFacts.facts(from: r.session.log.blocks, covering: nil).map(\.step) == [1, 2])
-        await r.finish()
     }
 
     @Test func runTestsEditRunTestsIsNeverSkipped() async throws {
@@ -426,23 +434,23 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
             if round < 3 { replies.append([callText("edit", ["n": round])]) }
         }
         let r = try await rig(replies: replies + [["Done."]], tools: [tests, edit])
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(tests.runs == 3)
         let runs = r.records.filter { $0.call.name == "run_tests" }
         #expect(runs.allSatisfy { $0.result == "fail X" })
         #expect(!r.notices.contains("The model is repeating itself."))
-        await r.finish()
     }
 
     @Test func identicalShellFourTimesStillPauses() async throws {
         let tool = ScriptedTool(name: "run_tests", answers: ["fail X"], readOnly: false, group: .shell)
         let r = try await rig(replies: same(4, callText("run_tests")), tools: [tool])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         #expect(tool.runs == 2)
         r.session.stop()
         #expect(await r.waitDone())
-        await r.finish()
     }
 
     @Test func readOnlyRereadsInterleavedStillLoop() async throws {
@@ -452,14 +460,15 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
                        [callText("other_read")], [callText("list_directory")], [callText("other_read")],
                        [callText("list_directory")], ["Done."]]
         let r = try await rig(replies: replies, tools: [reread, other])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         #expect(reread.runs == 2)
         let lists = r.records.filter { $0.call.name == "list_directory" }
+        try #require(lists.count > 2)
         #expect(lists[1].result == LoopGuard.note(step: 1) + "\na b")
         #expect(lists[2].result == LoopGuard.skipNote(steps: [1, 3]))
         r.session.stop()
         #expect(await r.waitDone())
-        await r.finish()
     }
 }

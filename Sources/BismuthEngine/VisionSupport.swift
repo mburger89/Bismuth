@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import BismuthCore
+import BismuthEngineCommon
 import llama
 
 /// An owned `mtmd_input_chunks`: a prompt split into text and image chunks. Freed on deinit.
@@ -15,9 +16,12 @@ final class MediaPrompt: @unchecked Sendable {
     var chunkCount: Int { mtmd_input_chunks_size(chunks) }
     /// Positions the prompt spans; differs from `tokenCount` for M-RoPE models.
     let positionCount: Int
+    /// KV cells each image takes, in prompt order.
+    let imageTokenCounts: [Int]
 
     init(chunks: OpaquePointer) throws {
         self.chunks = chunks
+        var imageTokenCounts: [Int] = []
         var items: [PromptItem] = []
         var segments: [(isImage: Bool, items: Range<Int>)] = []
         for index in 0..<mtmd_input_chunks_size(chunks) {
@@ -33,6 +37,7 @@ final class MediaPrompt: @unchecked Sendable {
             case MTMD_INPUT_CHUNK_TYPE_IMAGE:
                 let id = mtmd_input_chunk_get_id(chunk).map { String(cString: $0) } ?? ""
                 segments.append((true, items.count..<items.count + 1))
+                imageTokenCounts.append(Int(mtmd_input_chunk_get_n_tokens(chunk)))
                 items.append(.image(id: id, nPos: Int(mtmd_input_chunk_get_n_pos(chunk))))
             default:
                 mtmd_input_chunks_free(chunks)
@@ -41,6 +46,7 @@ final class MediaPrompt: @unchecked Sendable {
         }
         self.items = items
         self.segments = segments
+        self.imageTokenCounts = imageTokenCounts
         self.tokenCount = mtmd_helper_get_n_tokens(chunks)
         self.positionCount = Int(mtmd_helper_get_n_pos(chunks))
     }
@@ -77,6 +83,19 @@ enum ProjectorCheck {
     static func isProjector(path: String) -> Bool {
         (try? GGUFReader.architecture(url: URL(fileURLWithPath: path))) == "clip"
     }
+
+    /// The projector's `clip.projector_type`, from the header; nil when it has none.
+    /// A mixed-modality projector keeps it under `clip.vision.projector_type`.
+    static func projectorType(path: String) -> String? {
+        let url = URL(fileURLWithPath: path)
+        if let type = (try? GGUFReader.string("clip.projector_type", url: url)) ?? nil { return type }
+        return (try? GGUFReader.string("clip.vision.projector_type", url: url)) ?? nil
+    }
+
+    /// The vision patch size, from the header.
+    static func patchSize(path: String) -> Int? {
+        (try? GGUFReader.integer("clip.vision.patch_size", url: URL(fileURLWithPath: path))) ?? nil
+    }
 }
 
 /// The multimodal projector of a loaded model: owns the `mtmd_context`. Not thread safe: tokenizing is, but encoding is
@@ -89,17 +108,28 @@ final class VisionSupport: @unchecked Sendable {
     static var defaultMarker: String { String(cString: mtmd_default_marker()) }
     private let markerCString: UnsafeMutablePointer<CChar>
 
+    /// The params the context is created with. `image_min_tokens` is set only for a projector that needs a minimum
+    /// (Qwen-VL: fewer image tokens make the model misread pictures); otherwise llama.cpp's own default stands.
+    static func contextParams(projectorType: String?, threads: Int32, marker: UnsafePointer<CChar>?) -> mtmd_context_params {
+        var params = mtmd_context_params_default()
+        params.use_gpu = true
+        params.n_threads = threads
+        params.print_timings = false
+        params.media_marker = marker
+        if let minimum = ProjectorTokens.minimumImageTokens(projectorType: projectorType) {
+            params.image_min_tokens = Int32(minimum)
+        }
+        return params
+    }
+
     /// nil when the projector does not load or cannot read images; one line goes to stderr and the model stays text-only.
     init?(projectorPath: String, model: LlamaModel) {
         _ = LlamaRuntime.shared
         _ = LlamaRuntime.takeLastError()
         let defaultMarker = String(cString: mtmd_default_marker())
         guard let cMarker = strdup(defaultMarker) else { return nil }
-        var params = mtmd_context_params_default()
-        params.use_gpu = true
-        params.n_threads = Int32(LlamaRuntime.threadCount)
-        params.print_timings = false
-        params.media_marker = UnsafePointer(cMarker)
+        var params = Self.contextParams(projectorType: ProjectorCheck.projectorType(path: projectorPath),
+                                        threads: Int32(LlamaRuntime.threadCount), marker: UnsafePointer(cMarker))
         guard let context = mtmd_init_from_file(projectorPath, model.pointer, params) else {
             free(cMarker)
             let cause = LlamaRuntime.takeLastError()
@@ -125,15 +155,19 @@ final class VisionSupport: @unchecked Sendable {
 
     var usesMRope: Bool { mtmd_decode_use_mrope(context) }
 
-    /// Splits `prompt` (with one marker per image) into text and image chunks and preprocesses the images, read whole
-    /// from `imagePaths` in prompt order. Each bitmap's id is the SHA-256 hex of its file bytes.
-    func tokenize(prompt: String, imagePaths: [String]) throws -> MediaPrompt {
+    /// Splits `prompt` (with one marker per picture, and per frame of each merged moment) into text and image chunks and
+    /// preprocesses the media, read whole from `inputs` in prompt order. A picture's bitmap id is the SHA-256 hex of its
+    /// file bytes. A merged moment's two frames are marked as video frames that may merge; mtmd gives the one chunk they
+    /// become the id of the first frame only, so the first frame's id is the hash of both files' bytes, and the same two
+    /// frames match across turns while no other pair can share it. A moment sent as a picture is hashed like a picture.
+    func tokenize(prompt: String, inputs: [EngineReply.MediaInput]) throws -> MediaPrompt {
         var bitmaps: [OpaquePointer] = []
         defer { bitmaps.forEach { mtmd_bitmap_free($0) } }
-        for path in imagePaths {
+        func bitmap(_ path: String, video: Bool) throws -> (bitmap: OpaquePointer, data: Data) {
             let name = URL(fileURLWithPath: path).lastPathComponent
+            let failure = video ? "Couldn't read a frame of a video." : "Couldn't read image \(name)."
             guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)), !data.isEmpty else {
-                throw LlamaEngineError(description: "Couldn't read image \(name).")
+                throw LlamaEngineError(description: failure)
             }
             let wrapper = data.withUnsafeBytes { raw in
                 mtmd_helper_bitmap_init_from_buf(context, raw.bindMemory(to: UInt8.self).baseAddress, data.count, false,
@@ -141,16 +175,41 @@ final class VisionSupport: @unchecked Sendable {
             }
             guard let bitmap = wrapper.bitmap else {
                 if let video = wrapper.video_ctx { mtmd_helper_video_free(video) }
-                throw LlamaEngineError(description: "Couldn't read image \(name).")
+                throw LlamaEngineError(description: failure)
             }
             if let video = wrapper.video_ctx {  // a clip, not a picture
                 mtmd_helper_video_free(video)
                 mtmd_bitmap_free(bitmap)
-                throw LlamaEngineError(description: "Couldn't read image \(name).")
+                throw LlamaEngineError(description: failure)
             }
-            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-            mtmd_bitmap_set_id(bitmap, digest)
-            bitmaps.append(bitmap)
+            return (bitmap, data)
+        }
+        func hex(_ digest: SHA256.Digest) -> String { digest.map { String(format: "%02x", $0) }.joined() }
+        for input in inputs {
+            switch input {
+            case .picture(let path):
+                let (bmp, data) = try bitmap(path, video: false)
+                bitmaps.append(bmp)
+                mtmd_bitmap_set_id(bmp, hex(SHA256.hash(data: data)))
+            case .moment(let frames, let merged):
+                if merged {
+                    var hasher = SHA256()
+                    let first = bitmaps.count
+                    for path in frames {
+                        let (bmp, data) = try bitmap(path, video: true)
+                        bitmaps.append(bmp)  // freed with the rest, also when the next frame fails
+                        hasher.update(data: data)
+                        mtmd_bitmap_set_mergeable(bmp, true)
+                        mtmd_bitmap_set_is_video(bmp, true)
+                    }
+                    let id = hex(hasher.finalize())
+                    for bmp in bitmaps[first...] { mtmd_bitmap_set_id(bmp, id) }
+                } else {
+                    let (bmp, data) = try bitmap(frames[0], video: true)
+                    bitmaps.append(bmp)
+                    mtmd_bitmap_set_id(bmp, hex(SHA256.hash(data: data)))
+                }
+            }
         }
         guard let chunks = mtmd_input_chunks_init() else { throw LlamaEngineError(description: "could not create prompt chunks") }
         let special = LlamaGeneration.addSpecial(prompt: prompt, bosText: model.bosText)
@@ -169,8 +228,12 @@ final class VisionSupport: @unchecked Sendable {
             throw LlamaEngineError(description: "The number of images doesn't match the number of image markers in the prompt.")
         default:
             mtmd_input_chunks_free(chunks)
-            let names = imagePaths.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ")
-            throw LlamaEngineError(description: "Couldn't read image \(names).")
+            let hasVideo = inputs.contains { if case .moment = $0 { true } else { false } }
+            let names = inputs.compactMap { input -> String? in
+                if case .picture(let path) = input { URL(fileURLWithPath: path).lastPathComponent } else { nil }
+            }.joined(separator: ", ")
+            throw LlamaEngineError(description: names.isEmpty ? (hasVideo ? "Couldn't read a frame of a video." : "Couldn't read the images.")
+                                                              : "Couldn't read image \(names).")
         }
     }
 

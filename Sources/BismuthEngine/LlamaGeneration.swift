@@ -30,8 +30,9 @@ final class LlamaGeneration: @unchecked Sendable {
     private static let checkpointSeq: llama_seq_id = 1
     private static let checkpointMargin = 32
     private static let checkpointMinimum = 256
-    /// Tokens kept back from the end of the stable prefix before a card checkpoint: a tokenizer merge across the cut can
-    /// change the last few tokens of the prefix once the next step's text follows it.
+    /// Tokens kept back from the end of the stable prefix before a card checkpoint. The card starts in the middle of the
+    /// newest tool or user message, so the next step's text (the message's own end, then the next turn) follows the cut
+    /// and a tokenizer merge across it can change the last few tokens of the prefix.
     static let cardHeaderMargin = 16
     /// The n_ubatch of a checkpointed (recurrent/hybrid) model; other models keep llama.cpp's default and never set it.
     /// Without a card the checkpoint is taken on a micro-batch boundary, so it never forces an extra decode pass (each pass
@@ -77,6 +78,23 @@ final class LlamaGeneration: @unchecked Sendable {
             count += 1
         }
         return position >= minimum && position > reusedPositions ? (count, position) : nil
+    }
+
+    /// The text of a stable prefix after its last image marker (all of it when there is none): the part of the last text
+    /// segment that comes before the card.
+    static func textAfterLastMarker(_ text: String, marker: String) -> String {
+        guard !marker.isEmpty, let range = text.range(of: marker, options: .backwards) else { return text }
+        return String(text[range.upperBound...])
+    }
+
+    /// The card cut (a position) of an image prompt. The card is appended to the newest message, after every image, so it
+    /// lies in the last text segment: the cut is where that segment starts plus its stable text (`stableTailTokens`) less
+    /// the header margin. Nil when the prompt does not end in a text segment.
+    static func mediaCardEnd(items: [PromptItem], segments: [(isImage: Bool, items: Range<Int>)],
+                             stableTailTokens: Int, margin: Int = cardHeaderMargin) -> Int? {
+        guard let last = segments.last, !last.isImage else { return nil }
+        let start = positionCount(of: items[0..<last.items.lowerBound])
+        return start + max(0, stableTailTokens - margin)
     }
 
     /// The prompt of a text-only request as cache items: one per token.
@@ -169,7 +187,7 @@ final class LlamaGeneration: @unchecked Sendable {
 
     // MARK: - Generation
 
-    /// `vision` and `imagePaths` come together: a prompt with image markers is tokenized by mtmd into text and image
+    /// `vision` and `inputs` come together: a prompt with image markers is tokenized by mtmd into text and image
     /// chunks. Text and image prompts share one cache of items, so a follow-up reuses everything up to the first
     /// difference, an image counting whole.
     /// What wakes the lazy tool grammar: a regex over the generated text, or one special token.
@@ -181,12 +199,19 @@ final class LlamaGeneration: @unchecked Sendable {
     /// `translateInkling` renders control tokens as text and translates Inkling 2's stream to `<think>` and `<tool_call>`
     /// text before it is emitted; `grammarTrigger` says what wakes `grammar`.
     func run(prompt: String, sampling: Sampling, grammar: String? = nil, grammarTrigger: GrammarTrigger = .pattern(ToolGrammar.triggerPattern),
-             translateInkling: Bool = false, vision: VisionSupport? = nil, imagePaths: [String] = [],
-             stablePrefix: String? = nil, isCancelled: () -> Bool, emit: (String) -> Void) throws -> GenerateResult {
+             translateInkling: Bool = false, vision: VisionSupport? = nil, inputs: [EngineReply.MediaInput] = [],
+             stablePrefix: String? = nil, prefillOnly: Bool = false, isCancelled: () -> Bool,
+             emit: (String) -> Void) throws -> GenerateResult {
         do {
-            return try runGeneration(prompt: prompt, sampling: sampling, grammar: grammar, grammarTrigger: grammarTrigger,
-                                     translateInkling: translateInkling, vision: vision, imagePaths: imagePaths,
-                                     stablePrefix: stablePrefix, isCancelled: isCancelled, emit: emit)
+            var media: MediaPrompt?
+            var result = try runGeneration(prompt: prompt, sampling: sampling, grammar: grammar, grammarTrigger: grammarTrigger,
+                                           translateInkling: translateInkling, vision: vision, inputs: inputs,
+                                           stablePrefix: stablePrefix, prefillOnly: prefillOnly, media: &media,
+                                           isCancelled: isCancelled, emit: emit)
+            let split = Self.splitMediaTokens(inputs: inputs, chunkTokens: media?.imageTokenCounts ?? [])
+            result.imageTokens = split.images
+            result.momentTokens = split.moments
+            return result
         } catch {
             // Whatever went wrong, trust neither sequence 0's bookkeeping nor the checkpoint (which pins KV cells).
             cachedItems = []
@@ -196,14 +221,14 @@ final class LlamaGeneration: @unchecked Sendable {
     }
 
     private func runGeneration(prompt: String, sampling: Sampling, grammar: String?, grammarTrigger: GrammarTrigger,
-                               translateInkling: Bool, vision: VisionSupport?, imagePaths: [String],
-                               stablePrefix: String?, isCancelled: () -> Bool, emit: (String) -> Void) throws -> GenerateResult {
+                               translateInkling: Bool, vision: VisionSupport?, inputs: [EngineReply.MediaInput],
+                               stablePrefix: String?, prefillOnly: Bool, media: inout MediaPrompt?, isCancelled: () -> Bool,
+                               emit: (String) -> Void) throws -> GenerateResult {
         let start = ContinuousClock.now
         imageEvalSeconds = 0
-        var media: MediaPrompt?
-        if !imagePaths.isEmpty {
+        if !inputs.isEmpty {
             guard let vision else { throw LlamaEngineError(description: "This model can't see images.") }
-            media = try vision.tokenize(prompt: prompt, imagePaths: imagePaths)
+            media = try vision.tokenize(prompt: prompt, inputs: inputs)
         }
         let tokens = media == nil ? try tokenize(prompt) : []
         let items = media?.items ?? Self.promptItems(tokens: tokens)
@@ -226,7 +251,7 @@ final class LlamaGeneration: @unchecked Sendable {
             if reusedItems == 0 { dropCheckpoint() }
         }
         cachedItems = []  // trusted again only once this prompt is fully decoded
-        let sampler = try makeSampler(sampling, grammar: grammar, trigger: grammarTrigger)
+        let sampler = try makeSampler(sampling, grammar: grammar, trigger: grammarTrigger, items: items)
         defer { llama_sampler_free(sampler) }
 
         // Prompt: n_batch-sized chunks past the reused prefix, logits only for the last item. A text prompt is one text
@@ -234,15 +259,27 @@ final class LlamaGeneration: @unchecked Sendable {
         let promptStart = ContinuousClock.now
         var position = reused
         var itemIndex = reusedItems
-        // A task card rides at the end of every prompt and changes each step, so the checkpoint goes before it: exactly at the
-        // stable prefix (the text shared with the render without the card) less a margin for the turn header, and the decode
-        // is split there. Image prompts and prompts without a card keep the stage 1 rule (a micro-batch boundary).
+        // A task card is appended to the newest tool or user message and changes each step (after Continue the model's partial
+        // reply follows it), so the checkpoint goes before it: exactly at the stable prefix (the text shared with the render
+        // without the card) less the cardHeaderMargin guard against tokenizer merges at the cut, and the decode is split there. Prompts without a card keep the stage 1 rule (a micro-batch boundary).
         var cardEnd: Int?
-        if needsCheckpoints, media == nil, let stablePrefix {
-            cardEnd = max(0, try tokenize(stablePrefix).count - Self.cardHeaderMargin)
+        if needsCheckpoints, let stablePrefix {
+            if let media, let vision {
+                // The card sits in the last text segment, after the newest image: count only the stable text after the last marker.
+                let tail = Self.textAfterLastMarker(stablePrefix, marker: vision.marker)
+                cardEnd = Self.mediaCardEnd(items: items, segments: media.segments, stableTailTokens: try tokenize(tail, parseSpecial: true).count)
+            } else if media == nil {
+                cardEnd = max(0, try tokenize(stablePrefix).count - Self.cardHeaderMargin)
+            }
         }
         let checkpointPlan = needsCheckpoints
             ? Self.checkpointPlan(items: items, reusedItems: reusedItems, microBatch: microBatchSize, end: cardEnd) : nil
+        // A read of the next prompt stops at the checkpoint: there is nothing to read past it, and nothing to sample. With no
+        // checkpoint to take (the prefix is already cached) there is nothing to do at all.
+        if prefillOnly, checkpointPlan == nil {
+            cachedItems = Array(items[0..<reusedItems])
+            return Self.prefillResult(promptCount: promptCount, reused: reused)
+        }
         if Self.debug, let cardEnd { Self.diagnostic("card start \(cardEnd + Self.cardHeaderMargin), checkpoint \(checkpointPlan?.position ?? -1)") }
         let segments: [(isImage: Bool, items: Range<Int>)] = media?.segments ?? [(false, 0..<items.count)]
         for (segmentIndex, segment) in segments.enumerated() where segment.items.upperBound > reusedItems {
@@ -260,8 +297,9 @@ final class LlamaGeneration: @unchecked Sendable {
                     let ms = chunkStart.duration(to: .now).seconds * 1000
                     Self.diagnostic("media chunk \(segmentIndex) evaluated in \(String(format: "%.0f", ms)) ms, status \(status), position \(position) -> \(next)")
                 }
-                switch Self.mediaOutcome(status: status, isImage: true) {
+                switch MediaDecision.decide(status: status, isImage: true, outOfMemory: LlamaRuntime.sawOutOfMemory) {
                 case .ok: break
+                case .needsReload(let message): throw EngineNeedsReload(message: message)
                 case .contextFull:
                     cachedItems = []
                     dropCheckpoint()
@@ -274,7 +312,13 @@ final class LlamaGeneration: @unchecked Sendable {
                 }
                 position = next
                 itemIndex = segment.items.upperBound
-                if let checkpointPlan, itemIndex == checkpointPlan.items { takeCheckpoint(items[0..<itemIndex], positions: position) }
+                if let checkpointPlan, itemIndex == checkpointPlan.items {
+                    takeCheckpoint(items[0..<itemIndex], positions: position)
+                    if prefillOnly {
+                        cachedItems = Array(items[0..<itemIndex])
+                        return Self.prefillResult(promptCount: promptCount, reused: reused)
+                    }
+                }
                 continue
             }
             // Text: decode the segment's tokens from where the reused prefix ends inside it.
@@ -285,7 +329,8 @@ final class LlamaGeneration: @unchecked Sendable {
                     cachedItems = Array(items[0..<itemIndex])
                     return finish(.cancelled, promptCount, 0, start, promptStart, promptStart, nil, (nil, nil), reused: reused)
                 }
-                var end = min(itemIndex + batchSize, segment.items.upperBound)
+                // A read of the next prompt decodes micro-batch by micro-batch, so a cancel lands within one.
+                var end = min(itemIndex + (prefillOnly ? microBatchSize : batchSize), segment.items.upperBound)
                 if let checkpointPlan, itemIndex < checkpointPlan.items { end = min(end, checkpointPlan.items) }
                 let run = items[itemIndex..<end].map { item -> llama_token in
                     if case .token(let token) = item { return token }
@@ -302,7 +347,13 @@ final class LlamaGeneration: @unchecked Sendable {
                 }
                 position += end - itemIndex
                 itemIndex = end
-                if let checkpointPlan, itemIndex == checkpointPlan.items { takeCheckpoint(items[0..<itemIndex], positions: position) }
+                if let checkpointPlan, itemIndex == checkpointPlan.items {
+                    takeCheckpoint(items[0..<itemIndex], positions: position)
+                    if prefillOnly {
+                        cachedItems = Array(items[0..<itemIndex])
+                        return Self.prefillResult(promptCount: promptCount, reused: reused)
+                    }
+                }
             }
         }
         cachedItems = items
@@ -356,6 +407,28 @@ final class LlamaGeneration: @unchecked Sendable {
         }
         // A cancel lands between tokens, so the cache still matches `cachedItems`; only a decode error clears it.
         return finish(reason, promptCount, generated, start, promptStart, promptEnd, firstPiece, (firstSample, lastSample), reused: reused)
+    }
+
+    /// The result of a read of the next prompt: nothing generated.
+    static func prefillResult(promptCount: Int, reused: Int) -> GenerateResult {
+        GenerateResult(stopReason: .maxTokens, promptTokens: promptCount, generatedTokens: 0, timeToFirstTokenMs: 0,
+                       tokensPerSecond: 0, promptTokensPerSecond: 0, cachedPromptTokens: reused)
+    }
+
+    /// The cells of each chunk split into the pictures' (`imageTokens`) and the video moments' (`momentTokens`), both in
+    /// prompt order. A picture and a moment (merged or sent as a picture) are one chunk each; when the chunk count does not
+    /// match (two frames of a moment that differ in size are not merged), a prompt of pictures alone keeps the chunk list
+    /// as it always was and anything with videos reports nothing.
+    static func splitMediaTokens(inputs: [EngineReply.MediaInput], chunkTokens: [Int]) -> (images: [Int]?, moments: [Int]?) {
+        if inputs.isEmpty { return (nil, nil) }
+        let hasMoments = inputs.contains { if case .moment = $0 { true } else { false } }
+        if !hasMoments { return (chunkTokens, nil) }
+        guard chunkTokens.count == inputs.count else { return (nil, nil) }
+        var images: [Int] = [], moments: [Int] = []
+        for (input, tokens) in zip(inputs, chunkTokens) {
+            if case .picture = input { images.append(tokens) } else { moments.append(tokens) }
+        }
+        return (images.isEmpty ? nil : images, moments)
     }
 
     enum MediaOutcome: Equatable { case ok, contextFull, failed }
@@ -529,8 +602,13 @@ final class LlamaGeneration: @unchecked Sendable {
 
     private func process() throws {
         let status = llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch)
-        if status == 1 { throw DecodeError.noKVSlot }
-        if status != 0 { throw LlamaEngineError(description: "decode failed (\(status))") }
+        switch DecodeOutcome(status: status) {
+        case .ok: return
+        case .noKVSlot: throw DecodeError.noKVSlot
+        case .aborted: throw LlamaEngineError(description: "decode failed (\(status))")
+        case .fatal(let code):
+            throw EngineNeedsReload(message: DecodeFailureText.message(status: code, outOfMemory: LlamaRuntime.sawOutOfMemory))
+        }
     }
 
     // MARK: - Sampling
@@ -572,21 +650,72 @@ final class LlamaGeneration: @unchecked Sendable {
         llama_sampler_chain_add(chain, sampler)
     }
 
-    private func makeSampler(_ s: Sampling, grammar: String?, trigger: GrammarTrigger) throws -> UnsafeMutablePointer<llama_sampler> {
+    enum SamplerStage: Equatable {
+        case grammar, eosBan, penalties(lastN: Int32, presence: Float), greedy
+        case topK(Int32), topP(Float), minP(Float), temperature(Float), dist(UInt32)
+    }
+
+    static let penaltyLastN = Int32(Sampling.presenceWindow)
+
+    /// The chain, in llama.cpp's own order: grammar, EOS ban, penalties, then greedy or top_k, top_p, min_p, temperature, dist.
+    static func samplerStages(_ s: Sampling, hasGrammar: Bool) -> [SamplerStage] {
+        var stages: [SamplerStage] = []
+        if hasGrammar { stages.append(.grammar) }
+        if s.ignoreEOS == true { stages.append(.eosBan) }
+        if let p = s.activePresence { stages.append(.penalties(lastN: penaltyLastN, presence: p)) }
+        if s.temperature <= 0 { return stages + [.greedy] }
+        if s.topK > 0 { stages.append(.topK(Int32(clamping: s.topK))) }
+        if s.topP < 1 { stages.append(.topP(Float(s.topP))) }
+        if s.minP > 0 { stages.append(.minP(Float(s.minP))) }
+        stages.append(.temperature(Float(s.temperature)))
+        stages.append(.dist(s.seed ?? UInt32(LLAMA_DEFAULT_SEED)))
+        return stages
+    }
+
+    /// The last `penaltyLastN` text tokens of the prompt (images are skipped, as llama-server's null tokens are).
+    static func penaltyPromptTail(_ items: [PromptItem]) -> [llama_token] {
+        var tail: [llama_token] = []
+        for item in items.reversed() {
+            if case .token(let t) = item { tail.append(t) }
+            if tail.count == Int(penaltyLastN) { break }
+        }
+        return tail.reversed()
+    }
+
+    private func makeSampler(_ s: Sampling, grammar: String?, trigger: GrammarTrigger, items: [PromptItem]) throws
+        -> UnsafeMutablePointer<llama_sampler> {
+        try Self.buildChain(Self.samplerStages(s, hasGrammar: grammar != nil), vocabSize: llama_vocab_n_tokens(model.vocab),
+                            promptItems: items,
+                            addGrammar: { chain in if let grammar { self.addToolGrammar(grammar, trigger: trigger, to: chain) } },
+                            addEOSBan: { chain in self.addEOSBan(to: chain) })
+    }
+
+    /// Builds the chain from the stages. llama-server feeds the prompt's tokens to the sampler before generating
+    /// (server-context.cpp init_sampler: common_sampler_accept with is_generated = false); the grammar ignores them, so
+    /// only the penalties stage is fed the prompt's tail here. Needs no model for the stages that are not grammar or EOS ban.
+    static func buildChain(_ stages: [SamplerStage], vocabSize: Int32, promptItems: [PromptItem],
+                           addGrammar: (UnsafeMutablePointer<llama_sampler>) -> Void = { _ in },
+                           addEOSBan: (UnsafeMutablePointer<llama_sampler>) -> Void = { _ in }) throws
+        -> UnsafeMutablePointer<llama_sampler> {
         guard let chain = llama_sampler_chain_init(llama_sampler_chain_default_params()) else {
             throw LlamaEngineError(description: "could not create sampler")
         }
-        if let grammar { addToolGrammar(grammar, trigger: trigger, to: chain) }
-        if s.ignoreEOS == true { addEOSBan(to: chain) }
-        if s.temperature <= 0 {
-            llama_sampler_chain_add(chain, llama_sampler_init_greedy())
-            return chain
+        for stage in stages {
+            switch stage {
+            case .grammar: addGrammar(chain)
+            case .eosBan: addEOSBan(chain)
+            case .penalties(let lastN, let presence):
+                guard let penalties = llama_sampler_init_penalties(vocabSize, lastN, 1.0, 0.0, presence) else { continue }
+                for token in penaltyPromptTail(promptItems) { llama_sampler_accept(penalties, token) }
+                llama_sampler_chain_add(chain, penalties)
+            case .greedy: llama_sampler_chain_add(chain, llama_sampler_init_greedy())
+            case .topK(let k): llama_sampler_chain_add(chain, llama_sampler_init_top_k(k))
+            case .topP(let p): llama_sampler_chain_add(chain, llama_sampler_init_top_p(p, 1))
+            case .minP(let p): llama_sampler_chain_add(chain, llama_sampler_init_min_p(p, 1))
+            case .temperature(let t): llama_sampler_chain_add(chain, llama_sampler_init_temp(t))
+            case .dist(let seed): llama_sampler_chain_add(chain, llama_sampler_init_dist(seed))
+            }
         }
-        if s.topK > 0 { llama_sampler_chain_add(chain, llama_sampler_init_top_k(Int32(clamping: s.topK))) }
-        if s.topP < 1 { llama_sampler_chain_add(chain, llama_sampler_init_top_p(Float(s.topP), 1)) }
-        if s.minP > 0 { llama_sampler_chain_add(chain, llama_sampler_init_min_p(Float(s.minP), 1)) }
-        llama_sampler_chain_add(chain, llama_sampler_init_temp(Float(s.temperature)))
-        llama_sampler_chain_add(chain, llama_sampler_init_dist(s.seed ?? UInt32(LLAMA_DEFAULT_SEED)))
         return chain
     }
 }

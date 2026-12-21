@@ -6,6 +6,10 @@ public enum SummaryRequest {
     /// The summary used when the model's own is missing or unusable.
     public static let standIn = "Earlier messages are not shown. The task card lists what was done; use recall to look up details."
 
+    /// The longest a covered thinking block goes into the summary request whole. A longer one keeps its first and last half of
+    /// this many characters: the model often states a finding at either end, and the middle is the part that repeats itself.
+    static let thinkingNoteLimit = 800
+
     /// The most chunks one compaction sends; when there are more, the oldest are left out.
     static let maxChunks = 4
 
@@ -36,10 +40,11 @@ public enum SummaryRequest {
         case .user(_, let text, let images):
             var lines = ["User: " + text]
             for image in images {
+                let kind = image.clip == nil ? "Image" : "Video"
                 if let seen = image.recognizedText, !seen.isEmpty {
-                    lines.append("[Image \"\(image.name)\": \(seen.prefix(ImagePolicy.seenTextCharacterCap))]")
+                    lines.append("[\(kind) \"\(image.name)\": \(seen.prefix(ImagePolicy.seenTextCharacterCap))]")
                 } else {
-                    lines.append("[Image \"\(image.name)\"]")
+                    lines.append("[\(kind) \"\(image.name)\"]")
                 }
             }
             return lines.joined(separator: "\n")
@@ -47,9 +52,20 @@ public enum SummaryRequest {
             return "Assistant: " + text
         case .tool(let id, let record):
             let target = ToolSteps.target(of: record) ?? ""
-            let result = ChatLog.toolContent(record).prefix(CompactionPlanner.clippedResultChars)
-            return "Step \(steps[id] ?? 0) — \(record.call.name)(\(target)) → \(ToolSteps.outcome(of: record).rawValue):\n\(result)"
-        case .thinking, .notice, .compaction:
+            let full = ContextMarks.withoutNote(ChatLog.toolContent(record))
+            let shown = full.prefix(CompactionPlanner.clippedResultChars)
+            var line = "Step \(steps[id] ?? 0) — \(record.call.name)(\(target)) → \(ToolSteps.outcome(of: record).rawValue):\n\(shown)"
+            // Without this line the summary reads a cut file as the whole file and reports what it did not see as not there.
+            let left = full.count - shown.count
+            if left > 0 { line += "\n[Cut here: \(left) more characters are not shown.]" }
+            return line
+        case .thinking(_, let text):
+            let notes = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !notes.isEmpty else { return nil }
+            guard notes.count > thinkingNoteLimit else { return "Model's notes: " + notes }
+            let half = thinkingNoteLimit / 2
+            return "Model's notes: " + notes.prefix(half) + "\n[…]\n" + notes.suffix(half)
+        case .notice, .compaction:
             return nil
         }
     }

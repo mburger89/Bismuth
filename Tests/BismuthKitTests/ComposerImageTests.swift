@@ -14,19 +14,14 @@ import UniformTypeIdentifiers
 @Suite(.serialized) struct ComposerImageTests {
     /// A PNG with a diagonal gradient (compresses, but is real work to decode), `width` by `height`.
     static func png(width: Int = 8, height: Int = 8) -> Data {
-        var pixels = [UInt8](repeating: 255, count: width * height * 4)
-        for y in 0..<height {
-            for x in 0..<width {
-                let i = (y * width + x) * 4
-                pixels[i] = UInt8(truncatingIfNeeded: x * 255 / max(1, width))
-                pixels[i + 1] = UInt8(truncatingIfNeeded: y * 255 / max(1, height))
-                pixels[i + 2] = UInt8(truncatingIfNeeded: (x ^ y) & 0xFF)
-            }
-        }
-        let ctx = pixels.withUnsafeMutableBytes {
-            CGContext(data: $0.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-        }
+        // Filled by CoreGraphics (a diagonal gradient), not by a per-pixel Swift loop on the main actor.
+        let space = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        let gradient = CGGradient(colorsSpace: space, colors: [CGColor(red: 0, green: 0, blue: 0.2, alpha: 1),
+                                                               CGColor(red: 1, green: 0.5, blue: 0.8, alpha: 1)] as CFArray,
+                                  locations: [0, 1])!
+        ctx.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: width, y: height), options: [])
         let out = NSMutableData()
         let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil)!
         CGImageDestinationAddImage(dest, ctx.makeImage()!, nil)
@@ -45,8 +40,13 @@ import UniformTypeIdentifiers
         return window
     }
 
-    private func ready(_ f: AppFixture, canSee: Bool = false) async throws -> ChatSession {
+    private func ready(_ f: AppFixture, canSee: Bool = false, context: Int? = nil) async throws -> ChatSession {
         await f.app.refreshModels()
+        // A context set by hand is set before the model loads, so the load uses it.
+        if let context {
+            let small = try f.model(AppFixture.small)
+            f.app.setByHand(small) { $0.contextLength = context }
+        }
         await f.app.select(model: try f.model(AppFixture.small))
         let session = try #require(f.app.current)
         session.ui.composer.host = session   // ChatColumn does this when a window shows the chat
@@ -147,7 +147,7 @@ import UniformTypeIdentifiers
             let model = session.ui.composer
             for _ in 0..<8 { model.attach(data: Self.png(), typeHint: "image/png", name: nil) }
             model.attach(data: Self.png(), typeHint: "image/png", name: nil)
-            #expect(model.error == "Up to 8 images per message.")
+            #expect(model.error == "Up to 8 pictures or videos per message.")
             await settled(model)
             #expect(model.attachments.count == 8)
             try await window.runUntil { (try? window.element(identifier: "composer-error")) != nil }
@@ -221,11 +221,7 @@ import UniformTypeIdentifiers
         let record = FileManager.default.temporaryDirectory.appendingPathComponent("bismuth-params-\(UUID().uuidString).jsonl")
         defer { try? FileManager.default.removeItem(at: record) }
         try await withFixture(script: ["tokens": ["ok"], "delayMs": 1, "canSeeImages": true, "recordParamsTo": record.path]) { f in
-            let session = try await ready(f)
-            let small = try f.model(AppFixture.small)
-            var settings = f.app.modelSettings(for: small)
-            settings.contextLength = 8_192
-            f.app.updateSettings(settings, for: small)
+            let session = try await ready(f, context: 8_192)
             let model = session.ui.composer
             for round in 1...2 {
                 for _ in 0..<4 { model.attach(data: Self.png(width: 1600, height: 1000), typeHint: "image/png", name: nil) }
@@ -257,11 +253,7 @@ import UniformTypeIdentifiers
 
     @Test func tooBigSendRefusedKeepsDraft() async throws {
         try await withFixture(script: ["tokens": ["ok"], "delayMs": 1, "canSeeImages": true]) { f in
-            let session = try await ready(f)
-            let small = try f.model(AppFixture.small)
-            var settings = f.app.modelSettings(for: small)
-            settings.contextLength = 512
-            f.app.updateSettings(settings, for: small)
+            let session = try await ready(f, context: 512)
             let model = session.ui.composer
             for _ in 0..<6 { model.attach(data: Self.png(width: 2000, height: 2000), typeHint: "image/png", name: nil) }
             await settled(model)

@@ -28,9 +28,10 @@ import Testing
             d = os.environ["BM_DIR"]
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.bind(os.path.join(d, "s"))
-            s.listen(4)
+            # The files first: the launcher returns as soon as it can connect.
             open(os.path.join(d, "args"), "w").write(" ".join(sys.argv[1:]))
             open(os.path.join(d, "pid"), "w").write(str(os.getpid()))
+            s.listen(4)
             time.sleep(30)
             ' "$@"
             """, in: directory)

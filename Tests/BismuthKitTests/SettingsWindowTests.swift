@@ -257,6 +257,23 @@ private final class Counter: @unchecked Sendable {
         }
     }
 
+    @Test func appearanceToggleSavesSetting() async throws {
+        try await withFixture(withModels: false) { f in
+            let w = try window(Size(width: Pixels(680), height: Pixels(720))) {
+                settingsWindowElement(SettingsWindowRoot(app: f.app, close: {}, gone: {}))
+            }
+            try await w.runUntil { has(w, id: "settings.tab.appearance") }
+            try w.click(w.element(identifier: "settings.tab.appearance"))
+            try await w.runUntil { has(w, id: "settings-appearance-hide-tool-pictures") }
+            #expect((try? w.element(label: "Start new chats with pictures from tools hidden")) != nil)
+            #expect(!f.app.hideToolPicturesInNewChats)
+            try w.click(w.element(identifier: "settings-appearance-hide-tool-pictures"))
+            try await w.runUntil { f.app.hideToolPicturesInNewChats }
+            await f.app.flushSaves()
+            #expect(await f.settings.hideToolPicturesInNewChats == true, "saved")
+        }
+    }
+
     @Test func settingsWindowIsIslands() async throws {
         try await withFixture(withModels: false) { f in
             let w = try window(Size(width: Pixels(680), height: Pixels(720))) {

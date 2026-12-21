@@ -30,7 +30,7 @@ import Testing
             let small = try f.model(AppFixture.small)
             var model = f.app.modelSettings(for: small)
             model.contextLength = 10_000
-            f.app.updateSettings(model, for: small)
+            f.app.updateByHand(model, for: small)
             await f.app.select(model: small)
             return (f, try #require(f.app.current))
         } catch {

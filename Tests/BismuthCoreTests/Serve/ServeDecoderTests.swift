@@ -331,4 +331,16 @@ import Testing
         #expect(error?.status == 400)
         #expect(throws: ServeError.self) { try Self.decode(["messages": []], .chatCompletions, root: root) }
     }
+
+    @Test func presencePenaltyDecoded() throws {
+        let root = try Self.tempRoot(); defer { try? FileManager.default.removeItem(at: root) }
+        let r = try Self.decode(["model": "m", "messages": [["role": "user", "content": "x"]], "presence_penalty": 0.5],
+                                .chatCompletions, root: root)
+        #expect(r.presencePenalty == 0.5)
+        let high = try Self.decode(["model": "m", "messages": [["role": "user", "content": "x"]], "presence_penalty": 5.0],
+                                   .chatCompletions, root: root)
+        #expect(high.presencePenalty == 2)
+        let none = try Self.decode(["model": "m", "messages": [["role": "user", "content": "x"]]], .chatCompletions, root: root)
+        #expect(none.presencePenalty == nil)
+    }
 }

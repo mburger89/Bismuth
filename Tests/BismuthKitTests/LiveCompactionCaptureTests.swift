@@ -135,7 +135,7 @@ struct LiveCompactionCaptureTests {
         }
         var settings = app.modelSettings(for: model)
         settings.contextLength = Self.contextLength
-        app.updateSettings(settings, for: model)
+        app.updateByHand(settings, for: model)
         await app.select(model: model)
         app.newChat()
         let session = try #require(app.current)

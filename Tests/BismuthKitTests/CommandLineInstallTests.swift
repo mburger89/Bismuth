@@ -260,8 +260,15 @@ import Testing
         let box = try Sandbox()
         defer { box.cleanUp() }
         let shell = try script(box, "sleep 30\n")
+        let (path, elapsed) = await Self.timedLoginPath(shell: shell)
+        #expect(path == nil)
+        #expect(elapsed < 3)
+    }
+
+    /// Timed off the main actor, so the limit measures the shell read and not the hop back to a busy main actor.
+    private nonisolated static func timedLoginPath(shell: String) async -> (String?, TimeInterval) {
         let started = Date()
-        #expect(await CommandLineInstall.readLoginPath(shell: shell, arguments: [], timeout: 1) == nil)
-        #expect(Date().timeIntervalSince(started) < 3)
+        let path = await CommandLineInstall.readLoginPath(shell: shell, arguments: [], timeout: 1)
+        return (path, Date().timeIntervalSince(started))
     }
 }

@@ -1,28 +1,28 @@
 import Foundation
 
-/// The card as the model sees it, in two parts. The live part is plain text inside a wrapper and trails the messages
-/// on every step. The pinned part rides inside the compaction summary message. Each shrinks to its budget.
+/// The card as the model sees it, in two parts. The live part is plain text inside a wrapper, appended to the
+/// newest tool result or user message on every step. The pinned part rides inside the compaction summary message. Each shrinks to its budget.
 public enum TaskCardRenderer {
     static let opening = "[Task card — kept by Bismuth for this chat. Not a message from the user.]"
     static let closing = "[End of task card]"
     static let userSuffix = " (set by the user)"
-    static let planNudge = "Plan: none yet — call task_update with your plan."
-    static let planNudgeAfterCalls = 2
 
-    /// The part sent as the trailing card on every step: goal, plan, now, next, decisions and the newest facts Bismuth
+    /// The part sent as the card on every step: goal, plan, now, next, decisions and the newest facts Bismuth
     /// recorded, in the wrapper. Nil when none of them is there. Over budget, done plan items collapse to a count, then the
     /// oldest decisions go, then the oldest of the facts. The goal, open plan items, now and next are never cut.
-    /// `toolCallsThisRun` is how many tool calls the current run has made; from 2 on, a card with no plan says so.
-    /// `recent` is the chat's facts, oldest first; the newest three are shown.
-    public static func renderLive(_ card: TaskCard, contextLength: Int, toolCallsThisRun: Int = 0,
-                                  recent: [TaskFact] = [], toolsInUse: [String] = []) -> String? {
+    /// `recent` is the chat's facts, oldest first; the newest three are shown. `contextUsed`, the tokens the last prompt took,
+    /// adds the context line before the closing line, measured against the compaction point (`PromptEstimate.usableLimit`); it never makes a card on its own and is never cut.
+    public static func renderLive(_ card: TaskCard, contextLength: Int,
+                                  recent: [TaskFact] = [], toolsInUse: [String] = [],
+                                  contextUsed: Int? = nil) -> String? {
         let recorded = Array(recent.suffix(recentFacts))
         if card.isLiveEmpty && recorded.isEmpty && toolsInUse.isEmpty { return nil }
-        let nudge = card.plan.isEmpty && toolCallsThisRun >= planNudgeAfterCalls
-        let budget = TaskCard.budgetTokens(contextLength: contextLength) * 4
+        // The context line is never cut: its size comes off the budget, and it is always there.
+        let line = contextUsed.map { contextLine(used: $0, of: PromptEstimate.usableLimit(contextLength: contextLength)) }
+        let budget = TaskCard.budgetTokens(contextLength: contextLength) * 4 - (line.map { $0.utf8.count + 1 } ?? 0)
         func text(collapseDone: Bool, decisions: Int, facts: Int) -> String {
-            liveLines(card, collapseDone: collapseDone, decisions: decisions, nudge: nudge,
-                      recorded: recorded.suffix(facts), toolsInUse: toolsInUse).joined(separator: "\n")
+            liveLines(card, collapseDone: collapseDone, decisions: decisions,
+                      recorded: recorded.suffix(facts), toolsInUse: toolsInUse, contextLine: line).joined(separator: "\n")
         }
         let all = recorded.count
         var stages: [(Bool, Int, Int)] = [(false, card.decisions.count, all), (true, card.decisions.count, all)]
@@ -37,6 +37,12 @@ public enum TaskCardRenderer {
 
     /// The newest facts in few tokens: names only, a run of the same tool merged, and an outcome given for a failed item
     /// alone: `read file-03.txt, file-04.txt (error), file-05.txt; ran make (denied)`, or `… (all ok)` when every item worked.
+    /// `Context: 18,400 of 32,768 tokens used (56%).` The percent is rounded down and stays within 0 to 100.
+    static func contextLine(used: Int, of length: Int) -> String {
+        let percent = length > 0 ? min(100, max(0, used * 100 / length)) : 0
+        return "Context: \(TaskFact.grouped(used)) of \(TaskFact.grouped(length)) tokens used (\(percent)%)."
+    }
+
     static func recordedText(_ facts: ArraySlice<TaskFact>) -> String {
         var groups: [(verb: String, items: [String], failed: Bool, count: Int)] = []
         for fact in facts {
@@ -93,14 +99,13 @@ public enum TaskCardRenderer {
         return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 
-    private static func liveLines(_ card: TaskCard, collapseDone: Bool, decisions: Int, nudge: Bool,
-                                  recorded: ArraySlice<TaskFact>, toolsInUse: [String]) -> [String] {
+    private static func liveLines(_ card: TaskCard, collapseDone: Bool, decisions: Int,
+                                  recorded: ArraySlice<TaskFact>, toolsInUse: [String], contextLine: String?) -> [String] {
         func mark(_ line: CardLine) -> String { line.by == .user ? line.text + userSuffix : line.text }
         var out = [opening]
         if let goal = card.goal {
             out.append((goal.by == .app ? "Goal (from your request): " : "Goal: ") + mark(goal))
         }
-        if nudge { out.append(planNudge) }
         if !card.plan.isEmpty {
             out.append(card.planBy == .user ? "Plan:" + userSuffix : "Plan:")
             let done = card.plan.filter { $0.status == .done }.count
@@ -122,6 +127,7 @@ public enum TaskCardRenderer {
         }
         if !recorded.isEmpty { out.append(recordedHeading + recordedText(recorded)) }
         if let line = toolsInUseLine(toolsInUse) { out.append(line) }
+        if let contextLine { out.append(contextLine) }
         out.append(closing)
         return out
     }

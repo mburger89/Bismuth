@@ -14,6 +14,21 @@ struct MLXLoadedModel: @unchecked Sendable {     // ModelContainer serializes it
     let path: String
     let contextLength: Int
     let toolFormat: ToolFormat                   // from renderer.probe()
+    /// Set only for a model loaded through the VLM factory; it can see pictures.
+    var vision: MLXVisionFamily? = nil
+    var prepared: PreparedTokens? = nil
+    var imageTokenPixels: Int? = nil             // Qwen: pixels on one side that one token covers
+    var imageMinTokens: Int? = nil
+    var imageMaxTokens: Int? = nil               // Qwen: the library stops a picture at this many tokens
+    var imageLimits = UserInput.Processing()
+    var canSeeImages: Bool { vision != nil && prepared != nil }
+
+    /// The messages with their markers and the media in marker order. Any look-alike text the user typed is made harmless.
+    /// Without pictures or clips (or on a model that can't see) the messages come back exactly as they were.
+    func mediaPlan(_ messages: [WireMessage]) -> MLXPictures.Plan {
+        guard canSeeImages, let vision else { return MLXPictures.Plan(messages: messages, inputs: []) }
+        return MLXPictures.plan(messages, family: vision)
+    }
 }
 
 struct MLXLoadError: Error, CustomStringConvertible {
@@ -42,16 +57,42 @@ enum MLXModelLoader {
         guard let kind = await factory(for: folder.modelType) else {
             throw MLXLoadError(description: "This MLX model type (\(folder.modelType)) isn't supported.")
         }
-        let loader = FolderTokenizerLoader()
-        let container: ModelContainer
-        switch kind {
-        case .llm: container = try await LLMModelFactory.shared.loadContainer(from: url, using: loader)
-        case .vlm: container = try await VLMModelFactory.shared.loadContainer(from: url, using: loader)
+        var container: ModelContainer?
+        var prepared: PreparedTokens?
+        if folder.vision != nil, await VLMTypeRegistry.shared.contains(folder.modelType) {
+            let box = PreparedTokens()
+            do {
+                container = try await VLMModelFactory.shared.loadContainer(from: url, using: FolderTokenizerLoader(prepared: box))
+                prepared = box
+            } catch {
+                // Fall back to the text-only route when the LLM factory knows the type; otherwise this is the error.
+                guard await LLMTypeRegistry.shared.contains(folder.modelType) else { throw error }
+                EngineReply.diagnostic("image support didn't load, using text only", prefix: "bismuth-engine-mlx")
+            }
         }
+        if container == nil {
+            let loader = FolderTokenizerLoader()
+            switch kind {
+            case .llm: container = try await LLMModelFactory.shared.loadContainer(from: url, using: loader)
+            case .vlm: container = try await VLMModelFactory.shared.loadContainer(from: url, using: loader)
+            }
+        }
+        guard let container else { throw MLXLoadError(description: "The model didn't load.") }
         let renderer = PromptRenderer(template: folder.chatTemplate, bosToken: folder.bosToken, eosToken: folder.eosToken)
         let probe = renderer.probe()
-        return MLXLoadedModel(container: container, folder: folder, renderer: renderer, path: path,
-                              contextLength: contextLength(requested: requestedContext, trained: folder.info.contextLength),
-                              toolFormat: probe.toolFormat)
+        var loaded = MLXLoadedModel(container: container, folder: folder, renderer: renderer, path: path,
+                                    contextLength: contextLength(requested: requestedContext, trained: folder.info.contextLength),
+                                    toolFormat: probe.toolFormat)
+        if let family = folder.vision, let prepared {
+            loaded.vision = family
+            loaded.prepared = prepared
+            if family.isQwen, let side = MLXPictures.qwenTokenSide(configURL: url.appendingPathComponent("config.json")) {
+                loaded.imageTokenPixels = side
+                loaded.imageMinTokens = MLXPictures.qwenMinimumTokens
+                loaded.imageMaxTokens = MLXPictures.qwenMaximumTokens
+                loaded.imageLimits = MLXPictures.limits(minimumTokens: MLXPictures.qwenMinimumTokens, tokenSide: side)
+            }
+        }
+        return loaded
     }
 }

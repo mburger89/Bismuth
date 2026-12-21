@@ -14,6 +14,9 @@ public enum EngineErrorCode {
     /// A generate request carried images, but the model's projector could not be loaded (now or on an earlier image
     /// request of this load). The engine is text-only until the next model load.
     public static let projectorLoadFailed = -32004
+    /// A decode failed in a way that leaves the load unusable (out of graphics memory, a stuck backend). The engine has
+    /// dropped the model; the message is for the user. The next model load starts clean.
+    public static let engineNeedsReload = -32005
 }
 
 public struct HelloResult: Codable, Sendable {
@@ -55,9 +58,23 @@ public struct LoadResult: Codable, Sendable {
     public var canSeeImages: Bool
     /// Whether the model's own generation prompt already opens a `<think>` block. Absent on the wire means false.
     public var opensThinking: Bool
+    /// The fewest tokens the projector gives an image, when the engine set one (Qwen-VL projectors). Absent on the wire means nil.
+    public var imageMinTokens: Int?
+    /// Pixels one image token covers on a side, when the projector says (Qwen-VL). Absent on the wire means nil.
+    public var imageTokenPixels: Int?
+    /// The most tokens the engine gives one image, when it has a cap it knows (the MLX Qwen processors). Absent on the wire means nil.
+    public var imageMaxTokens: Int?
+    /// True when the engine merges the two frames of a video moment into one chunk (Qwen vision models). Absent on the wire means nil.
+    public var mergesVideoFrames: Bool?
 
     public init(loadMilliseconds: Double, contextLength: Int, chatTemplateFallback: Bool,
-                toolFormat: ToolFormat = .generic, canSeeImages: Bool = false, opensThinking: Bool = false) {
+                toolFormat: ToolFormat = .generic, canSeeImages: Bool = false, opensThinking: Bool = false,
+                imageMinTokens: Int? = nil, imageTokenPixels: Int? = nil, imageMaxTokens: Int? = nil,
+                mergesVideoFrames: Bool? = nil) {
+        self.imageMaxTokens = imageMaxTokens
+        self.mergesVideoFrames = mergesVideoFrames
+        self.imageMinTokens = imageMinTokens
+        self.imageTokenPixels = imageTokenPixels
         self.canSeeImages = canSeeImages
         self.opensThinking = opensThinking
         self.loadMilliseconds = loadMilliseconds
@@ -67,7 +84,7 @@ public struct LoadResult: Codable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case loadMilliseconds, contextLength, chatTemplateFallback, toolFormat, canSeeImages, opensThinking
+        case loadMilliseconds, contextLength, chatTemplateFallback, toolFormat, canSeeImages, opensThinking, imageMinTokens, imageTokenPixels, imageMaxTokens, mergesVideoFrames
     }
 
     public init(from decoder: Decoder) throws {
@@ -78,6 +95,10 @@ public struct LoadResult: Codable, Sendable {
         toolFormat = try c.decodeIfPresent(ToolFormat.self, forKey: .toolFormat) ?? .generic
         canSeeImages = try c.decodeIfPresent(Bool.self, forKey: .canSeeImages) ?? false
         opensThinking = try c.decodeIfPresent(Bool.self, forKey: .opensThinking) ?? false
+        imageMinTokens = try c.decodeIfPresent(Int.self, forKey: .imageMinTokens)
+        imageTokenPixels = try c.decodeIfPresent(Int.self, forKey: .imageTokenPixels)
+        imageMaxTokens = try c.decodeIfPresent(Int.self, forKey: .imageMaxTokens)
+        mergesVideoFrames = try c.decodeIfPresent(Bool.self, forKey: .mergesVideoFrames)
     }
 }
 
@@ -93,15 +114,35 @@ public struct WireMessage: Codable, Sendable, Equatable {
     public var name: String?
     /// Absolute paths of images that go to the model as images, in order.
     public var imagePaths: [String]?
+    /// Videos that go to the model, in order; an engine places all `imagePaths` pictures before all clips. Each clip is its
+    /// moments, a time and one or two frame paths each. Absent on the wire means none.
+    public var clips: [[WireMoment]]?
+    /// On an assistant message of the current turn: the thinking that step did, passed to the template as
+    /// `reasoning_content`. Absent on the wire means nil.
+    public var reasoningContent: String?
 
     public init(role: String, content: String, toolCalls: [WireToolCall]? = nil, toolCallID: String? = nil,
-                name: String? = nil, imagePaths: [String]? = nil) {
+                name: String? = nil, imagePaths: [String]? = nil, reasoningContent: String? = nil,
+                clips: [[WireMoment]]? = nil) {
+        self.clips = clips
+        self.reasoningContent = reasoningContent
         self.imagePaths = imagePaths
         self.role = role
         self.content = content
         self.toolCalls = toolCalls
         self.toolCallID = toolCallID
         self.name = name
+    }
+}
+
+/// One moment of a video on the wire: its time in the video and the paths of its one or two frames.
+public struct WireMoment: Codable, Sendable, Equatable {
+    public var seconds: Double
+    public var paths: [String]
+
+    public init(seconds: Double, paths: [String]) {
+        self.seconds = seconds
+        self.paths = paths
     }
 }
 
@@ -128,9 +169,12 @@ public struct Sampling: Codable, Sendable, Equatable {
     /// When true the engine never samples an end-of-generation token, so a reply stops only at `maxTokens`, cancel or a
     /// full context. Used by the benchmark for equal work. Absent on the wire means nil (stop at end of text).
     public var ignoreEOS: Bool?
+    /// Presence penalty over the last 64 tokens. Absent on the wire means nil; nil, 0 or non-finite means off.
+    public var presencePenalty: Double?
 
-    public init(temperature: Double, topP: Double, topK: Int, minP: Double, seed: UInt32? = nil, maxTokens: Int? = nil,
-                ignoreEOS: Bool? = nil) {
+    public init(temperature: Double, topP: Double, topK: Int, minP: Double, presencePenalty: Double? = nil,
+                seed: UInt32? = nil, maxTokens: Int? = nil, ignoreEOS: Bool? = nil) {
+        self.presencePenalty = presencePenalty
         self.ignoreEOS = ignoreEOS
         self.temperature = temperature
         self.topP = topP
@@ -138,6 +182,17 @@ public struct Sampling: Codable, Sendable, Equatable {
         self.minP = minP
         self.seed = seed
         self.maxTokens = maxTokens
+    }
+}
+
+extension Sampling {
+    /// The number of recent tokens the presence penalty covers (llama-server's `repeat_last_n` default). Both engines use it.
+    public static let presenceWindow = 64
+
+    /// The presence penalty to apply: on only when finite and above 0, else nil. Both engines use this one rule.
+    public var activePresence: Float? {
+        guard let p = presencePenalty, p.isFinite, p > 0 else { return nil }
+        return Float(p)
     }
 }
 
@@ -152,12 +207,20 @@ public struct GenerateParams: Codable, Sendable {
     public var toolGrammar: Bool?
     /// Names the grammar accepts besides those of `tools`: MCP tools the model may call without looking them up.
     public var grammarToolNames: [String]?
-    /// The task card text the engine places after the messages; nil sends none.
+    /// The task card text the engine appends to the newest tool or user message; nil sends none.
     public var taskCard: String?
+    /// True asks the template to keep the current turn's reasoning (`preserve_thinking`). Absent on the wire means nil, off.
+    public var preserveThinking: Bool?
+    /// True asks only for the prompt to be read into the cache and checkpointed: nothing is sampled, the result has 0 generated
+    /// tokens, and a model with no checkpoints (or the MLX engine) returns at once without touching its cache. Absent on the
+    /// wire means nil, off.
+    public var prefillOnly: Bool?
 
     public init(requestID: String, messages: [WireMessage], sampling: Sampling, thinking: Bool,
                 tools: [ToolSpec]? = nil, toolGrammar: Bool? = nil, taskCard: String? = nil,
-                grammarToolNames: [String]? = nil) {
+                grammarToolNames: [String]? = nil, preserveThinking: Bool? = nil, prefillOnly: Bool? = nil) {
+        self.prefillOnly = prefillOnly
+        self.preserveThinking = preserveThinking
         self.grammarToolNames = grammarToolNames
         self.taskCard = taskCard
         self.requestID = requestID
@@ -190,9 +253,19 @@ public struct GenerateResult: Codable, Sendable, Equatable {
     public var promptTokensPerSecond: Double
     /// Prompt tokens served from the engine's KV cache instead of decoded; nil from engines that do not report it.
     public var cachedPromptTokens: Int?
+    /// KV cells each image chunk took, in prompt order: one per path of `messages.flatMap { $0.imagePaths ?? [] }` when each
+    /// image is one chunk (the app ignores the counts when they do not match the paths); nil for a text-only request or an
+    /// engine that does not report it.
+    public var imageTokens: [Int]?
+    /// KV cells each video moment took, in prompt order over `messages.flatMap { $0.clips ?? [] }.flatMap { $0 }`; nil for a
+    /// request without videos or an engine that does not report it.
+    public var momentTokens: [Int]?
 
     public init(stopReason: StopReason, promptTokens: Int, generatedTokens: Int, timeToFirstTokenMs: Double,
-                tokensPerSecond: Double, promptTokensPerSecond: Double, cachedPromptTokens: Int? = nil) {
+                tokensPerSecond: Double, promptTokensPerSecond: Double, cachedPromptTokens: Int? = nil,
+                imageTokens: [Int]? = nil, momentTokens: [Int]? = nil) {
+        self.momentTokens = momentTokens
+        self.imageTokens = imageTokens
         self.stopReason = stopReason
         self.promptTokens = promptTokens
         self.generatedTokens = generatedTokens

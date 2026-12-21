@@ -51,7 +51,7 @@ public final class AppModel {
     public static let noMLXEngineReason = "Needs Bismuth's MLX engine, which this build doesn't include."
     public static let offlineReason = "Offline \u{2014} the drive holding this model isn't connected."
     public static let tooBigReason = "Too big for this Mac's memory at this context length."
-    private static let log = BismuthLog.logger(.ui)
+    static let log = BismuthLog.logger(.ui)
     /// How often the partial text of a streaming reply is saved.
     @ObservationIgnored var autosaveInterval: Duration = .seconds(2)
 
@@ -64,7 +64,7 @@ public final class AppModel {
                                      pillButtons: AppearanceStyle.defaults.pillButtons,
                                      glass: AppearanceStyle.glassEnabledAtLaunch)
 
-    public private(set) var models: [ModelEntry] = []
+    public private(set) var models: [ModelEntry] = [] { didSet { familyCache = [:]; projectorSizes = [:] } }
     public private(set) var loadedModelID: String?
     /// The API client that loaded `loadedModelID` while the window had another model picked; nil after any chat load.
     public internal(set) var loadedForClient: String?
@@ -186,17 +186,32 @@ public final class AppModel {
     @ObservationIgnored private let settings: SettingsStore
     private(set) var budget: MemoryBudget
     @ObservationIgnored private let budgetProvider: (@MainActor () -> MemoryBudget)?
+    /// What was saved per model; reads go through `modelSettings(for:)`, which resolves it.
     private var settingsCache: [String: ModelSettings] = [:]
+    /// Per model id: its family and whether its template can think, both worked out once until the list changes.
+    /// Projector file sizes for the fit rule, cleared with the model list.
+    @ObservationIgnored private var projectorSizes: [URL: UInt64] = [:]
+    @ObservationIgnored private var familyCache: [String: (family: ModelFamily?, canThink: Bool)] = [:]
+    /// How many templates were scanned for `canThink` (a test reads it).
+    @ObservationIgnored private(set) var templateScans = 0
     @ObservationIgnored private var persistChain: Task<Void, Never>?
     @ObservationIgnored private var dirtySettings: [String: ModelSettings] = [:]
     @ObservationIgnored private var settingsDebounce: Task<Void, Never>?
+    /// Low Power Mode and the thermal state, read when a read-ahead is considered (tests replace them).
+    @ObservationIgnored var isLowPowerMode: () -> Bool = { ProcessInfo.processInfo.isLowPowerModeEnabled }
+    @ObservationIgnored var thermalState: () -> ProcessInfo.ThermalState = { ProcessInfo.processInfo.thermalState }
+    /// The read of the next prompt in flight (nil when none), and how many have started. See `ReadAhead.swift`.
+    @ObservationIgnored var readAhead: ReadAheadRun?
+    @ObservationIgnored var readAheadStarted = 0
+    var readAheadRunning: Bool { readAhead != nil }
+    @ObservationIgnored var powerObserver: (any NSObjectProtocol)?
     /// How long after the last settings edit the file is written (sliders and fields change many times a second).
     @ObservationIgnored var settingsDebounceDelay: Duration = .milliseconds(500)
     /// The params the loaded model was loaded with; a settings change that alters them makes choosing the model reload it.
     @ObservationIgnored private(set) var loadedParams: LoadParams?
-    @ObservationIgnored private var queuedLoad: LoadRequest?
+    @ObservationIgnored var queuedLoad: LoadRequest?
     @ObservationIgnored private var inFlightLoad: LoadRequest?
-    @ObservationIgnored private var draining = false
+    @ObservationIgnored var draining = false
     /// The window now uses the model an API client loaded: the badge goes and the model becomes the saved last model
     /// (written only when it differs).
     private func adoptLoadedModel(_ id: String) async {
@@ -351,12 +366,23 @@ public final class AppModel {
         for session in registry.sessions {
             if session.contextPercent != nil { session.contextPercent = nil }
             if session.replySpeed != nil { session.replySpeed = nil }
+            session.contextUsed = nil
+            session.contextMarks.reset()
         }
     }
     /// Whether the loaded model's generation prompt already opens a `<think>` block (its load result).
     @ObservationIgnored private(set) var loadedOpensThinking = false
     /// Whether the loaded model can see images (its load result). False until a load says so; every image goes as text then.
     @ObservationIgnored private(set) var loadedCanSeeImages = false
+    /// The fewest tokens the loaded projector gives an image (its load result); 0 when it has no minimum.
+    private(set) var loadedImageMinTokens = 0
+    /// The most tokens the engine gives one picture; `Int.max` when it did not say.
+    private(set) var loadedImageMaxTokens = Int.max
+    /// Pixels one image token covers on a side (its load result); the default 28 when the projector does not say.
+    @ObservationIgnored private(set) var loadedImageTokenPixels = ImagePolicy.defaultTokenPixels
+    @ObservationIgnored private(set) var loadedMergesVideoFrames: Bool?
+    /// KV cells the engine counted for each image path it was sent, until the next load.
+    @ObservationIgnored private(set) var imageCosts: [String: Int] = [:]
     /// The images the chats attached (`Attachments/<chatID>/`).
     @ObservationIgnored let attachmentStore: AttachmentStore
     /// Loads the pictures in answers; tests replace it before a chat is made.
@@ -489,6 +515,7 @@ public final class AppModel {
     /// Lists chats and models, then reloads the last model when it is still there, online and fits.
     public func start() async {
         appearance.glass = await settings.glass && AppearanceStyle.glassEnabledAtLaunch
+        hideToolPicturesInNewChats = await settings.hideToolPicturesInNewChats
         await reloadPermissions()
         // The saved servers, with their cached tool lists. No server is started.
         await prepareMCP()
@@ -575,6 +602,7 @@ public final class AppModel {
 
     private func runShutdown() async {
         shutdownRuns += 1
+        stopReadAhead()   // a read of the next prompt never delays the quit; the helper stop below ends it if it will not
         // Chats stop first: an API turn that ends must not hand the engine to a chat that is still waiting.
         let running = registry.sessions.filter(\.isGenerating)
         for session in running { session.stop(origin: .shutdown) }
@@ -594,6 +622,7 @@ public final class AppModel {
         stopFoundServers()
         await mcp.stopAll()
         await engine.stop()
+        await readAhead?.task?.value   // the helper is gone, so a read ends at once
     }
 
     /// Opens the private socket the `bismuth` terminal command attaches to. Another Bismuth on this data directory
@@ -695,8 +724,42 @@ public final class AppModel {
 
     public var currentModel: ModelEntry? { selectedModelID.flatMap { id in models.first { $0.id == id } } }
 
-    public func modelSettings(for model: ModelEntry) -> ModelSettings {
-        settingsCache[model.id] ?? ModelSettings.defaults(for: model.info)
+    private func traits(_ model: ModelEntry) -> (family: ModelFamily?, canThink: Bool) {
+        if let known = familyCache[model.id] { return known }
+        let family = ModelFamily.of(model)
+        templateScans += 1
+        let found = (family: family, canThink: templateCanThink(model.info?.chatTemplate, family: family))
+        familyCache[model.id] = found
+        return found
+    }
+
+    /// The model's family, worked out once per model until the list changes.
+    public func family(for model: ModelEntry) -> ModelFamily? { traits(model).family }
+
+    /// Whether the model's template can think, from the same per-model cache (never rescans the template).
+    public func canThink(for model: ModelEntry) -> Bool { traits(model).canThink }
+
+    private func resolved(_ model: ModelEntry, thinking: Bool?) -> (settings: ModelSettings, source: SamplingSource) {
+        let known = traits(model)
+        return RecommendedSettings.resolve(
+            stored: settingsCache[model.id], info: model.info, format: model.format, family: known.family,
+            budget: budget, thinking: thinking, canThink: known.canThink,
+            projectorBytes: projectorFileBytes(model))
+    }
+
+    /// The settings the app uses: custom fields as saved, the rest recommended (R4). Never the raw stored value.
+    public func modelSettings(for model: ModelEntry) -> ModelSettings { resolved(model, thinking: nil).settings }
+
+    /// The same for a chosen Thinking value (the local server's request). Never save this back: it would flip the saved Thinking.
+    public func modelSettings(for model: ModelEntry, thinking: Bool) -> ModelSettings { resolved(model, thinking: thinking).settings }
+
+    public func samplingSource(for model: ModelEntry) -> SamplingSource { resolved(model, thinking: nil).source }
+
+    /// Clears every custom flag, so the model goes back to all recommended values. Through `updateSettings`, from the stored value.
+    public func useRecommended(for model: ModelEntry) {
+        var stored = settingsCache[model.id] ?? ModelSettings.defaults(for: model.info)
+        stored.custom = []
+        updateSettings(stored, for: model)
     }
 
     /// The selected model's settings, nil with no model.
@@ -729,6 +792,23 @@ public final class AppModel {
             await previous?.value
             do { try await store.setGlass(on) } catch {
                 Self.log.error("glass setting save failed")
+                await MainActor.run { self?.settingsSaveError = error.localizedDescription }
+            }
+        }
+    }
+
+    /// Whether chats started from now on hide their pictures from tools (read in `start()`).
+    private(set) var hideToolPicturesInNewChats = false
+
+    /// Sets it now and saves it behind, in order with the other settings writes.
+    func setHideToolPicturesInNewChats(_ on: Bool) {
+        hideToolPicturesInNewChats = on
+        let previous = persistChain
+        let store = settings
+        persistChain = Task { [weak self] in
+            await previous?.value
+            do { try await store.setHideToolPicturesInNewChats(on) } catch {
+                Self.log.error("hide-pictures setting save failed")
                 await MainActor.run { self?.settingsSaveError = error.localizedDescription }
             }
         }
@@ -769,8 +849,20 @@ public final class AppModel {
     }
 
     private func fitEstimate(_ info: GGUFInfo, _ model: ModelEntry, _ s: ModelSettings) -> MemoryEstimate {
-        model.format == .mlx ? FitEstimator.estimateMLX(info, contextLength: s.contextLength)
+        var estimate = model.format == .mlx ? FitEstimator.estimateMLX(info, contextLength: s.contextLength)
             : FitEstimator.estimate(info, contextLength: s.contextLength, kvCache: s.kvCache)
+        let projector = projectorFileBytes(model)
+        if projector > 0 { estimate.computeBytes += FitEstimator.projectorBytes(fileBytes: projector) }
+        return estimate
+    }
+
+    /// The size of the model's vision projector file, 0 when it has none or the file is gone; read once per file.
+    func projectorFileBytes(_ model: ModelEntry) -> UInt64 {
+        guard let url = model.projectorURL else { return 0 }
+        if let known = projectorSizes[url] { return known }
+        let size = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.uint64Value ?? 0
+        projectorSizes[url] = size
+        return size
     }
 
     /// The helper that runs this model: the GGUF engine, or the MLX one (nil when this build has none).
@@ -971,7 +1063,7 @@ public final class AppModel {
     /// it text-only), otherwise by having a projector. False with no model chosen.
     var currentModelCanSee: Bool? {
         guard let model = currentModel else { return nil }
-        return loadedModelID == model.id ? loadedCanSeeImages : model.projectorURL != nil
+        return loadedModelID == model.id ? loadedCanSeeImages : model.canSee
     }
 
     /// The composer's line for an attached image: nil when the current model can see (or none is chosen). Names the first
@@ -979,12 +1071,12 @@ public final class AppModel {
     func imageNotice() -> String? {
         guard currentModelCanSee == false else { return nil }
         let base = "This model can't see images; it will get the text in them."
-        guard let other = models.first(where: { $0.projectorURL != nil && $0.id != selectedModelID && unavailableReason($0) == nil })
+        guard let other = models.first(where: { $0.canSee && $0.id != selectedModelID && unavailableReason($0) == nil })
         else { return base }
         return base + " Switch to \(other.displayName) to show it the image."
     }
 
-    private final class LoadRequest {
+    final class LoadRequest {
         let model: ModelEntry
         let notify: ChatSession?
         /// A chat load keeps `lastModelID` and clears `loadedForClient`; a serve load does neither. A chat request that
@@ -1058,6 +1150,11 @@ public final class AppModel {
             if wasReady, loadedModelID != nil { try await engine.unload() }
             loadedModelID = nil
             loadedParams = nil
+            loadedImageMinTokens = 0
+            loadedImageMaxTokens = Int.max
+            loadedImageTokenPixels = ImagePolicy.defaultTokenPixels
+            loadedMergesVideoFrames = nil
+            imageCosts = [:]
             let params = await loadParams(for: model)
             let result = try await engine.load(params)
             loadedModelID = model.id
@@ -1065,6 +1162,11 @@ public final class AppModel {
             loadedToolFormat = result.toolFormat
             loadedContextLength = result.contextLength
             loadedCanSeeImages = result.canSeeImages
+            loadedImageMinTokens = result.imageMinTokens ?? 0
+            loadedImageMaxTokens = result.imageMaxTokens ?? Int.max
+            loadedImageTokenPixels = result.imageTokenPixels ?? ImagePolicy.defaultTokenPixels
+            loadedMergesVideoFrames = result.mergesVideoFrames
+            imageCosts = [:]
             loadedOpensThinking = result.opensThinking
             loadState = .idle
             // A chat load (even one that joined a serve load) is the window's choice; a serve load keeps it.
@@ -1080,6 +1182,11 @@ public final class AppModel {
             loadedModelID = nil
             loadedParams = nil
             loadedCanSeeImages = false
+            loadedImageMinTokens = 0
+            loadedImageMaxTokens = Int.max
+            loadedImageTokenPixels = ImagePolicy.defaultTokenPixels
+            loadedMergesVideoFrames = nil
+            imageCosts = [:]
             loadedOpensThinking = false
             loadedForClient = nil
             let message = "Couldn't load \(model.displayName): \(Self.describe(error))"
@@ -1097,6 +1204,11 @@ public final class AppModel {
     /// The helper died: whatever was loaded is gone.
     func engineDidStop() {
         loadedCanSeeImages = false
+        loadedImageMinTokens = 0
+        loadedImageMaxTokens = Int.max
+        loadedImageTokenPixels = ImagePolicy.defaultTokenPixels
+        loadedMergesVideoFrames = nil
+        imageCosts = [:]
         loadedForClient = nil
         loadedModelID = nil
         loadedParams = nil
@@ -1289,6 +1401,8 @@ public final class AppModel {
         running?.dropQueue()
         if current?.id == id { current = newSession(by: .window) }
         await running?.stopAndWait()
+        // A video still being added would save its frames again after the folder is gone.
+        await running?.ui.composer.cancelAllPending()
         registry.remove(id)
         await writers[id]?.value
         do { try await store().delete(id) } catch { Self.log.error("chat delete failed") }
@@ -1302,6 +1416,24 @@ public final class AppModel {
         }.value
         saveFailedChatIDs.remove(id)
         await refreshChatList()
+    }
+
+    /// Remembers what the engine counted for the images of a chat generate; ignored unless there is one count per path.
+    func noteImageCosts(paths: [String], tokens: [Int]?) {
+        guard let tokens, tokens.count == paths.count else { return }
+        for (path, count) in zip(paths, tokens) { imageCosts[path] = count }
+    }
+
+    /// Remembers what the engine counted for the video moments of a chat generate, by each moment's first frame path; ignored
+    /// unless there is one count per moment.
+    func noteMomentCosts(paths: [String], tokens: [Int]?) {
+        noteImageCosts(paths: paths, tokens: tokens)
+    }
+
+    /// What pictures cost the loaded model: the projector's minimum and the engine's counts.
+    var currentImageCosts: ImageCosts {
+        ImageCosts(minimum: loadedImageMinTokens, measured: imageCosts, tokenPixels: loadedImageTokenPixels,
+                   maximum: loadedImageMaxTokens, mergesVideoFrames: loadedMergesVideoFrames)
     }
 
     /// The context length images are measured against: the loaded model's, else the chosen model's setting (0 with no model).
@@ -1373,6 +1505,7 @@ public final class AppModel {
         // A chat that never had a card writes none, so older builds see the same file as before.
         record.taskCard = session.cardState.history.isEmpty ? nil : session.cardState
         record.steeredUserIDs = session.log.steeredUserIDs.isEmpty ? nil : session.log.steeredUserIDs.sorted()
+        record.hidesToolPictures = session.toolPicturesStartHidden == true ? true : nil
         queuedRecords[session.id] = record
         guard writers[session.id] == nil else { return }
         let id = session.id

@@ -43,7 +43,7 @@ public struct ToolRegistry: Sendable {
 
     /// The file tools and the shell tool.
     public static var standard: ToolRegistry {
-        ToolRegistry(tools: [ReadFileTool(), ListDirectoryTool(), ShellTool()])
+        ToolRegistry(tools: [ReadFileTool(), ListDirectoryTool(), WatchVideoTool(), ShellTool()])
     }
 
     /// The file tools, the shell tool and the five web tools. The web tools share `session`, which makes no browser until
@@ -51,7 +51,7 @@ public struct ToolRegistry: Sendable {
     @MainActor
     public static func standard(browse session: BrowseSession, engine: @escaping @Sendable () -> SearchEngine,
                                 snapshots: SnapshotStore? = nil) -> ToolRegistry {
-        ToolRegistry(tools: [ReadFileTool(), ListDirectoryTool(), ShellTool()]
+        ToolRegistry(tools: [ReadFileTool(), ListDirectoryTool(), WatchVideoTool(), ShellTool()]
             + BrowseTools.all(session: session, engine: engine, snapshots: snapshots))
     }
 }

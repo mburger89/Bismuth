@@ -23,6 +23,18 @@ public enum GGUFReader {
         return name
     }
 
+    /// The string value of `key`, reading the header only up to it; nil when the key is absent or not a string.
+    public static func string(_ key: String, url: URL) throws -> String? {
+        let (values, _) = try readValues(url: url, stopAt: key)
+        return values[key]?.stringValue
+    }
+
+    /// The unsigned or signed integer value of `key`, reading the header only up to it; nil when absent or not an integer.
+    public static func integer(_ key: String, url: URL) throws -> Int? {
+        let (values, _) = try readValues(url: url, stopAt: key)
+        return values[key]?.intValue
+    }
+
     /// llama.cpp (b13468) reads a tensor lazily, leaving it on disk, when its architecture marks it with TENSOR_READ_LAZY
     /// and it is over 4 GiB (lazy mode auto, which Bismuth loads with). The marked tensor is the per-layer token
     /// embedding table (`per_layer_token_embd.weight`) in exactly these architectures.
@@ -232,6 +244,15 @@ public enum GGUFReader {
         case .ints(let list): headCountKV = list
         default: headCountKV = [headCount]
         }
+        func decimal(_ key: String) -> Double? {
+            if case .float(let value) = values[key] { return FileSampling.shortest(Float(value)) }
+            return nil
+        }
+        var topK: Double?
+        if let raw = values["general.sampling.top_k"]?.intValue { topK = Double(raw) }
+        let sampling = FileSampling.sanitised(
+            temperature: decimal("general.sampling.temp"), topP: decimal("general.sampling.top_p"), topK: topK,
+            minP: decimal("general.sampling.min_p"), presence: nil)
         var fileType: UInt32?
         if let raw = values["general.file_type"]?.intValue, raw >= 0 { fileType = UInt32(truncatingIfNeeded: raw) }
         return GGUFInfo(
@@ -248,7 +269,8 @@ public enum GGUFReader {
             expertCount: scalar("expert_count"),
             expertUsedCount: scalar("expert_used_count"),
             chatTemplate: values["tokenizer.chat_template"]?.stringValue,
-            fileSize: fileSize
+            fileSize: fileSize,
+            sampling: sampling
         )
     }
 }

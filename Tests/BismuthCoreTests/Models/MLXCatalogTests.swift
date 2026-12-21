@@ -38,6 +38,24 @@ import Testing
         #expect(entry.info?.fileSize == 1_000_000)
     }
 
+    /// Gemma 4 folders with vision weights load as text only (the library reads a picture prompt in one pass), so the library shows
+    /// them as models that can't see; a Qwen3-VL folder of the same shape can.
+    @Test(arguments: [("gemma4", false), ("gemma4_unified", false), ("qwen3_vl", true)]) func gemma4FoldersShowAsCantSee(_ type: String, _ sees: Bool) throws {
+        let temp = try makeTemp()
+        defer { try? fm.removeItem(at: temp) }
+        let hub = temp.appendingPathComponent("hub")
+        var withVision = config
+        withVision["model_type"] = type
+        withVision["vision_config"] = ["depth": 2] as [String: Any]
+        try MLXFixture.writeHFRepo(root: hub, org: "o", repo: "r", snapshots: ["h"], main: "h", config: withVision)
+        let snapshot = hub.appendingPathComponent("models--o--r/snapshots/h")
+        try MLXFixture.writeSafetensors(snapshot.appendingPathComponent("model.safetensors"),
+                                        tensors: ["model.vision_tower.layers.0.weight", "model.language_model.layers.0.weight"])
+        try Data("{}".utf8).write(to: snapshot.appendingPathComponent("preprocessor_config.json"))
+        let entry = try #require(catalog(ModelRoots(huggingFace: hub), in: temp).scan().first)
+        #expect(entry.canSee == sees, "\(type)")
+    }
+
     @Test func huggingFaceWithoutRefsUsesNewestSnapshot() throws {
         let temp = try makeTemp()
         defer { try? fm.removeItem(at: temp) }
@@ -116,6 +134,44 @@ import Testing
         object.removeValue(forKey: "format")
         let decoded = try JSONDecoder().decode(ModelEntry.self, from: JSONSerialization.data(withJSONObject: object))
         #expect(decoded.format == .gguf)
+    }
+
+    @Test func seesWithoutProjectorRoundTripsAndOldCachesDecodeAsFalse() throws {
+        var entry = ModelEntry(id: "x", displayName: "x", source: .folder, fileURL: URL(fileURLWithPath: "/m"), format: .mlx,
+                               seesWithoutProjector: true)
+        #expect(entry.canSee)
+        let decoded = try JSONDecoder().decode(ModelEntry.self, from: JSONEncoder().encode(entry))
+        #expect(decoded.seesWithoutProjector && decoded.canSee)
+        var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(entry)) as? [String: Any])
+        object.removeValue(forKey: "seesWithoutProjector")
+        let old = try JSONDecoder().decode(ModelEntry.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(!old.seesWithoutProjector && !old.canSee)
+        entry.seesWithoutProjector = false
+        #expect(!entry.canSee)
+        entry.projectorURL = URL(fileURLWithPath: "/p.gguf")
+        #expect(entry.canSee, "a projector still counts")
+    }
+
+    @Test func sightedMLXFolderInAPlainRootCanSee() throws {
+        let temp = try makeTemp()
+        defer { try? fm.removeItem(at: temp) }
+        let lm = temp.appendingPathComponent("lm")
+        try MLXFixture.writeSightedFolder(lm.appendingPathComponent("o/Eyes-MLX"))
+        try MLXFixture.writeFolder(lm.appendingPathComponent("o/Blind-MLX"), config: config)
+        let entries = catalog(ModelRoots(lmStudio: lm), in: temp).scan()
+        #expect(entries.first { $0.displayName == "Eyes-MLX" }?.seesWithoutProjector == true)
+        #expect(entries.first { $0.displayName == "Eyes-MLX" }?.projectorURL == nil)
+        #expect(entries.first { $0.displayName == "Blind-MLX" }?.canSee == false)
+    }
+
+    @Test func sightedMLXFolderInTheHuggingFaceCacheCanSee() throws {
+        let temp = try makeTemp()
+        defer { try? fm.removeItem(at: temp) }
+        let hub = temp.appendingPathComponent("hub")
+        try MLXFixture.writeHFRepo(root: hub, org: "o", repo: "Eyes", snapshots: ["h"], main: "h", config: MLXFixture.visionConfig,
+                                   extraFiles: ["preprocessor_config.json": [:]], tensorNames: MLXFixture.visionTensors)
+        let entry = try #require(catalog(ModelRoots(huggingFace: hub), in: temp).scan().first)
+        #expect(entry.seesWithoutProjector && entry.canSee)
     }
 
     @Test func standardRootsIncludeHuggingFaceCache() {

@@ -118,11 +118,13 @@ extension ChatSession {
             for (index, entry) in calls.enumerated() {
                 // A call the guard skips is answered in `processCall`; any other counts once it has settled.
                 let key = LoopGuard.key(entry.call)
-                let skipsCall = turn.loopGuard.decide(key) != .run
+                let skipsCall = skipDecision(key, turn.loopGuard) != .run
                 turn.imageID = nil
                 let carryOn = await processCall(entry.blockID, entry.call, turn: &turn, app: app)
                 markFinished(entry.blockID)
                 if carryOn, !skipsCall { noteLoop(entry.blockID, key: key, turn: &turn, app: app) }
+                // After the guard's note, so the mark note stays in front of every other note and the guard never sees it.
+                if carryOn { noteContextMark(entry.blockID) }
                 if carryOn {
                     // A loop pauses the reply after this step: its other calls are not run.
                     if turn.pauseRequested, index + 1 < calls.count {
@@ -183,6 +185,15 @@ extension ChatSession {
         }
     }
 
+    /// Puts the note for a context mark just crossed in front of the first settled call's result after the crossing.
+    /// A call with no result (stopped) leaves the mark for the next one.
+    private func noteContextMark(_ blockID: String) {
+        guard let step = ToolSteps.number(of: blockID, in: log.blocks), let block = ToolSteps.block(step: step, in: log.blocks),
+              block.record.result != nil, [.done, .failed, .blocked, .denied].contains(block.record.status),
+              let mark = contextMarks.crossed(percent: contextMarkPercent) else { return }
+        log.updateTool(blockID) { $0.result = ContextMarks.note(mark: mark) + ($0.result ?? "") }
+    }
+
     /// Whether this turn has used its steps. Read every step, so a change in Settings applies at once. Says so in the chat
     /// when it has, and the run ends on the limit.
     func reachedStepLimit(turn: ToolTurn, app: AppModel) async -> Bool {
@@ -193,14 +204,48 @@ extension ChatSession {
         return true
     }
 
+    /// What the guard says about a call, except that a call whose earlier picture is no longer sent as one runs.
+    private func skipDecision(_ key: LoopGuard.Key, _ guardState: LoopGuard) -> LoopGuard.Decision {
+        switch guardState.decide(key) {
+        case .run: .run
+        case .skip(let steps), .skipAndPause(let steps): picturesGone(inSteps: steps) ? .run : guardState.decide(key)
+        }
+    }
+
+    /// Whether one of these steps returned a picture that the next send will not carry as a picture: it goes as text because
+    /// the pictures outgrew half the context, or a compaction covers it. Judged on the last send's image context, as
+    /// `generateParams` will judge the next one; a model that cannot see has none and its results hold their text.
+    private func picturesGone(inSteps steps: [Int]) -> Bool {
+        guard let context = lastImageContext, context.canSee else { return false }
+        let covered = log.coveredByNewestCompaction()
+        let sent = ImagePolicy.imageMessageIndices(in: log.blocks, available: { !covered.contains($0.id) && ImagePolicy.isSendable($0, context) },
+                                                   contextLength: context.contextLength, cost: { ImagePolicy.blockCost($0, context) })
+        for step in steps {
+            guard let found = ToolSteps.block(step: step, in: log.blocks), found.record.hasModelImage || found.record.hasModelClip,
+                  let index = log.blocks.firstIndex(where: { $0.id == found.id }) else { continue }
+            if !sent.contains(index) { return true }
+        }
+        return false
+    }
+
+    /// What the read-only file tools need to check a path, as the tool run will see it.
+    private func readContext(settings: PermissionSettings, app: AppModel) -> ToolContext {
+        let work = BismuthPaths.workDirectory(chatID: id, environment: ["BISMUTH_DATA_DIR": app.dataDirectory.path])
+        return ToolContext(chatID: id, resultBudgetTokens: 1, scopes: settings.scopes, home: app.toolHome, workDirectory: work,
+                           dataDirectory: app.dataDirectory,
+                           videos: ToolVideos(attached: attachedVideos(), store: app.attachmentStore))
+    }
+
     /// Decides, asks if needed and runs one call. Returns false when Stop ended the turn.
     private func processCall(_ blockID: String, _ call: ToolCall, turn: inout ToolTurn, app: AppModel) async -> Bool {
         // The third identical call with the same result is answered without running or asking; later ones also pause the reply.
         if !stopRequested {
             let key = LoopGuard.key(call)
-            switch turn.loopGuard.decide(key) {
+            switch skipDecision(key, turn.loopGuard) {
             case .run:
-                break
+                // The note says the result is above. A picture that goes as text or not at all (the half-context budget, a
+                // compaction) is not, so that read runs again; the pause of a fourth read still holds.
+                if case .skipAndPause = turn.loopGuard.decide(key) { turn.pauseRequested = true }
             case .skip(let steps), .skipAndPause(let steps):
                 finish(blockID, turn.loopGuard.skipStatus(key), LoopGuard.skipNote(steps: steps))
                 if let step = ToolSteps.number(of: blockID, in: log.blocks),
@@ -232,13 +277,31 @@ extension ChatSession {
         if tool.spec.group == .web, let target = await tool.targetURL(for: call) {
             local = await NetworkTarget.isLocal(target, resolve: call.name == "web_open")
         }
-        switch PermissionPolicy.decide(tool.spec, settings: settings, level: level, tainted: turn.tainted,
-                                       readLocalData: turn.readLocalData, opensLocalAddress: local,
-                                       taintedByWeb: turn.taintedByWeb) {
+        var decision = PermissionPolicy.decide(tool.spec, settings: settings, level: level, tainted: turn.tainted,
+                                               readLocalData: turn.readLocalData, opensLocalAddress: local,
+                                               taintedByWeb: turn.taintedByWeb)
+        // A video the user attached to this chat, named by its name, was given to the chat already: no question, unless the
+        // user's own rule for the tool says to ask. A refusal (never, tools off) stands.
+        if case .ask = decision, settings.rule(for: tool.spec) != .ask,
+           WatchVideoTool.attachedVideo(for: call, in: attachedVideos()) != nil {
+            decision = .run
+        }
+        switch decision {
         case .deny(let reason):
             finish(blockID, .denied, reason)
             return true
         case .ask(let reason):
+            // No question for a read that is certain to fail (nothing there, or refused whatever is there): it is answered
+            // with the text the tool itself would give. Nothing is read, so `readLocalData` stays as it is.
+            if reason == nil, level == .askFirst, !turn.tainted, settings.rule(for: tool.spec) == nil,
+               tool.spec.isReadOnly, tool.spec.group == .files {
+                let context = readContext(settings: settings, app: app)
+                if let text = await Task.detached(operation: { ReadCheck.skipText(call, context: context) }).value {
+                    if stopRequested { log.updateTool(blockID) { $0.status = .stopped }; return false }
+                    finish(blockID, .failed, text)
+                    return true
+                }
+            }
             log.updateTool(blockID) { $0.status = .awaitingApproval; $0.askReason = reason }
             app.persist(self)
             var waited = false
@@ -315,6 +378,20 @@ extension ChatSession {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// The videos the user attached to this chat, oldest first, as `watch_video` may find them by name. Only the user's own
+    /// attachments count, each with the path stored for it.
+    func attachedVideos() -> [AttachedVideo] {
+        var found: [AttachedVideo] = []
+        for case .user(_, _, let images) in log.blocks {
+            for image in images {
+                guard let clip = image.clip else { continue }
+                found.append(AttachedVideo(name: image.name, seconds: clip.seconds, width: clip.pixelWidth ?? image.pixelWidth,
+                                           height: clip.pixelHeight ?? image.pixelHeight, sourcePath: clip.sourcePath))
+            }
+        }
+        return found
+    }
+
     /// Runs the tool off the main actor; a Stop cancels its task.
     private func run(_ tool: any BismuthTool, _ blockID: String, _ call: ToolCall, settings: PermissionSettings,
                      turn: inout ToolTurn, app: AppModel) async -> Bool {
@@ -326,9 +403,16 @@ extension ChatSession {
         log.updateTool(blockID) { $0.status = .running }
         let work = BismuthPaths.workDirectory(chatID: id, environment: ["BISMUTH_DATA_DIR": app.dataDirectory.path])
         // The shell tool creates the folder on first use, inside its detached run.
+        let store = app.snapshotStore
+        let chatID = id
+        let images = ToolImages(canSee: app.loadedCanSeeImages) { data, fileExtension in
+            let file = try store.save(data, chatID: chatID, blockID: "read-\(UUID().uuidString)", fileExtension: fileExtension)
+            return store.url(chatID: chatID, file: file)
+        }
         let context = ToolContext(chatID: id, resultBudgetTokens: toolResultBudgetTokens(contextLength: app.loadedContextLength),
                                   scopes: settings.scopes, home: app.toolHome, workDirectory: work,
-                                  dataDirectory: app.dataDirectory)
+                                  dataDirectory: app.dataDirectory, images: images,
+                                  videos: ToolVideos(attached: attachedVideos(), store: app.attachmentStore))
         let task = Task.detached { try await tool.run(call, context: context) }
         toolTask = task
         runningToolBlockID = blockID
@@ -337,7 +421,9 @@ extension ChatSession {
         do {
             let out = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
             var text = out.text
-            if call.name == "read_file", !out.isError, out.blockedReason == nil, !stopRequested,
+            // A picture is handed over afresh each time: no repeat-read note, and the read is not remembered for one.
+            let hasPicture = out.imageForModel != nil || out.imageShown != nil
+            if call.name == "read_file", !out.isError, out.blockedReason == nil, !stopRequested, !hasPicture,
                let probe = await Task.detached(operation: { RepeatRead.probe(call, context: context) }).value {
                 text = repeatReadNote(probe, blockID: blockID, result: out.text) + text
             }
@@ -348,15 +434,25 @@ extension ChatSession {
                 turn.imageID = bytes.map(Self.digest) ?? file.lastPathComponent
             }
             var snapshotFile: String?
-            if let image = out.imageForModel, !stopRequested {
+            if let image = out.imageForModel ?? out.imageShown, !stopRequested {
                 snapshotFile = image.lastPathComponent
             } else if let jpeg = out.snapshot, !stopRequested {
                 snapshotFile = await app.saveSnapshot(jpeg, chatID: id, blockID: blockID)
             }
-            log.updateTool(blockID) { [text] record in
+            // A Stop that landed as the frames were saved: they are not kept.
+            var keptClip = out.clipForModel
+            if stopRequested, let clip = keptClip {
+                let store = app.attachmentStore, chat = id
+                Task.detached { for file in clip.frameFiles { try? FileManager.default.removeItem(at: store.url(chatID: chat, file: file)) } }
+                keptClip = nil
+            }
+            log.updateTool(blockID) { [text, keptClip] record in
                 record.result = text
+                record.clip = (out.isError || out.blockedReason != nil) ? nil : keptClip
                 record.url = out.url
                 record.snapshotFile = snapshotFile
+                if snapshotFile != nil || record.clip != nil, toolPicturesStartHidden == true { record.pictureHidden = true }
+                if out.imageForModel != nil, snapshotFile != nil { record.modelImage = true }
                 record.status = out.blockedReason != nil ? .blocked : (out.isError ? .failed : .done)
             }
         } catch is CancellationError {

@@ -146,15 +146,15 @@ import UniformTypeIdentifiers
         let generation = try LlamaGeneration(model: model, contextLength: 8192, kvCache: .f16)
         let sampling = Sampling(temperature: 0, topP: 1, topK: 0, minP: 0, seed: 1, maxTokens: 48)
         let firstPrompt = "<|im_start|>user\n\(vision.marker)\nWhat error code is shown?<|im_end|>\n<|im_start|>assistant\n"
-        let firstPositions = try vision.tokenize(prompt: firstPrompt, imagePaths: [image.path]).positionCount
+        let firstPositions = try vision.tokenize(prompt: firstPrompt, inputs: [.picture(image.path)]).positionCount
 
         var firstReply = ""
-        let one = try generation.run(prompt: firstPrompt, sampling: sampling, vision: vision, imagePaths: [image.path],
+        let one = try generation.run(prompt: firstPrompt, sampling: sampling, vision: vision, inputs: [.picture(image.path)],
                                      isCancelled: { false }, emit: { firstReply += $0 })
         let firstEncode = generation.imageEvalSeconds
         let secondPrompt = firstPrompt + firstReply + "<|im_end|>\n<|im_start|>user\nAnd what does the rest say?<|im_end|>\n<|im_start|>assistant\n"
         var reply = ""
-        let two = try generation.run(prompt: secondPrompt, sampling: sampling, vision: vision, imagePaths: [image.path],
+        let two = try generation.run(prompt: secondPrompt, sampling: sampling, vision: vision, inputs: [.picture(image.path)],
                                      isCancelled: { false }, emit: { reply += $0 })
         let secondEncode = generation.imageEvalSeconds
         print("LIVE_TIMING visionFollowUp firstPositions=\(firstPositions) cached=\(two.cachedPromptTokens ?? -1) "

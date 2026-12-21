@@ -36,6 +36,12 @@ public enum FitEstimator {
     private static let mebibyte: UInt64 = 1 << 20
     private static let maxComponent = UInt64.max / 4
 
+    /// Memory the vision projector's compute buffer takes for a 1,024-token picture, on top of its weights.
+    public static let projectorComputeBytes: UInt64 = 512 * mebibyte
+
+    /// What a loaded projector adds: its file (the weights, loaded when the first picture comes) and its compute buffer.
+    public static func projectorBytes(fileBytes: UInt64) -> UInt64 { fileBytes + projectorComputeBytes }
+
     public static func estimate(_ info: GGUFInfo, contextLength: Int, kvCache: KVCacheType) -> MemoryEstimate {
         let headDim = info.headCount > 0 ? info.embeddingLength / info.headCount : 0
         let perHeadElements = (info.keyLength ?? headDim) + (info.valueLength ?? headDim)

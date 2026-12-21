@@ -71,7 +71,7 @@ private let fixture = String(String(repeating: "abcdefghi ", count: 600).prefix(
             let small = try f.model(AppFixture.small)
             var model = f.app.modelSettings(for: small)
             model.contextLength = contextLength
-            f.app.updateSettings(model, for: small)
+            f.app.updateByHand(model, for: small)
             await f.app.select(model: small)
             var settings = await f.permissions.settings
             settings.rules = ["read_file": .always]
@@ -97,6 +97,7 @@ private let fixture = String(String(repeating: "abcdefghi ", count: 600).prefix(
         // Each sentence carries its number: a repeated one would be cut as the model repeating itself.
         func longText(_ reply: Int) -> String { (1...180).map { "A long answer about notes \(reply).\($0). " }.joined() }
         let r = try await rig(replies: [[longText(1)], [longText(2)], [longText(3)]], summary: Array(repeating: "word ", count: 60), delayMs: 8)
+        defer { await r.finish() }
         let session = r.session
         for text in ["one", "two", "three"] {
             session.send(text)
@@ -111,22 +112,22 @@ private let fixture = String(String(repeating: "abcdefghi ", count: 600).prefix(
         }
         #expect(done)
         _ = await waitUntil { !session.isGenerating }
+        // The watch records on its own main-actor hop after a change: let it catch up with the last one before reading it.
+        #expect(await waitUntil { watch.values.last == .some(nil) })
         // Three chat replies came first; every generate after them wrote one chunk of the summary.
         #expect(r.generates - 3 >= 2)
-        // The observation sees every change, so these checks do not depend on how often the test polls.
+        // The watch gets a value from every main-actor turn that changed the progress (not one per piece), so these
+        // checks do not depend on how often the test polls.
         let seen = watch.values.compactMap { $0 }
         #expect(seen.sorted() == seen)
         #expect(seen.contains { $0 > 0 && $0 < 0.5 })
         #expect(seen.contains { $0 >= 0.5 })
         #expect(session.compactionProgress == nil)
-        #expect(watch.values.last == .some(nil))
-        let observed = watch.values.compactMap { $0 }
-        #expect(observed.sorted() == observed)
-        await r.finish()
     }
 
     @Test func progressNilAfterStoppedCompaction() async throws {
         let r = try await rig(replies: reads(4), summary: Array(repeating: "word ", count: 80), delayMs: 25)
+        defer { await r.finish() }
         let session = r.session
         session.send("go")
         #expect(await waitUntil(timeout: .seconds(20)) { session.isCompacting })
@@ -135,11 +136,11 @@ private let fixture = String(String(repeating: "abcdefghi ", count: 600).prefix(
         _ = await waitUntil { !session.isGenerating }
         #expect(session.compactionProgress == nil)
         #expect(!session.isCompacting)
-        await r.finish()
     }
 
     @Test func progressChangesAreCoarse() async throws {
         let r = try await rig(replies: reads(4), summary: Array(repeating: "w ", count: 400), delayMs: 1)
+        defer { await r.finish() }
         let session = r.session
         let watch = ProgressWatch(session)
         session.send("go")
@@ -148,7 +149,6 @@ private let fixture = String(String(repeating: "abcdefghi ", count: 600).prefix(
         #expect(watch.fires <= 103)
         #expect(Set(watch.values.compactMap { $0 }).count <= 101)
         #expect(watch.values.last == .some(nil))
-        await r.finish()
     }
 
     @Test func barShownWhileCompacting() async throws {

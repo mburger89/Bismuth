@@ -5,6 +5,31 @@ import Foundation
 import MetalUI
 import Observation
 
+/// Why a picture or a video could not become an attachment.
+public enum AttachmentIntakeError: Error, Equatable, Sendable {
+    case image(ImageIntakeError)
+    case video(VideoError)
+    /// The intake was stopped (the chip was removed); nothing to show.
+    case cancelled
+
+    /// The line the composer shows.
+    public var userMessage: String {
+        switch self {
+        case .image(let error): error.userMessage
+        case .video(let error): error.userMessage
+        case .cancelled: ""
+        }
+    }
+}
+
+/// A picture or video whose intake is still running: the composer shows a waiting chip for it.
+public struct PendingAttachment: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    /// The file's name when there is one.
+    public let name: String?
+    public let isVideo: Bool
+}
+
 /// The model behind the composer: the draft and its keys. Return sends, ⇧Return adds a line, Esc stops a running reply.
 @MainActor @Observable
 public final class ComposerModel {
@@ -21,8 +46,12 @@ public final class ComposerModel {
 
     /// The images waiting to be sent with the next message, in the order they were added.
     public internal(set) var attachments: [ImageAttachment] = []
-    /// Images whose intake is still running; the view shows an `attachment-pending` placeholder while it is above 0.
-    public internal(set) var pending = 0
+    /// Pictures and videos whose intake is still running, in the order they were added. The view shows an `attachment-pending`
+    /// placeholder for each; `cancelPending` stops one.
+    public internal(set) var pendingAttachments: [PendingAttachment] = []
+    /// How many intakes are still running.
+    public var pending: Int { pendingAttachments.count }
+    @ObservationIgnored private var intakeTasks: [UUID: Task<Void, Never>] = [:]
     /// A line about the last refused image or send; clears itself.
     public internal(set) var error: String?
     /// Shown above the chips once per chat, when an image is attached while the current model can't see images.
@@ -39,10 +68,15 @@ public final class ComposerModel {
     @ObservationIgnored var recognitionWait: Duration = .seconds(3)
     /// Reads the text in a stored image; tests swap it.
     @ObservationIgnored var recognizer: @Sendable (URL) async -> String = { await TextRecognizer.recognize($0) }
+    /// Reads the text in a video's first frames (chosen moments); tests swap it.
+    @ObservationIgnored var clipRecognizer: @Sendable (VideoClip, UUID, AttachmentStore) async -> String = { clip, chatID, store in
+        (try? await VideoIntake.readText(clip, chatID: chatID, store: store)) ?? ""
+    }
+    /// The text reads of videos still going, by attachment id; removing the chip cancels its read.
+    @ObservationIgnored private var clipReads: [UUID: Task<Void, Never>] = [:]
     /// The session a dropped link is fetched with; tests swap it.
     @ObservationIgnored var urlSession: URLSession = .shared
-    /// The most image bytes a file or fetched URL may hold.
-    nonisolated static let maxFileBytes = 50 << 20
+    nonisolated static var maxFileBytes: Int { ImageIntake.maxFileBytes }
     nonisolated static let maxRemoteBytes = 20 << 20
     static let imagesPerMessage = 8
     /// Vision's text models are loaded once, the first time any composer gets an image.
@@ -231,46 +265,80 @@ public final class ComposerModel {
         return target
     }
 
+    /// Takes a place in `pendingAttachments`.
+    private func beginPending(name: String?, isVideo: Bool) -> UUID {
+        let item = PendingAttachment(id: UUID(), name: name, isVideo: isVideo)
+        pendingAttachments.append(item)
+        return item.id
+    }
+
+    /// Stops an intake that is still running (the chip's remove button): a video's frames are never kept, and the result of a
+    /// picture that lands after this is thrown away.
+    public func cancelPending(_ id: UUID) {
+        guard pendingAttachments.contains(where: { $0.id == id }) else { return }
+        pendingAttachments.removeAll { $0.id == id }
+        intakeTasks.removeValue(forKey: id)?.cancel()
+    }
+
+    /// Stops every intake that is still running and waits until each has finished, so nothing they make is saved after the chat's
+    /// files are removed (the chat is being deleted).
+    func cancelAllPending() async {
+        let tasks = Array(intakeTasks.values)
+        pendingAttachments.removeAll()
+        intakeTasks.removeAll()
+        for task in tasks { task.cancel() }
+        for task in tasks { await task.value }
+    }
+
     /// Adds pasted or dropped image bytes as a chip; a refused image shows its error instead. Intake runs off the main
     /// actor, and so does reading the text in the image.
     func attach(data: Data, typeHint: String?, name: String?) {
         guard let target = reserve() else { return }
-        pending += 1
-        Task { [weak self] in await self?.ingest(target, read: { data }, typeHint: typeHint, name: name) }
+        let id = beginPending(name: name, isVideo: false)
+        intakeTasks[id] = Task { [weak self] in await self?.ingest(id, target, read: { data }, typeHint: typeHint, name: name) }
     }
 
-    /// Adds image files (a drop or the file picker); other files are ignored.
+    /// Adds picture and video files (a drop or the file picker); other files are ignored. A video's frames are pulled off the
+    /// main actor; the chip shows the same waiting state as a picture until they are ready.
     func attach(files: [URL]) {
-        for url in files where Self.isImageFile(url) {
+        for url in files where Self.isAttachableFile(url) {
             guard let target = reserve() else { return }
-            pending += 1
-            Task { [weak self] in
-                let result = await Self.intake(file: url, target: target)
-                await self?.finishIngest(result, target: target)
+            let id = beginPending(name: url.lastPathComponent, isVideo: Self.isVideoFile(url))
+            intakeTasks[id] = Task { [weak self] in
+                let result = await Self.intake(file: url, target: target, readsText: false)
+                await self?.finishIngest(id, result, target: target)
             }
         }
     }
 
-    /// Whether `url` is a file URL with an image extension (the only files the composer and the terminal take in).
+    /// Whether `url` is a file URL with an image extension.
     static func isImageFile(_ url: URL) -> Bool {
         url.isFileURL && ImageIntake.imageExtensions.contains(url.pathExtension.lowercased())
     }
+
+    /// Whether `url` is a file URL with a video extension (`VideoFrames.extensions`).
+    static func isVideoFile(_ url: URL) -> Bool {
+        url.isFileURL && VideoFrames.extensions.contains(url.pathExtension.lowercased())
+    }
+
+    /// The files the composer and the terminal take in: pictures and videos.
+    static func isAttachableFile(_ url: URL) -> Bool { isImageFile(url) || isVideoFile(url) }
 
     /// Fetches an image a browser dropped as a link, only when the network scope is on.
     func attach(remote url: URL) {
         guard url.scheme == "http" || url.scheme == "https" else { return }
         guard let target = reserve() else { return }
-        pending += 1
-        Task { [weak self] in
+        let name = url.lastPathComponent.isEmpty || url.lastPathComponent == "/" ? nil : url.lastPathComponent
+        let id = beginPending(name: name, isVideo: false)
+        intakeTasks[id] = Task { [weak self] in
             guard await target.networkAllowed() else {
-                self?.pending -= 1
+                self?.endPending(id)
                 self?.showError(Self.networkOff)
                 return
             }
-            let name = url.lastPathComponent.isEmpty || url.lastPathComponent == "/" ? nil : url.lastPathComponent
             guard let self else { return }
             let session = self.urlSession
-            await self.ingest(target, read: { await Self.fetch(url, session: session) }, typeHint: url.pathExtension, name: name)
+            await self.ingest(id, target, read: { await Self.fetch(url, session: session) }, typeHint: url.pathExtension, name: name)
         }
     }
 
@@ -288,35 +356,61 @@ public final class ComposerModel {
         }
     }
 
-    /// Reads an image file (symlinks resolved, 50 MB at most, off the main actor) and stores it as an attachment of the
-    /// target chat. The composer's file picker and the terminal's `send` both come through here.
-    static func intake(file url: URL, target: AttachmentTarget) async -> Result<ImageAttachment, ImageIntakeError> {
+    /// Reads a picture or a video file and stores it as an attachment of the target chat: the one intake path for the
+    /// composer's drop, paste and file picker and for the terminal's `send`. A picture (symlinks resolved, 50 MB at most) is
+    /// read off the main actor. A video is read in place, never copied: its frames are pulled off the main actor and kept as
+    /// attachment files, and the work stops when the calling task is cancelled, leaving no files. Anything else is refused.
+    static func intake(file url: URL, target: AttachmentTarget, readsText: Bool = true) async -> Result<ImageAttachment, AttachmentIntakeError> {
         let file = url.resolvingSymlinksInPath()
-        let data = await Task.detached(priority: .userInitiated) { read(file) }.value
-        return await intake(data, typeHint: file.pathExtension, name: file.lastPathComponent, target: target)
-    }
-
-    /// Deletes an attachment's stored file and its scaled copies (off the main actor).
-    static func discard(_ attachment: ImageAttachment, target: AttachmentTarget) {
-        let url = target.store.url(chatID: target.chatID, file: attachment.file)
-        Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            try? fm.removeItem(at: url)
-            for copy in (try? fm.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)) ?? []
-            where copy.hasPrefix(url.lastPathComponent + ".model") {
-                try? fm.removeItem(at: url.deletingLastPathComponent().appendingPathComponent(copy))
+        if isVideoFile(file) {
+            // Only a regular file (not a FIFO, a device or a link to one), so a read can't block or never end.
+            guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey]), values.isRegularFile == true else {
+                return .failure(.video(.unreadable))
             }
+            do {
+                return .success(try await VideoIntake.ingest(file, name: file.lastPathComponent, chatID: target.chatID, store: target.store,
+                                                                  readsText: readsText))
+            } catch is CancellationError {
+                return .failure(.cancelled)
+            } catch let error as VideoError {
+                return .failure(.video(error))
+            } catch {
+                return .failure(.video(.unreadable))
+            }
+        }
+        let data = await Task.detached(priority: .userInitiated) { read(file) }.value
+        switch await intake(data, typeHint: file.pathExtension, name: file.lastPathComponent, target: target) {
+        case .success(let image): return .success(image)
+        case .failure(let error): return .failure(.image(error))
         }
     }
 
-    private func ingest(_ target: AttachmentTarget, read: @escaping @Sendable () async -> Data?, typeHint: String?,
-                        name: String?) async {
-        await finishIngest(await Self.intake(await read(), typeHint: typeHint, name: name, target: target), target: target)
+    /// Deletes an attachment's stored files (a video's frames too) and their scaled copies (off the main actor).
+    static func discard(_ attachment: ImageAttachment, target: AttachmentTarget) {
+        let store = target.store, chatID = target.chatID
+        Task.detached(priority: .utility) { store.delete(attachment, chatID: chatID) }
     }
 
-    private func finishIngest(_ result: Result<ImageAttachment, ImageIntakeError>, target: AttachmentTarget) async {
-        pending -= 1
+    private func ingest(_ id: UUID, _ target: AttachmentTarget, read: @escaping @Sendable () async -> Data?, typeHint: String?,
+                        name: String?) async {
+        let result = await Self.intake(await read(), typeHint: typeHint, name: name, target: target)
+        await finishIngest(id, result.mapError { .image($0) }, target: target)
+    }
+
+    private func endPending(_ id: UUID) {
+        pendingAttachments.removeAll { $0.id == id }
+        intakeTasks[id] = nil
+    }
+
+    private func finishIngest(_ id: UUID, _ result: Result<ImageAttachment, AttachmentIntakeError>, target: AttachmentTarget) async {
+        // Removed while it ran: whatever it made is thrown away.
+        guard pendingAttachments.contains(where: { $0.id == id }) else {
+            if case .success(let attachment) = result { Self.discard(attachment, target: target) }
+            return
+        }
+        endPending(id)
         switch result {
+        case .failure(.cancelled): break
         case .failure(let failure): showError(failure.userMessage)
         case .success(let attachment):
             attachments.append(attachment)
@@ -324,7 +418,12 @@ public final class ComposerModel {
                 noticeShown = true
                 imageNotice = notice
             }
-            recognize(attachment.id, target.store.url(chatID: target.chatID, file: attachment.file))
+            // A picture's text is read now; a video's too, from its frames, once the chip is there.
+            if let clip = attachment.clip {
+                recognizeClip(attachment.id, clip, target: target)
+            } else {
+                recognize(attachment.id, target.store.url(chatID: target.chatID, file: attachment.file))
+            }
             loadThumbnail(attachment, target: target)
         }
     }
@@ -351,7 +450,23 @@ public final class ComposerModel {
         }
     }
 
+    /// Reads the text in a video's frames (off the main actor) and keeps it on the attachment, if it is still there.
+    private func recognizeClip(_ id: UUID, _ clip: VideoClip, target: AttachmentTarget) {
+        recognizing += 1
+        let chatID = target.chatID, store = target.store
+        clipReads[id] = Task { [weak self, clipRecognizer] in
+            let text = await clipRecognizer(clip, chatID, store)
+            guard let self else { return }
+            self.clipReads[id] = nil
+            self.recognizing -= 1
+            if !Task.isCancelled, let index = self.attachments.firstIndex(where: { $0.id == id }) {
+                self.attachments[index].recognizedText = text
+            }
+        }
+    }
+
     func remove(_ id: UUID) {
+        clipReads[id]?.cancel()
         guard let index = attachments.firstIndex(where: { $0.id == id }), let target = host?.attachmentTarget else { return }
         let removed = attachments.remove(at: index)
         thumbnails[id] = nil

@@ -114,7 +114,7 @@ private func summary(_ blocks: [ChatBlock]) -> [String] {
             let small = try f.model(AppFixture.small)
             var model = f.app.modelSettings(for: small)
             model.contextLength = 4_096
-            f.app.updateSettings(model, for: small)
+            f.app.updateByHand(model, for: small)
             await f.app.select(model: small)
             let session = try #require(f.app.current)
             session.permissionLevel = .fullAccess

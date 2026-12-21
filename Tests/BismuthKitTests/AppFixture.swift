@@ -4,22 +4,26 @@ import Foundation
 
 /// Writes synthetic GGUF files (header and key/value section only), copied minimal from BismuthCoreTests' fixture.
 enum GGUFWriter {
-    static func write(to url: URL, name: String, fileSize: Int64? = nil, contextLength: UInt32 = 262_144) throws {
+    static func write(to url: URL, name: String, fileSize: Int64? = nil, contextLength: UInt32 = 262_144,
+                      architecture: String = "qwen3moe",
+                      chatTemplate: String = "{% for m in messages %}{{ m.content }}{% endfor %}",
+                      extra: [(String, Value)] = []) throws {
+        let a = architecture
         let kv: [(String, Value)] = [
-            ("general.architecture", .string("qwen3moe")),
+            ("general.architecture", .string(architecture)),
             ("general.name", .string(name)),
             ("general.file_type", .u32(15)),
             ("tokenizer.ggml.tokens", .stringArray(["a", "bb", "ccc"])),
-            ("qwen3moe.block_count", .u32(48)),
-            ("qwen3moe.context_length", .u32(contextLength)),
-            ("qwen3moe.embedding_length", .u32(2048)),
-            ("qwen3moe.attention.head_count", .u32(32)),
-            ("qwen3moe.attention.head_count_kv", .u32(4)),
-            ("qwen3moe.attention.key_length", .u32(128)),
-            ("qwen3moe.expert_count", .u32(128)),
-            ("qwen3moe.expert_used_count", .u32(8)),
-            ("tokenizer.chat_template", .string("{% for m in messages %}{{ m.content }}{% endfor %}")),
-        ]
+            ("\(a).block_count", .u32(48)),
+            ("\(a).context_length", .u32(contextLength)),
+            ("\(a).embedding_length", .u32(2048)),
+            ("\(a).attention.head_count", .u32(32)),
+            ("\(a).attention.head_count_kv", .u32(4)),
+            ("\(a).attention.key_length", .u32(128)),
+            ("\(a).expert_count", .u32(128)),
+            ("\(a).expert_used_count", .u32(8)),
+            ("tokenizer.chat_template", .string(chatTemplate)),
+        ] + extra
         var data = Data("GGUF".utf8)
         data.append(le(UInt32(3)))
         data.append(le(UInt64(0)))
@@ -28,6 +32,8 @@ enum GGUFWriter {
             data.append(str(key))
             switch value {
             case .u32(let number): data.append(le(UInt32(4))); data.append(le(number))
+            case .i32(let number): data.append(le(UInt32(5))); data.append(le(number))
+            case .f32(let number): data.append(le(UInt32(6))); data.append(le(number.bitPattern))
             case .string(let text): data.append(le(UInt32(8))); data.append(str(text))
             case .stringArray(let list):
                 data.append(le(UInt32(9))); data.append(le(UInt32(8))); data.append(le(UInt64(list.count)))
@@ -41,8 +47,10 @@ enum GGUFWriter {
         }
     }
 
-    private enum Value {
+    enum Value {
         case u32(UInt32)
+        case i32(Int32)
+        case f32(Float)
         case string(String)
         case stringArray([String])
     }
@@ -70,6 +78,25 @@ enum MLXFolderWriter {
         let handle = try FileHandle(forWritingTo: weights)
         try handle.truncate(atOffset: weightsBytes)   // sparse
         try handle.close()
+    }
+}
+
+extension MLXFolderWriter {
+    /// A folder that can see: a vision config, a processor file and a weight file whose header names a vision tower.
+    static func writeSighted(to folder: URL) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let config: [String: Any] = ["model_type": "qwen3_vl", "num_hidden_layers": 4, "num_key_value_heads": 2, "head_dim": 64,
+                                     "hidden_size": 256, "num_attention_heads": 4, "max_position_embeddings": 32768,
+                                     "vision_config": ["depth": 2] as [String: Any]]
+        try JSONSerialization.data(withJSONObject: config).write(to: folder.appendingPathComponent("config.json"))
+        try Data("{}".utf8).write(to: folder.appendingPathComponent("tokenizer.json"))
+        try Data("{}".utf8).write(to: folder.appendingPathComponent("preprocessor_config.json"))
+        try Data(#"{"eos_token":"<|im_end|>"}"#.utf8).write(to: folder.appendingPathComponent("tokenizer_config.json"))
+        let header = Data(#"{"model.vision_tower.blocks.0.w":{"dtype":"F16","shape":[1],"data_offsets":[0,0]}}"#.utf8)
+        var length = UInt64(header.count)
+        var data = Data(bytes: &length, count: 8)
+        data.append(header)
+        try data.write(to: folder.appendingPathComponent("model.safetensors"))
     }
 }
 
@@ -215,6 +242,8 @@ final class AppFixture {
         app.controlServerEnabled = false
         app.servePortOverride = 0
         app.sleepGuard = SleepGuard(backend: FakeSleepBackend())
+        app.isLowPowerMode = { false }   // the test Mac's own power state must not decide a test
+        app.thermalState = { .nominal }
     }
 
     private static var swept = false
@@ -223,14 +252,17 @@ final class AppFixture {
     private static func sweepStaleFolders() {
         guard !swept else { return }
         swept = true
-        let fm = FileManager.default
-        let temp = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-        guard let names = try? fm.contentsOfDirectory(atPath: temp.path) else { return }
-        for name in names where name.hasPrefix("bismuth-app-") {
-            let url = temp.appendingPathComponent(name)
-            if let date = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
-               Date().timeIntervalSince(date) > 3600 {
-                try? fm.removeItem(at: url)
+        // Off the main actor: listing $TMPDIR is not free, and hundreds of tests start at once.
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let temp = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            guard let names = try? fm.contentsOfDirectory(atPath: temp.path) else { return }
+            for name in names where name.hasPrefix("bismuth-app-") {
+                let url = temp.appendingPathComponent(name)
+                if let date = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
+                   Date().timeIntervalSince(date) > 3600 {
+                    try? fm.removeItem(at: url)
+                }
             }
         }
     }
@@ -251,6 +283,8 @@ final class AppFixture {
         model.controlServerEnabled = false
         model.servePortOverride = 0
         model.sleepGuard = SleepGuard(backend: FakeSleepBackend())
+        model.isLowPowerMode = { false }
+        model.thermalState = { .nominal }
         return model
     }
 
@@ -290,5 +324,30 @@ func withFixture<T>(script: [String: Any] = ["tokens": ["Hello", " world"], "del
     } catch {
         await f.tearDown()
         throw error
+    }
+}
+
+extension AppModel {
+    /// Saves `new` the way the settings panel does: each context or sampling field that differs from what the app resolves
+    /// now (and each in `also`) is marked custom, so the resolved settings keep it. Other fields just change.
+    func updateByHand(_ new: ModelSettings, for model: ModelEntry, also: Set<SettingField> = []) {
+        let before = modelSettings(for: model)
+        var next = new
+        var custom = (next.custom ?? []).union(before.custom ?? []).union(also)
+        if next.contextLength != before.contextLength { custom.insert(.contextLength) }
+        if next.sampling.temperature != before.sampling.temperature { custom.insert(.temperature) }
+        if next.sampling.topP != before.sampling.topP { custom.insert(.topP) }
+        if next.sampling.topK != before.sampling.topK { custom.insert(.topK) }
+        if next.sampling.minP != before.sampling.minP { custom.insert(.minP) }
+        if (next.sampling.presencePenalty ?? 0) != (before.sampling.presencePenalty ?? 0) { custom.insert(.presencePenalty) }
+        next.custom = custom
+        updateSettings(next, for: model)
+    }
+
+    /// `updateByHand` for a closure edit of the resolved settings.
+    func setByHand(_ model: ModelEntry, also: Set<SettingField> = [], _ edit: (inout ModelSettings) -> Void) {
+        var next = modelSettings(for: model)
+        edit(&next)
+        updateByHand(next, for: model, also: also)
     }
 }

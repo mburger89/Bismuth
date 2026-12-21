@@ -23,12 +23,20 @@ actor EngineState: EngineBackend {
         var loggedFallback = false
         /// The projector, loaded on the first image request; nil means no valid projector (text-only).
         var projector: LazyLoad<VisionSupport>?
+        /// The image-token minimum the projector is created with (Qwen-VL projectors); nil when it has none.
+        var imageMinTokens: Int?
+        /// Pixels one image token covers on a side (Qwen-VL projectors); nil when unknown.
+        var imageTokenPixels: Int?
+        /// Whether the projector merges a video moment's two frames into one chunk (from its header, so known at load).
+        var mergesVideoFrames = false
     }
 
     private nonisolated let cancels = CancelFlags()
     private let queue = DispatchQueue(label: "bismuth.engine.generate", qos: .userInitiated)
     private var loaded: Loaded?
     private var running: String?
+    /// The user-facing message of the decode failure that dropped the load; requests answer with it until the next load.
+    private var needsReload: String?
     private var idle: [CheckedContinuation<Void, Never>] = []
 
     nonisolated func requestCancel(_ id: String) { cancels.cancel(id) }
@@ -66,6 +74,7 @@ actor EngineState: EngineBackend {
         if let running { cancels.cancel(running) }
         await waitUntilIdle()
         loaded = nil
+        needsReload = nil
     }
 
     private func load(_ p: LoadParams) async -> Result<JSONValue, JSONRPCError> {
@@ -75,12 +84,20 @@ actor EngineState: EngineBackend {
         let result: Result<Loaded, Error> = await withCheckedContinuation { continuation in
             queue.async {
                 do {
+                    LlamaRuntime.beginLoad()
                     let model = try LlamaModel(path: p.path, gpuLayers: p.gpuLayers)
                     let generation = try LlamaGeneration(model: model, contextLength: p.contextLength, kvCache: p.kvCache)
                     // The projector itself loads on the first image request; here only its header is checked.
                     var projector: LazyLoad<VisionSupport>?
+                    var imageMinTokens: Int?
+                    var imageTokenPixels: Int?
+                    var mergesVideo = false
                     if let path = p.projectorPath, !path.isEmpty {
                         if ProjectorCheck.isProjector(path: path) {
+                            let type = ProjectorCheck.projectorType(path: path)
+                            imageMinTokens = ProjectorTokens.minimumImageTokens(projectorType: type)
+                            imageTokenPixels = ProjectorTokens.tokenPixels(projectorType: type, patchSize: ProjectorCheck.patchSize(path: path))
+                            mergesVideo = ProjectorTokens.mergesVideoFrames(projectorType: type)
                             projector = LazyLoad { VisionSupport(projectorPath: path, model: model) }
                         } else {
                             Self.diagnostic("projector is not a valid projector file; model stays text-only")
@@ -89,7 +106,8 @@ actor EngineState: EngineBackend {
                     continuation.resume(returning: .success(Loaded(model: model, generation: generation,
                                                                    prompts: PromptBuilder(template: model.chatTemplate, bosToken: model.bosToken,
                                                                                           eosToken: model.eosToken), path: p.path,
-                                                                   projector: projector)))
+                                                                   projector: projector, imageMinTokens: imageMinTokens,
+                                                                   imageTokenPixels: imageTokenPixels, mergesVideoFrames: mergesVideo)))
                 } catch {
                     continuation.resume(returning: .failure(error))
                 }
@@ -109,7 +127,9 @@ actor EngineState: EngineBackend {
             return .success(EngineReply.encode(LoadResult(loadMilliseconds: ms, contextLength: new.generation.contextLength,
                                                    chatTemplateFallback: fallback,
                                                    toolFormat: format.appFormat, canSeeImages: new.projector != nil,
-                                                   opensThinking: opensThinking)))
+                                                   opensThinking: opensThinking, imageMinTokens: new.imageMinTokens,
+                                                   imageTokenPixels: new.imageTokenPixels,
+                                                   mergesVideoFrames: new.projector == nil ? nil : new.mergesVideoFrames)))
         }
     }
 
@@ -118,7 +138,14 @@ actor EngineState: EngineBackend {
     private func generate(_ p: GenerateParams, connection: JSONRPCConnection) async -> Result<JSONValue, JSONRPCError> {
         guard let loaded else {
             cancels.finish(p.requestID)
+            if let needsReload { return .failure(JSONRPCError(code: EngineErrorCode.engineNeedsReload, message: needsReload)) }
             return .failure(JSONRPCError(code: -32001, message: "no model loaded"))
+        }
+        // A read of the next prompt means nothing to a model without checkpoints: it returns at once and leaves its cache alone.
+        if p.prefillOnly == true, !loaded.generation.needsCheckpoints {
+            cancels.finish(p.requestID)
+            return .success(EngineReply.encode(GenerateResult(stopReason: .maxTokens, promptTokens: 0, generatedTokens: 0,
+                                                              timeToFirstTokenMs: 0, tokensPerSecond: 0, promptTokensPerSecond: 0)))
         }
         guard running == nil else {
             cancels.finish(p.requestID)
@@ -128,8 +155,8 @@ actor EngineState: EngineBackend {
             cancels.finish(p.requestID)
             return .failure(JSONRPCError(code: -32003, message: message))
         }
-        let imagePaths = EngineReply.imagePaths(in: p.messages)
-        if !imagePaths.isEmpty, loaded.projector?.hasFailed == true {
+        let inputs = EngineReply.mediaInputs(in: p.messages, merging: loaded.mergesVideoFrames)
+        if !inputs.isEmpty, loaded.projector?.hasFailed == true {
             cancels.finish(p.requestID)
             return .failure(Self.projectorFailure)
         }
@@ -142,12 +169,15 @@ actor EngineState: EngineBackend {
             for waiter in waiting { waiter.resume() }
         }
         let projector = loaded.projector
-        let sent = projector == nil ? p.messages : PromptBuilder.insertingMarkers(p.messages, marker: VisionSupport.defaultMarker)
-        let (prompt, usedFallback, _) = loaded.prompts.render(sent, tools: p.tools, thinking: p.thinking, card: p.taskCard)
-        // Only a hybrid model's engine uses it (to checkpoint before the card), and only a text prompt has a token position for it.
+        let sent = projector == nil ? p.messages : PromptBuilder.insertingMarkers(p.messages, marker: VisionSupport.defaultMarker,
+                                                                                clipFrames: loaded.mergesVideoFrames ? 2 : 1)
+        let (prompt, usedFallback, _) = loaded.prompts.render(sent, tools: p.tools, thinking: p.thinking,
+                                                          preserveThinking: p.preserveThinking == true, card: p.taskCard)
+        // Only a hybrid model's engine uses it (to checkpoint before the card). An image prompt's engine counts the text after the last marker.
         let stablePrefix = p.taskCard.flatMap { card in
-            loaded.generation.needsCheckpoints && imagePaths.isEmpty
-                ? loaded.prompts.stablePrefix(sent, tools: p.tools, thinking: p.thinking, card: card) : nil
+            loaded.generation.needsCheckpoints
+                ? loaded.prompts.stablePrefix(sent, tools: p.tools, thinking: p.thinking,
+                                                preserveThinking: p.preserveThinking == true, card: card) : nil
         }
         if usedFallback, !loaded.loggedFallback {
             self.loaded?.loggedFallback = true
@@ -170,11 +200,12 @@ actor EngineState: EngineBackend {
                 do {
                     // The first image of this load creates the projector here, on the generation queue.
                     var vision: VisionSupport?
-                    if !imagePaths.isEmpty {
+                    if !inputs.isEmpty {
                         vision = projector?.get()
                         if vision == nil { throw ProjectorUnavailable() }
                     }
-                    let result = try generation.run(prompt: prompt, sampling: p.sampling, grammar: grammar, grammarTrigger: trigger, translateInkling: inkling, vision: vision, imagePaths: imagePaths, stablePrefix: stablePrefix,
+                    let result = try generation.run(prompt: prompt, sampling: p.sampling, grammar: grammar, grammarTrigger: trigger, translateInkling: inkling, vision: vision, inputs: inputs, stablePrefix: stablePrefix,
+                                                    prefillOnly: p.prefillOnly == true,
                                                     isCancelled: { cancels.isCancelled(id) },
                                                     emit: { sink.yield($0) })
                     continuation.resume(returning: .success(result))
@@ -189,6 +220,11 @@ actor EngineState: EngineBackend {
         case .success(let result): return .success(EngineReply.encode(result))
         case .failure(let error) where error is ProjectorUnavailable:
             return .failure(Self.projectorFailure)
+        case .failure(let error as EngineNeedsReload):
+            Self.diagnostic("generate failed, model dropped: \(error)")
+            self.loaded = nil
+            needsReload = error.message
+            return .failure(JSONRPCError(code: EngineErrorCode.engineNeedsReload, message: error.message))
         case .failure(let error):
             Self.diagnostic("generate failed: \(error)")
             return .failure(JSONRPCError(code: -32003, message: "\(error)"))

@@ -34,6 +34,7 @@ public actor SettingsStore {
         var lastModelID: String?
         var models: [String: Entry] = [:]
         var glass: Bool?
+        var hideToolPicturesInNewChats: Bool?
 
         init() {}
 
@@ -42,6 +43,7 @@ public actor SettingsStore {
             lastModelID = try? c.decodeIfPresent(String.self, forKey: .lastModelID)
             models = try c.decodeIfPresent([String: Entry].self, forKey: .models) ?? [:]
             glass = try? c.decodeIfPresent(Bool.self, forKey: .glass)
+            hideToolPicturesInNewChats = try? c.decodeIfPresent(Bool.self, forKey: .hideToolPicturesInNewChats)
         }
     }
 
@@ -114,6 +116,16 @@ public actor SettingsStore {
     public func setGlass(_ on: Bool) throws {
         var next = contents
         next.glass = on
+        try write(next)
+        contents = next
+    }
+
+    /// Whether a new chat starts with the pictures from tools hidden. Off when never saved.
+    public var hideToolPicturesInNewChats: Bool { contents.hideToolPicturesInNewChats ?? false }
+
+    public func setHideToolPicturesInNewChats(_ on: Bool) throws {
+        var next = contents
+        next.hideToolPicturesInNewChats = on
         try write(next)
         contents = next
     }

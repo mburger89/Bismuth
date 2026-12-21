@@ -57,6 +57,8 @@ public final class ControlServer {
         var queueHolder: SessionHolder { .connection(id) }
         /// Knows the queue (protocol v3): the terminal, or a phone that negotiated 3 or more.
         var hasQueue: Bool { version >= 3 }
+        /// Knows tool pictures (protocol v4).
+        var hasToolPictures: Bool { version >= 4 }
     }
 
     private let app: AppModel
@@ -324,6 +326,8 @@ public final class ControlServer {
             } else {
                 reply(client, id, runCommand("model", argument: name, in: session(of: client), for: client))
             }
+        case .toolPicture(let blockID): reply(client, id, await toolPicture(client, blockID))
+        case .setPictureHidden(let blockID, let hidden): reply(client, id, setPictureHidden(client, blockID, hidden))
         case .steerQueued, .deleteQueued, .takeQueued, .confirmTaken:
             reply(client, id, queueRequest(client, message.request))
         case .registerPush, .foreground, .sendImages, .stopChat, .switchModel, .forgetThisPhone:
@@ -652,18 +656,26 @@ public final class ControlServer {
         }
     }
 
-    /// An image file as an attachment, or why not. Only image files, by absolute path.
+    /// A picture or video file as an attachment, or why not. Only those, by absolute path. The app reads the file itself, so
+    /// nothing but the path crosses the wire.
     private func intake(_ path: String, target: AttachmentTarget) async -> Result<ImageAttachment, AttachError> {
         let expanded = (path as NSString).expandingTildeInPath
         guard expanded.hasPrefix("/") else { return .failure(AttachError("use an absolute path")) }
         let url = URL(fileURLWithPath: expanded)
-        guard ComposerModel.isImageFile(url) else {
-            return .failure(AttachError("not an image file"))
+        guard ComposerModel.isAttachableFile(url) else {
+            return .failure(AttachError("not an image or video file"))
         }
-        switch await ComposerModel.intake(file: url, target: target) {
+        switch await ComposerModel.intake(file: url, target: target, readsText: false) {
         case .failure(let error): return .failure(AttachError(error.userMessage))
         case .success(var image):
-            image.recognizedText = await Self.recognizedText(in: target.store.url(chatID: target.chatID, file: image.file))
+            // Text is read for at most 3 s, for a video from its frames as for a picture; nil when not read by then.
+            if let clip = image.clip {
+                let chatID = target.chatID, store = target.store
+                image.recognizedText = await Self.boundedRead { (try? await VideoIntake.readText(clip, chatID: chatID, store: store)) ?? "" }
+            } else {
+                let file = target.store.url(chatID: target.chatID, file: image.file)
+                image.recognizedText = await Self.boundedRead { await TextRecognizer.recognize(file) }
+            }
             return .success(image)
         }
     }
@@ -675,8 +687,13 @@ public final class ControlServer {
 
     /// The text in an image, waiting at most 3 s like the composer; nil when it is not read by then.
     private static func recognizedText(in url: URL) async -> String? {
+        await boundedRead { await TextRecognizer.recognize(url) }
+    }
+
+    /// The result of `read`, waiting at most 3 s; the read is cancelled and nil returned when it is not done by then.
+    private static func boundedRead(_ read: @escaping @Sendable () async -> String) async -> String? {
         let box = RecognitionBox()
-        let reading = Task { box.finish(await TextRecognizer.recognize(url)) }
+        let reading = Task { box.finish(await read()) }
         let deadline = ContinuousClock.now + .seconds(3)
         while !box.isDone, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(10)) }
         reading.cancel()
@@ -860,6 +877,33 @@ public final class ControlServer {
         let start = max(0, index - max(0, count))
         return .blocks(blocks[start..<index].map { remoteBlock($0, in: session) }, hasMoreBefore: start > 0)
     }
+
+    /// The saved picture of a tool block, as a phone-sized JPEG. Only a v4 phone gets one.
+    private func toolPicture(_ client: Client, _ blockID: String) async -> RemoteReply {
+        guard client.isPhone, client.hasToolPictures else { return .refused("Not supported.") }
+        guard let session = session(of: client) else { return .refused("No chat is open.") }
+        guard let file = pictureFile(session, blockID) else { return .refused(Self.pictureGone) }
+        let url = app.snapshotStore.url(chatID: session.id, file: file)
+        let jpeg = await Task.detached(priority: .userInitiated) { PhonePicture.jpeg(at: url) }.value
+        guard let jpeg else { return .refused(Self.pictureGone) }
+        return .picture(blockID: blockID, jpeg: jpeg)
+    }
+
+    /// Hides or shows a tool block's picture; followers learn of it from the journal's `blockChanged`.
+    private func setPictureHidden(_ client: Client, _ blockID: String, _ hidden: Bool) -> RemoteReply {
+        guard client.isPhone, client.hasToolPictures else { return .refused("Not supported.") }
+        guard let session = session(of: client) else { return .refused("No chat is open.") }
+        guard pictureFile(session, blockID) != nil else { return .refused(Self.pictureGone) }
+        session.setPictureHidden(blockID, hidden: hidden)
+        return .ok
+    }
+
+    private func pictureFile(_ session: ChatSession, _ blockID: String) -> String? {
+        guard let block = session.log.blocks.first(where: { $0.id == blockID }), case .tool(_, let record) = block else { return nil }
+        return record.snapshotFile
+    }
+
+    static let pictureGone = "That picture is gone."
 
     private func fullBlock(_ client: Client, blockID: String) -> RemoteReply {
         guard let session = session(of: client) else { return .refused("No chat is open.") }
@@ -1055,7 +1099,7 @@ private extension RemoteRequest {
     /// Requests only a phone sends (after `pair` or `helloPhone`).
     var isPhoneOnly: Bool {
         switch self {
-        case .pair, .helloPhone, .registerPush, .foreground, .sendImages, .stopChat, .switchModel, .forgetThisPhone: true
+        case .pair, .helloPhone, .toolPicture, .setPictureHidden, .registerPush, .foreground, .sendImages, .stopChat, .switchModel, .forgetThisPhone: true
         default: false
         }
     }

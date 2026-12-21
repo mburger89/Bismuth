@@ -114,6 +114,20 @@ private func storedFiles(_ f: AppFixture, _ session: ChatSession) -> [String] {
         }
     }
 
+    @Test func aVideoFromThePhoneIsRefusedLikeAnUnsupportedFile() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("bismuth-pv-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try await LiveVideoTests.writeClip([(220, 30, 30)], seconds: 1, width: 64, height: 36, to: file)
+        let video = ImageUpload(data: try Data(contentsOf: file), typeHint: "video/mp4")
+        try await withPhoneServer { f, _, path, pairing, _ in
+            let phone = try await pairedPhone(path, pairing)
+            let session = try await newChat(f, phone)
+            #expect(await phone.request(.sendImages(text: "x", images: [video])) == .refused(ImageIntakeError.unreadable.userMessage))
+            #expect(storedFiles(f, session).isEmpty)
+            #expect(!session.log.blocks.contains { if case .user = $0 { true } else { false } })
+        }
+    }
+
     @Test func replyStartingDuringIntakeLeavesNoFiles() async throws {
         try await withPhoneServer(script: ["tokens": (0..<200).map { $0 % 2 == 0 ? "x" : "y" }, "delayMs": 30]) { f, _, path, pairing, _ in
             let phone = try await pairedPhone(path, pairing)

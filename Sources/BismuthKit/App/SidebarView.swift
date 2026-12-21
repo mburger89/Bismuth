@@ -94,22 +94,47 @@ struct ChatRow: Component, Equatable {
     var state: ChatRowState = .idle
     /// Stops this chat's reply; not part of equality (it always does the same thing for the same chat).
     var stop: @MainActor () -> Void = {}
+    /// `.increased` on the selected row, whose fill is the accent: in the light scheme every part of the row is then white (`ink`), because the
+    /// red and the muted grey are made for the plain list fill and unreadable on the accent.
+    @Environment(\.backgroundProminence) var prominence
+    @Environment(\.colorScheme) var scheme
 
     nonisolated static func == (a: ChatRow, b: ChatRow) -> Bool {
         a.chat == b.chat && a.saveFailed == b.saveFailed && a.state == b.state
     }
 
+    enum Role { case title, date, state, stop }
+
+    /// The colour of one part of the row; nil keeps the colour it inherits. On the selected row's strong accent fill the light
+    /// scheme draws everything in white, as macOS does; the dark scheme (light text on a lighter blue) is left as it is. An
+    /// unselected row keeps the grey date and the red or grey state.
+    nonisolated static func ink(_ role: Role, state: ChatRowState, selected: Bool, scheme: ColorScheme) -> Color? {
+        if selected { return scheme == .light ? .white : nil }
+        switch role {
+        case .date: return .mutedInk
+        case .state: return state == .awaitingApproval ? .errorInk : .mutedInk
+        case .title, .stop: return nil
+        }
+    }
+
     var content: some ElementGroup {
+        let selected = prominence == .increased
+        let stateText = state == .awaitingApproval ? "Needs OK" : "Running"
+        let state = state, scheme = scheme
+        let title = Self.ink(.title, state: state, selected: selected, scheme: scheme)
+        let date = Self.ink(.date, state: state, selected: selected, scheme: scheme)
+        let word = Self.ink(.state, state: state, selected: selected, scheme: scheme)
+        let stopInk = Self.ink(.stop, state: state, selected: selected, scheme: scheme)
         VStack(alignment: .leading, spacing: Pixels(2)) {
             HStack(spacing: Pixels(4)) {
-                Text(verbatim: chat.title).font(size: 13).lineLimit(1)
+                Text(verbatim: chat.title).font(size: 13).lineLimit(1).foregroundColor(title)
                 if state != .idle {
                     Spacer()
-                    Text(verbatim: state == .awaitingApproval ? "Needs OK" : "Running")
-                        .font(size: 11).foregroundColor(state == .awaitingApproval ? .errorInk : .mutedInk)
+                    Text(verbatim: stateText).font(size: 11).fontWeight(state == .awaitingApproval && selected ? .semibold : .regular)
+                        .foregroundColor(word)
                         .accessibilityIdentifier("chat-state-\(chat.id.uuidString)")
                     Button { stop() } label: {
-                        Image(systemName: "stop.fill").font(.system(size: 10)).padding(Pixels(3))
+                        Image(systemName: "stop.fill").font(.system(size: 10)).padding(Pixels(3)).foregroundColor(stopInk)
                     }
                     .buttonStyle(.plain)
                     .help("Stop")
@@ -122,7 +147,7 @@ struct ChatRow: Component, Equatable {
                         .accessibilityIdentifier("chat-save-warning")
                 }
             }
-            Text(verbatim: chat.updatedAt.formatted(date: .abbreviated, time: .shortened)).font(size: 11).foregroundColor(.mutedInk)
+            Text(verbatim: chat.updatedAt.formatted(date: .abbreviated, time: .shortened)).font(size: 11).foregroundColor(date)
         }
         .padding(inset(10, 4))
         .frame(maxWidth: .infinity, alignment: .leading)

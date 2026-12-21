@@ -19,6 +19,32 @@ enum LlamaRuntime {
         if lastError.count > errorLimit { lastError = String(lastError.prefix(errorLimit)) }
     }
 
+    nonisolated(unsafe) private static var outOfMemory = false
+
+    /// Notes a log chunk that reports the GPU out of memory. Called from the library's log thread: one lock, no allocation
+    /// unless the chunk matches.
+    static func noteLog(_ text: String) {
+        guard DecodeFailureText.isOutOfMemoryLog(text) else { return }
+        errorLock.lock()
+        outOfMemory = true
+        errorLock.unlock()
+    }
+
+    /// Forgets an earlier out-of-memory report; a model load calls it as it begins. Not reset per request: the Metal error
+    /// is logged when a command buffer is synchronised, so it can surface on the first decode of the next request.
+    static func beginLoad() {
+        errorLock.lock()
+        outOfMemory = false
+        errorLock.unlock()
+    }
+
+    /// True when the library reported the GPU out of memory since the last `beginLoad`.
+    static var sawOutOfMemory: Bool {
+        errorLock.lock()
+        defer { errorLock.unlock() }
+        return outOfMemory
+    }
+
     /// The last error-level library log line since the previous call, trimmed; empty when there was none.
     static func takeLastError() -> String {
         errorLock.lock()
@@ -39,6 +65,7 @@ enum LlamaRuntime {
             if effective == GGML_LOG_LEVEL_ERROR, let text {
                 LlamaRuntime.recordError(String(cString: text), continuation: level == GGML_LOG_LEVEL_CONT)
             }
+            if effective.rawValue >= GGML_LOG_LEVEL_WARN.rawValue, let text { LlamaRuntime.noteLog(String(cString: text)) }
             guard verbose || effective.rawValue >= GGML_LOG_LEVEL_WARN.rawValue, let text else { return }
             fputs(text, stderr)
         }

@@ -388,7 +388,7 @@ private struct ServeRequestPipeline {
         }
         model = entry.displayName
         if decoded.messages.contains(where: { !($0.imagePaths ?? []).isEmpty }),
-           entry.projectorURL == nil, entry.knownVisionModel == nil {
+           !entry.canSee, entry.knownVisionModel == nil {
             failEarly(.invalidRequest("\(entry.displayName) can't read images."))
             return
         }
@@ -462,13 +462,15 @@ private struct ServeRequestPipeline {
         }
 
         // 9. The engine request
-        let settings = app.modelSettings(for: entry)
+        let current = app.modelSettings(for: entry)   // resolved: never saved
+        let thinking = decoded.thinking ?? current.thinking
+        let settings = app.modelSettings(for: entry, thinking: thinking)
         var sampling = settings.sampling
+        if let p = decoded.presencePenalty { sampling.presencePenalty = p }
         if let t = decoded.temperature { sampling.temperature = t }
         if let p = decoded.topP { sampling.topP = p }
         if let m = decoded.maxTokens { sampling.maxTokens = m }
         if let s = decoded.seed { sampling.seed = s }
-        let thinking = decoded.thinking ?? settings.thinking
         let tools = decoded.toolChoiceNone ? [] : decoded.tools
         let requestID = UUID().uuidString
         let params = GenerateParams(requestID: requestID, messages: decoded.messages, sampling: sampling, thinking: thinking,
@@ -484,17 +486,22 @@ private struct ServeRequestPipeline {
         host.onGenerateCalled?(received.duration(to: .now))
         var thrown: Error?
         do {
-            for try await event in await app.engine.generate(params) {
-                switch event {
-                case .text(let text):
-                    guard var p = parser else { break }
-                    var out = Data()
-                    for delta in p.feed(text) { out += encoder?.encode(delta) ?? Data() }
-                    parser = p
-                    emit(out)
-                    if run.clientIsGone { cancelEngine(app, requestID) }
-                case .finished(let r):
-                    result = r
+            for try await batch in await app.engine.generateBatches(params) {
+                for event in batch {
+                    switch event {
+                    case .text(let text):
+                        // The client is gone and the engine is already cancelled: drop the rest, but still read on to
+                        // the finish event, which may sit later in this very batch.
+                        if run.clientIsGone { continue }
+                        guard var p = parser else { break }
+                        var out = Data()
+                        for delta in p.feed(text) { out += encoder?.encode(delta) ?? Data() }
+                        parser = p
+                        emit(out)
+                        if run.clientIsGone { cancelEngine(app, requestID) }
+                    case .finished(let r):
+                        result = r
+                    }
                 }
             }
         } catch {
@@ -508,7 +515,11 @@ private struct ServeRequestPipeline {
 
         // 12. Answer and record
         if let thrown {
-            let message = (thrown as? EngineError).map { "The model engine stopped: \($0)" } ?? "The model engine failed."
+            var message = (thrown as? EngineError).map { "The model engine stopped: \($0)" } ?? "The model engine failed."
+            if case .rpc(let rpc)? = thrown as? EngineError, rpc.code == EngineErrorCode.engineNeedsReload {
+                app.engineDidStop()   // the engine dropped the load; the next request loads the model again
+                message = rpc.message
+            }
             conclude(.failed(.engine(message)), flush: false)
             record(run.clientIsGone ? .cancelledByClient : .error(code: "server_error"))
         } else if let r = result {

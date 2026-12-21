@@ -263,7 +263,8 @@ public struct ModelCatalog: Sendable {
                 id: id(Location(relative: relative, absolute: folder.path)), displayName: folder.lastPathComponent,
                 source: source, fileURL: folder, info: mlx.info,
                 modifiedAt: Self.stat(folder.appendingPathComponent("config.json"))?.modified,
-                unavailableReason: mlx.missingWeights, format: .mlx))
+                unavailableReason: mlx.missingWeights, format: .mlx,
+                seesWithoutProjector: mlx.vision != nil))
         }, onFile: { url in
             let name = url.lastPathComponent
             guard Self.isListableGGUF(name) else { return }
@@ -373,7 +374,8 @@ public struct ModelCatalog: Sendable {
                 result.entries.append(ModelEntry(
                     id: "hf:" + label, displayName: repo, source: .huggingFace, fileURL: snapshot, info: mlx.info,
                     modifiedAt: Self.stat(snapshot.appendingPathComponent("config.json"))?.modified,
-                    unavailableReason: mlx.missingWeights, format: .mlx))
+                    unavailableReason: mlx.missingWeights, format: .mlx,
+                    seesWithoutProjector: mlx.vision != nil))
             }
             let ggufs = scanGGUFTree(root: snapshot, source: .huggingFace, cache: cache, fm: fm,
                                      requireChatTemplate: true, findMLX: false) { "hf:\(label)/\($0.relative)" }
@@ -519,8 +521,8 @@ public struct ModelCatalog: Sendable {
         return info
     }
 
-    /// Bump when the lazy-tensor scan changes; cached entries from an older one are re-read. 2: every shard is read.
-    static let lazyScanVersion = 2
+    /// Bump when the lazy-tensor scan changes; cached entries from an older one are re-read. 2: every shard is read. 3: also reads general.sampling.*.
+    static let lazyScanVersion = 3
 
     /// For a first shard `<base>-00001-of-0000N.gguf`: all N shard URLs, `first` first (only those that exist when
     /// `existing`); nil for any other file. The one place the shard naming lives.

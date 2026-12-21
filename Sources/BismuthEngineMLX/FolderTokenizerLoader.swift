@@ -4,9 +4,14 @@ import MLXLMCommon
 import Tokenizers
 
 /// Loads a tokenizer from a model folder with swift-transformers. Reads local files only; nothing is downloaded.
+/// With `prepared`, the tokenizer can hand our own rendered prompt to a picture processor (see `PictureShimTokenizer`).
 struct FolderTokenizerLoader: MLXLMCommon.TokenizerLoader {
+    var prepared: PreparedTokens?
+
     func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
-        TokenizerBridge(try await AutoTokenizer.from(modelFolder: directory))
+        let bridge = TokenizerBridge(try await AutoTokenizer.from(modelFolder: directory))
+        guard let prepared else { return bridge }
+        return PictureShimTokenizer(base: bridge, prepared: prepared)
     }
 }
 

@@ -12,6 +12,9 @@ struct ToolBlockView: Component, @MainActor Equatable {
     let ui: ChatUIState
     var onApprove: ((String, Bool) -> Void)?
     var onDeny: ((String) -> Void)?
+    /// Hides or shows the block's picture; nil where the host cannot (no Hide control then).
+    var onPictureHidden: ((String, Bool) -> Void)?
+    var waiting = false
 
     /// How many characters of a result show before `Show all`.
     static let resultLimit = 4_000
@@ -25,21 +28,30 @@ struct ToolBlockView: Component, @MainActor Equatable {
     static func == (l: ToolBlockView, r: ToolBlockView) -> Bool {
         l.id == r.id && l.record == r.record && l.ui === r.ui
             && (l.onApprove == nil) == (r.onApprove == nil) && (l.onDeny == nil) == (r.onDeny == nil)
+            && (l.onPictureHidden == nil) == (r.onPictureHidden == nil) && l.waiting == r.waiting
     }
 
     var content: some ElementGroup {
         let _ = Self.noteBuild()
-        let id = id, record = record, ui = ui, onApprove = onApprove, onDeny = onDeny
+        let id = id, record = record, ui = ui, onApprove = onApprove, onDeny = onDeny, onPictureHidden = onPictureHidden
         let awaiting = record.status == .awaitingApproval
         // Read through `@Observable`: the user's toggle re-runs this body whatever `==` says.
         let userCollapsed = ui.overrides[id]
         let collapsed = Binding(get: { awaiting ? false : (ui.overrides[id] ?? true) },
                                 set: { ui.overrides[id] = $0 })
         let expanded = !(userCollapsed ?? true) || awaiting
-        let chip = Self.chip(record.status, result: record.result)
+        let chip = Self.chip(record.status, result: record.result, waiting: waiting)
         BlockChrome(kind: .tool, title: Self.title(record), chip: chip.text, chipInk: chip.ink,
                     chipTint: chip.tint, unsandboxed: record.origin?.unsandboxed == true, collapsed: collapsed, id: id,
-                    pinned: { PageLinks(id: id, call: record.call, url: record.url, snapshotFile: record.snapshotFile, ui: ui) }) {
+                    pinned: {
+                        if let clip = record.clip {
+                            ClipLinks(id: id, call: record.call, clip: clip, ui: ui, hidden: record.pictureHidden == true,
+                                      onPictureHidden: onPictureHidden)
+                        } else {
+                            PageLinks(id: id, call: record.call, url: record.url, snapshotFile: record.snapshotFile, ui: ui,
+                                      hidden: record.pictureHidden == true, onPictureHidden: onPictureHidden)
+                        }
+                    }) {
             if expanded {
                 VStack(alignment: .leading, spacing: Pixels(6)) {
                     Text(verbatim: Self.prettyArguments(id: id, call: record.call, ui: ui))
@@ -85,18 +97,40 @@ struct ToolBlockView: Component, @MainActor Equatable {
         case "web_open", "web_follow": return "Opened \(host(string("url")))"
         case "web_read": return "Read \(host(string("url")))"
         case "web_back": return "Went back"
+        case "watch_video": return watchedTitle(call)
         default: return call.name
+        }
+    }
+
+    /// The file name of a `watch_video` call's `path`, not the whole path.
+    static func watchedName(_ call: ToolCall) -> String? {
+        guard case .string(let path)? = call.arguments["path"] else { return nil }
+        return path.split(separator: "/").last.map(String.init) ?? path
+    }
+
+    /// `Watched demo.mp4`, with `, 1:00 to 1:30` when a range was given (`from 1:00` or `up to 1:30` when only one end was).
+    /// The file's name, not its path; a time that can't be read is left out.
+    static func watchedTitle(_ call: ToolCall) -> String {
+        guard let name = watchedName(call) else { return "Watched a video" }
+        let start = (try? WatchVideoTool.seconds(call.arguments["start"], name: "start")) ?? nil
+        let end = (try? WatchVideoTool.seconds(call.arguments["end"], name: "end")) ?? nil
+        switch (start, end) {
+        case let (start?, end?): return "Watched \(name), \(ClipPolicy.timeText(start)) to \(ClipPolicy.timeText(end))"
+        case let (start?, nil): return "Watched \(name), from \(ClipPolicy.timeText(start))"
+        case let (nil, end?): return "Watched \(name), up to \(ClipPolicy.timeText(end))"
+        case (nil, nil): return "Watched \(name)"
         }
     }
 
     private static func host(_ url: String) -> String { URL(string: url)?.host ?? url }
 
     /// The status chip's text and colours; no text means no chip.
-    static func chip(_ status: ToolStatus, result: String? = nil) -> (text: String, ink: Color, tint: Color?) {
+    /// `waiting`: the call is marked running but an earlier call of its reply has to finish first (`ToolSteps.waitingIDs`).
+    static func chip(_ status: ToolStatus, result: String? = nil, waiting: Bool = false) -> (text: String, ink: Color, tint: Color?) {
         switch status {
         case .awaitingApproval: ("Needs approval", .warnInk, .warnTint)
         case .waitingForBrowser: ("Waiting for the browser", .mutedInk, nil)
-        case .running: ("Running\u{2026}", .mutedInk, nil)
+        case .running: (waiting ? "Waiting\u{2026}" : "Running\u{2026}", .mutedInk, nil)
         case .done: ("", .mutedInk, nil)
         case .denied: ("Denied", .errorInk, .errorTint)
         case .failed: ("Failed", .errorInk, .errorTint)
@@ -226,47 +260,121 @@ struct PermissionLevelMenu: Component {
     }
 }
 
-/// A web tool's page: its snapshot thumbnail (a click opens the sheet) and `Open in Safari`.
+/// A tool's picture: the snapshot thumbnail (a click opens the sheet) with `Hide` under it, or when hidden one line with
+/// `Show`. A web tool's page also gets `Open in Safari`. A hidden picture is never decoded.
 struct PageLinks: Component {
     let id: String
     let call: ToolCall
     let url: String?
     let snapshotFile: String?
     let ui: ChatUIState
+    var hidden = false
+    var onPictureHidden: ((String, Bool) -> Void)?
 
     var content: some ElementGroup {
-        let id = id, ui = ui, file = snapshotFile
-        let page = call.name.hasPrefix("web_") ? url.flatMap { URL(string: $0) } : nil
+        let id = id, ui = ui, file = snapshotFile, hidden = hidden, onPictureHidden = onPictureHidden
+        let isWeb = call.name.hasPrefix("web_")
+        let page = isWeb ? url.flatMap { URL(string: $0) } : nil
         VStack(alignment: .leading, spacing: Pixels(6)) {
-            if let file {
-                SnapshotThumbnail(id: id, file: file, ui: ui)
-            }
-            if let page {
-                Button { ui.openURL(page) } label: {
-                    Text("Open in Safari").font(size: 11).foregroundColor(.mutedInk)
+            if let file, hidden {
+                HStack(spacing: Pixels(6)) {
+                    Text("Image hidden \u{00B7}").font(size: 11).foregroundColor(.mutedInk)
+                    Button { onPictureHidden?(id, false) } label: {
+                        Text("Show").font(size: 11).foregroundColor(.mutedInk)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("snapshot-show-\(id)")
+                    if let page { Self.safariButton(id: id, page: page, ui: ui) }
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("open-in-safari-\(id)")
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("snapshot-hidden-\(id)")
+                .onAppear { ui.snapshots.drop(blockID: id) }
+            } else {
+                if let file {
+                    SnapshotThumbnail(id: id, file: file, ui: ui, label: isWeb ? "Page snapshot" : "Picture")
+                }
+                if file != nil && onPictureHidden != nil || page != nil {
+                    HStack(spacing: Pixels(12)) {
+                        if file != nil, onPictureHidden != nil {
+                            Button { onPictureHidden?(id, true) } label: {
+                                Text("Hide").font(size: 11).foregroundColor(.mutedInk)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("snapshot-hide-\(id)")
+                        }
+                        if let page { Self.safariButton(id: id, page: page, ui: ui) }
+                    }
+                }
+            }
+        }
+    }
+
+    @ElementBuilder
+    private static func safariButton(id: String, page: URL, ui: ChatUIState) -> some ElementGroup {
+        Button { ui.openURL(page) } label: {
+            Text("Open in Safari").font(size: 11).foregroundColor(.mutedInk)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("open-in-safari-\(id)")
+    }
+}
+
+/// A `watch_video` step's frames: the strip with `Hide` under it, or when hidden one line with `Show`. A hidden strip is never
+/// worked out or decoded.
+struct ClipLinks: Component {
+    let id: String
+    let call: ToolCall
+    let clip: VideoClip
+    let ui: ChatUIState
+    var hidden = false
+    var onPictureHidden: ((String, Bool) -> Void)?
+
+    var content: some ElementGroup {
+        let id = id, ui = ui, clip = clip, hidden = hidden, onPictureHidden = onPictureHidden
+        let name = ToolBlockView.watchedName(call) ?? "Video"
+        VStack(alignment: .leading, spacing: Pixels(6)) {
+            if hidden {
+                HStack(spacing: Pixels(6)) {
+                    Text("Frames hidden \u{00B7}").font(size: 11).foregroundColor(.mutedInk)
+                    Button { onPictureHidden?(id, false) } label: {
+                        Text("Show").font(size: 11).foregroundColor(.mutedInk)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("clip-show-\(id)")
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("clip-hidden-\(id)")
+                .onAppear { ui.clips.drop(.call(call.id)) }
+            } else {
+                VideoStrip(key: .call(call.id), name: name, clip: clip, ui: ui).equatable()
+                if onPictureHidden != nil {
+                    Button { onPictureHidden?(id, true) } label: {
+                        Text("Hide").font(size: 11).foregroundColor(.mutedInk)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("clip-hide-\(id)")
+                }
             }
         }
     }
 }
 
-/// The 240-point thumbnail of a page snapshot. A placeholder stands in until the decode lands.
+/// The 240-point thumbnail of a tool's picture. A placeholder stands in until the decode lands.
 struct SnapshotThumbnail: Component {
     let id: String
     let file: String
     let ui: ChatUIState
+    var label = "Page snapshot"
     @Environment(\.displayScale) var displayScale
 
     var content: some ElementGroup {
-        let id = id, file = file, ui = ui, scale = displayScale
+        let id = id, file = file, ui = ui, scale = displayScale, label = label
         let bitmap = ui.snapshots.bitmaps[id]
         Button { ui.snapshotSheet = SnapshotSheetItem(id: id) } label: {
             if let bitmap {
                 let width = SnapshotThumbnails.thumbnailWidth
                 let shown = min(SnapshotThumbnails.maxThumbnailHeight, width * Float(bitmap.height) / Float(bitmap.width))
-                Image(bitmap, scale: Float(bitmap.width) / width, label: Text("Page snapshot"))
+                Image(bitmap, scale: Float(bitmap.width) / width, label: Text(verbatim: label))
                     .frame(width: Pixels(width), height: Pixels(shown), alignment: .topLeading)
                     .clipped()
             } else {

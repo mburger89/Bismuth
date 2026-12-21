@@ -153,14 +153,14 @@ extension ProcessSuites {
                 await f.app.select(model: small)
                 var settings = f.app.modelSettings(for: small)
                 settings.contextLength = 8192
-                f.app.updateSettings(settings, for: small)
+                f.app.updateByHand(settings, for: small)
                 #expect(f.app.serveContextWarnings().map(\.text) == ["Small Model is set to 8K context. Coding agents need 32K or more."])
                 settings.contextLength = 32_768
-                f.app.updateSettings(settings, for: small)
+                f.app.updateByHand(settings, for: small)
                 #expect(f.app.serveContextWarnings().isEmpty)
 
                 settings.contextLength = 16_384
-                f.app.updateSettings(settings, for: small)
+                f.app.updateByHand(settings, for: small)
                 f.app.updateServe { $0.enabled = true }
                 await f.app.flushServe()
                 let w = try await openServeTab(f)

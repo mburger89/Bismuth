@@ -323,19 +323,24 @@ public final class SocketServer: @unchecked Sendable {
             unlink(socketPath)
 
             let listener = try SocketAddress.newSocket()
-            let oldMask = umask(0o177)
             let bound = withUnsafePointer(to: &address) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                     bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
                 }
             }
             let bindError = errno
-            umask(oldMask)
             guard bound == 0 else {
                 Darwin.close(listener)
                 throw StartError.system("bind", bindError)
             }
-            chmod(socketPath, 0o600)
+            // Owner-only before `listen`, so nothing can connect earlier. Not `umask`: it applies to the whole process, and a
+            // folder another thread makes at that moment would come out without permission to open it.
+            guard chmod(socketPath, 0o600) == 0 else {
+                let error = errno
+                Darwin.close(listener)
+                unlink(socketPath)
+                throw StartError.system("chmod", error)
+            }
             guard listen(listener, 16) == 0 else {
                 let error = errno
                 Darwin.close(listener)

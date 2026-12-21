@@ -42,6 +42,8 @@ public protocol ChatHost: AnyObject, Observable {
     func approve(_ blockID: String, always: Bool)
     /// Refuses a tool call that asked first.
     func deny(_ blockID: String)
+    /// Hides or shows a tool block's picture. Display only; a host with no pictures does nothing.
+    func setPictureHidden(_ blockID: String, hidden: Bool)
     /// The chat's task card and the snapshots that roll it back.
     var cardState: TaskCardState { get }
     /// The card panel's fact rows, newest first. Kept by the host and changed only when a tool block settles or the log is cut back,
@@ -85,6 +87,7 @@ public struct AttachmentTarget {
 }
 
 extension ChatHost {
+    public func setPictureHidden(_ blockID: String, hidden: Bool) {}
     public func send(_ text: String, images: [ImageAttachment]) -> String? {
         send(text)
         return nil
@@ -146,6 +149,10 @@ public final class ChatUIState {
     var snapshotSheet: SnapshotSheetItem?
     /// The decoded images on this chat's user messages.
     let images = ImageThumbnails()
+    /// The frames of the videos in this chat's transcript.
+    let clips = ClipFrames()
+    /// The video frame whose sheet is open.
+    var clipSheet: ClipSheetItem?
     /// The pictures in this chat's answers (cards, loading and loaded ones).
     public let answerImages = AnswerImages()
     /// Draws those pictures inside the answers' Markdown: one instance, compared by identity by MetalUI.

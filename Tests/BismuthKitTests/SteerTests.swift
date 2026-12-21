@@ -121,6 +121,7 @@ private let slowReply = [String](repeating: "x", count: 40)
 
     @Test func steerDuringStreamingCutsWithoutStoppedNotice() async throws {
         let r = try await rig(replies: [slowReply, ["ok"]])
+        defer { await r.finish() }
         await sendAndStream(r)
         let id = try #require(r.session.submit("steer me", images: []).queuedID)
         #expect(r.session.steerQueued(id) == .steering)
@@ -134,11 +135,11 @@ private let slowReply = [String](repeating: "x", count: 40)
         #expect(!r.notices.contains("Stopped."))
         #expect(r.session.lastStopOrigin == nil)
         #expect(r.session.queue.isEmpty)
-        await r.finish()
     }
 
     @Test func steerDuringToolLetsItFinishAndSkipsLaterCalls() async throws {
         let r = try await rig(replies: [[call, call], ["done"]], holdAt: 1)
+        defer { await r.finish() }
         r.session.send("first")
         #expect(await waitUntil { r.tool.calls == 1 })
         let id = try #require(r.session.submit("steer me", images: []).queuedID)
@@ -151,11 +152,11 @@ private let slowReply = [String](repeating: "x", count: 40)
         #expect(r.records[1].result == "Not run.")
         #expect(r.userTexts == ["first", "steer me"])
         #expect(r.session.log.steeredUserIDs.count == 1)
-        await r.finish()
     }
 
     @Test func steerDuringApprovalDeclinesAndSkipsLater() async throws {
         let r = try await rig(replies: [[call, call], ["done"]], holdAt: 0, level: .askFirst)
+        defer { await r.finish() }
         r.session.send("first")
         #expect(await waitUntil { r.records.first?.status == .awaitingApproval })
         let id = try #require(r.session.submit("steer me", images: []).queuedID)
@@ -167,11 +168,11 @@ private let slowReply = [String](repeating: "x", count: 40)
         #expect(r.session.approvals.isEmpty)
         #expect(r.userTexts == ["first", "steer me"])
         #expect(r.session.log.steeredUserIDs.count == 1)
-        await r.finish()
     }
 
     @Test func twoSteersJoinInSteerOrder() async throws {
         let r = try await rig(replies: [slowReply, ["ok"]])
+        defer { await r.finish() }
         await sendAndStream(r)
         let a = try #require(r.session.submit("a", images: []).queuedID)
         let b = try #require(r.session.submit("b", images: []).queuedID)
@@ -179,11 +180,11 @@ private let slowReply = [String](repeating: "x", count: 40)
         #expect(r.session.steerQueued(a) == .steering)
         #expect(await r.done())
         #expect(r.userTexts == ["first", "b\n\na"])
-        await r.finish()
     }
 
     @Test func steerWhileParamsAreBuiltStartsNoReplyBeforeIt() async throws {
         let r = try await rig(replies: [["ok"], ["more"]])
+        defer { await r.finish() }
         r.session.paramsDelay = .milliseconds(300)
         r.session.send("first")
         // The request id is chosen before the parameters are built, and the delay holds the generate back.
@@ -199,11 +200,11 @@ private let slowReply = [String](repeating: "x", count: 40)
         #expect(r.session.log.blocks.count == 3)
         if case .user = r.session.log.blocks[1] {} else { Issue.record("the steering message is not right after the first") }
         #expect(!r.notices.contains("Stopped."))
-        await r.finish()
     }
 
     @Test func steerCutOfAStepWithCallsRunsNone() async throws {
         let r = try await rig(replies: [[call] + slowReply, ["done"]])
+        defer { await r.finish() }
         r.session.send("first")
         #expect(await waitUntil { r.records.count == 1 })
         let id = try #require(r.session.submit("steer me", images: []).queuedID)
@@ -213,11 +214,11 @@ private let slowReply = [String](repeating: "x", count: 40)
         #expect(r.records.map(\.status) == [.notRun])
         #expect(r.records[0].result == "Not run.")
         #expect(r.userTexts == ["first", "steer me"])
-        await r.finish()
     }
 
     @Test func steerBeforeApprovalOpensDeclinesTheCall() async throws {
         let r = try await rig(replies: [[call, call], ["done"]], level: .askFirst)
+        defer { await r.finish() }
         // The steer lands after the policy decided to ask and before the prompt is registered.
         var steered = false
         r.session.beforeApproval = { [unowned session = r.session] in
@@ -233,11 +234,11 @@ private let slowReply = [String](repeating: "x", count: 40)
         #expect(r.session.approvals.isEmpty)
         #expect(r.userTexts == ["first", "steer me"])
         #expect(r.session.log.steeredUserIDs.count == 1)
-        await r.finish()
     }
 
     @Test func steerCutAtTheStepLimitRunsNoMoreSteps() async throws {
         let r = try await rig(replies: [slowReply, ["ok"]], limit: 1)
+        defer { await r.finish() }
         await sendAndStream(r)
         let id = try #require(r.session.submit("steer me", images: []).queuedID)
         #expect(r.session.steerQueued(id) == .steering)
@@ -248,11 +249,11 @@ private let slowReply = [String](repeating: "x", count: 40)
         #expect(r.userTexts == ["first", "steer me"])
         #expect(r.session.log.steeredUserIDs.isEmpty)
         #expect(r.generates == 2)
-        await r.finish()
     }
 
     @Test func steerBeforeTheEngineKnowsTheRequestStillCuts() async throws {
         let r = try await rig(replies: [slowReply, ["ok"]])
+        defer { await r.finish() }
         var steered = false
         r.session.beforeGenerate = { [unowned session = r.session] in
             guard !steered else { return }
@@ -265,11 +266,11 @@ private let slowReply = [String](repeating: "x", count: 40)
         #expect(r.userTexts == ["first", "steer me"])
         if let partial = r.texts.first { #expect(partial.count < 40) }
         #expect(!r.notices.contains("Stopped."))
-        await r.finish()
     }
 
     @Test func steerUsesAStepAgainstTheLimit() async throws {
         let r = try await rig(replies: [[call]], holdAt: 1, limit: 3)
+        defer { await r.finish() }
         r.session.send("first")
         #expect(await waitUntil { r.tool.calls == 1 })
         let id = try #require(r.session.submit("steer me", images: []).queuedID)
@@ -279,11 +280,11 @@ private let slowReply = [String](repeating: "x", count: 40)
         #expect(r.generates == 3)
         #expect(r.notices.last == ToolTurn.stepCapNotice(3))
         #expect(r.userTexts == ["first", "steer me"])
-        await r.finish()
     }
 
     @Test func toolCountThisRunIgnoresSteer() async throws {
         let r = try await rig(replies: [[call], [call], ["done"]], holdAt: 1)
+        defer { await r.finish() }
         r.session.send("first")
         #expect(await waitUntil { r.tool.calls == 1 })
         let id = try #require(r.session.submit("steer me", images: []).queuedID)
@@ -292,22 +293,22 @@ private let slowReply = [String](repeating: "x", count: 40)
         #expect(await r.done())
         #expect(r.records.count == 2)
         #expect(r.session.toolCallsThisRun == 2)
-        await r.finish()
     }
 
     @Test func goalSeedIgnoresSteer() async throws {
         let r = try await rig(replies: [slowReply, [call], ["done"]])
+        defer { await r.finish() }
         await sendAndStream(r, "write the report")
         let id = try #require(r.session.submit("something else entirely", images: []).queuedID)
         #expect(r.session.steerQueued(id) == .steering)
         #expect(await r.done())
         #expect(r.records.count == 1)
         #expect(r.session.cardState.current.goal?.text == TaskCard.goalText(fromRequest: "write the report"))
-        await r.finish()
     }
 
     @Test func rerunAfterSteerRerunsFromSteer() async throws {
         let r = try await rig(replies: [slowReply, ["ok"]])
+        defer { await r.finish() }
         await sendAndStream(r)
         let id = try #require(r.session.submit("steer me", images: []).queuedID)
         #expect(r.session.steerQueued(id) == .steering)
@@ -318,20 +319,20 @@ private let slowReply = [String](repeating: "x", count: 40)
         #expect(r.userTexts == ["first", "steer me"])
         #expect(r.users[1].id == steerID)
         #expect(r.texts.count == 2)
-        await r.finish()
     }
 
     @Test func steerOfMissingItemIsGone() async throws {
         let r = try await rig(replies: [slowReply])
+        defer { await r.finish() }
         await sendAndStream(r)
         #expect(r.session.steerQueued("nope") == .gone)
         r.session.stop()
         #expect(await r.done())
-        await r.finish()
     }
 
     @Test func stopRightAfterSteerReturnsItAndSendsAfter() async throws {
         let r = try await rig(replies: [slowReply, ["ok"]])
+        defer { await r.finish() }
         await sendAndStream(r)
         let a = try #require(r.session.submit("a", images: []).queuedID)
         _ = r.session.submit("b", images: [])
@@ -343,11 +344,11 @@ private let slowReply = [String](repeating: "x", count: 40)
         #expect(r.userTexts == ["first", "a\n\nb"])
         #expect(r.session.log.steeredUserIDs.isEmpty)
         #expect(r.session.queue.isEmpty)
-        await r.finish()
     }
 
     @Test func stepLimitWithPendingSteerSendsAfter() async throws {
         let r = try await rig(replies: [[call], ["done"]], holdAt: 1, limit: 1)
+        defer { await r.finish() }
         r.session.send("first")
         #expect(await waitUntil { r.tool.calls == 1 })
         let id = try #require(r.session.submit("steer me", images: []).queuedID)
@@ -358,7 +359,6 @@ private let slowReply = [String](repeating: "x", count: 40)
         #expect(r.notices.contains(ToolTurn.stepCapNotice(1)))
         #expect(r.userTexts == ["first", "steer me"])
         #expect(r.session.log.steeredUserIDs.isEmpty)
-        await r.finish()
     }
 }
 

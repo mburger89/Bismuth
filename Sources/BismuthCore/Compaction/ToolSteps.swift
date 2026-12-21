@@ -26,6 +26,25 @@ public enum ToolSteps {
         return nil
     }
 
+    /// The tool blocks that are marked running but have not started: an earlier call of the same reply is still waiting for approval, for
+    /// the browser or running, and a reply's calls run one after the other. Worked out for display; no status is stored for it.
+    public static func waitingIDs(in blocks: [ChatBlock]) -> Set<String> {
+        var out: Set<String> = []
+        var busy: Set<Int> = []
+        for case .tool(let id, let record) in blocks {
+            guard let reply = record.reply else { continue }
+            switch record.status {
+            case .running:
+                if busy.contains(reply) { out.insert(id) } else { busy.insert(reply) }
+            case .awaitingApproval, .waitingForBrowser:
+                busy.insert(reply)
+            default:
+                break
+            }
+        }
+        return out
+    }
+
     /// Every tool block's step number in one pass.
     public static func numbers(in blocks: [ChatBlock]) -> [String: Int] {
         var result: [String: Int] = [:]

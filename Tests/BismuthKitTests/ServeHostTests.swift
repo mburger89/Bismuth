@@ -119,10 +119,10 @@ private let pngDataURL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB
 /// A fixture with the small model picked and a serve host on an ephemeral port.
 @MainActor
 private func withServe(script: [String: Any] = ["tokens": ["Hello", " world"], "delayMs": 1], key: String? = nil,
-                       interval: Duration = .seconds(10), vision: Bool = false,
+                       interval: Duration = .seconds(10), vision: Bool = false, mlxEngine: Bool = false,
                        budget: MemoryBudget = AppFixture.budget,
                        _ body: (AppFixture, ServeHost, UInt16) async throws -> Void) async throws {
-    try await withFixture(script: script, budget: budget) { f in
+    try await withFixture(script: script, budget: budget, mlxEngine: mlxEngine) { f in
         if vision { try Data().write(to: f.modelsDirectory.appendingPathComponent("mmproj-F16.gguf")) }
         await f.app.refreshModels()
         await f.app.select(model: try f.model(AppFixture.small))
@@ -239,6 +239,55 @@ extension ProcessSuites {
             }
         }
 
+        /// The sampling of the last generate the fake engine recorded.
+        private func recordedSampling(_ file: URL) -> [String: Any]? {
+            guard let text = try? String(contentsOf: file, encoding: .utf8), let line = text.split(separator: "\n").last else { return nil }
+            return json(String(line))["sampling"] as? [String: Any]
+        }
+
+        private func withThinkingModel(_ body: @MainActor (AppFixture, UInt16, URL) async throws -> Void) async throws {
+            let record = URL(fileURLWithPath: "/private" + NSTemporaryDirectory()).appendingPathComponent("serve-rec-\(UUID().uuidString).jsonl")
+            FileManager.default.createFile(atPath: record.path, contents: nil)
+            defer { try? FileManager.default.removeItem(at: record) }
+            try await withServe(script: ["tokens": ["ok"], "delayMs": 1, "recordParamsTo": record.path]) { f, _, port in
+                try GGUFWriter.write(to: f.modelsDirectory.appendingPathComponent("think.gguf"), name: "Qwen3.6 Think",
+                                     architecture: "qwen35moe",
+                                     chatTemplate: "{% if enable_thinking %}<think>{% endif %}{{ messages }}")
+                await f.app.refreshModels()
+                try await body(f, port, record)
+            }
+        }
+
+        @Test func serveThinkingOffUsesThatSet() async throws {
+            try await withThinkingModel { _, port, record in
+                let c = try #require(ServeTestClient(port: port))
+                c.send(ServeTestClient.http("POST", "/v1/chat/completions", port: port,
+                    body: chatBody(stream: false, model: "qwen3-6-think", extra: #","chat_template_kwargs":{"enable_thinking":false}"#)))
+                _ = await c.response()
+                let off = try #require(recordedSampling(record))
+                #expect(off["temperature"] as? Double == 0.7 && off["topP"] as? Double == 0.8)
+                #expect(off["presencePenalty"] as? Double == 1.5)
+                let d = try #require(ServeTestClient(port: port))
+                d.send(ServeTestClient.http("POST", "/v1/chat/completions", port: port,
+                    body: chatBody(stream: false, model: "qwen3-6-think")))
+                _ = await d.response()
+                let on = try #require(recordedSampling(record))
+                #expect(on["temperature"] as? Double == 0.6 && on["topP"] as? Double == 0.95)
+            }
+        }
+
+        @Test func servePresenceOverrides() async throws {
+            try await withThinkingModel { _, port, record in
+                let c = try #require(ServeTestClient(port: port))
+                c.send(ServeTestClient.http("POST", "/v1/chat/completions", port: port,
+                    body: chatBody(stream: false, model: "qwen3-6-think", extra: #","presence_penalty":0.5,"temperature":0.2"#)))
+                _ = await c.response()
+                let s = try #require(recordedSampling(record))
+                #expect(s["presencePenalty"] as? Double == 0.5 && s["temperature"] as? Double == 0.2)
+                #expect(s["topP"] as? Double == 0.95)
+            }
+        }
+
         @Test func responsesStreamsAFunctionCall() async throws {
             let call = ["<tool_call>\n", #"{"name":"get_weather","arguments":{"city":"Paris"}}"#, "\n</tool_call>"]
             try await withServe(script: ["tokens": call, "delayMs": 1]) { _, _, port in
@@ -272,6 +321,24 @@ extension ProcessSuites {
             }
         }
 
+        @Test func engineNeedsReloadIsAServerErrorAndTheNextRequestReloads() async throws {
+            try await withServe(script: ["tokens": ["a"], "delayMs": 1, "needsReloadAtCall": 0]) { f, host, port in
+                let a = try #require(ServeTestClient(port: port))
+                a.send(ServeTestClient.http("POST", "/v1/chat/completions", port: port, body: chatBody(stream: false)))
+                let failed = try #require(await a.response())
+                #expect(failed.status >= 500)
+                #expect(failed.body.contains("graphics memory"))
+                #expect(!failed.body.contains("The model engine stopped"))
+                #expect(f.app.loadedModelID == nil)
+                let b = try #require(ServeTestClient(port: port))
+                b.send(ServeTestClient.http("POST", "/v1/chat/completions", port: port, body: chatBody(stream: false)))
+                let ok = try #require(await b.response(timeoutMs: 15000))
+                #expect(ok.status == 200)
+                #expect(ok.body.contains("a"))
+                #expect(f.app.loadedModelID != nil)
+            }
+        }
+
         @Test func unknownModelIs404BeforeTheStream() async throws {
             try await withServe { _, host, port in
                 let c = try #require(ServeTestClient(port: port))
@@ -294,6 +361,25 @@ extension ProcessSuites {
                 #expect(r.status == 400)
                 #expect(r.body.contains("\(AppFixture.small) can't read images."))
                 #expect(serveFolders() == before)
+            }
+        }
+
+        @Test func imageToASightedMLXModelIsNotRefusedButATextOnlyOneIs() async throws {
+            try await withServe(mlxEngine: true) { f, _, port in
+                try MLXFolderWriter.writeSighted(to: f.modelsDirectory.appendingPathComponent("Eyes-MLX", isDirectory: true))
+                try MLXFolderWriter.write(to: f.modelsDirectory.appendingPathComponent("Blind-MLX", isDirectory: true))
+                await f.app.refreshModels()
+                func body(_ model: String) -> String {
+                    #"{"model":"\#(model)","messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"\#(pngDataURL)"}}]}]}"#
+                }
+                let blind = try #require(ServeTestClient(port: port))
+                blind.send(ServeTestClient.http("POST", "/v1/chat/completions", port: port, body: body("Blind-MLX")))
+                let refused = try #require(await blind.response())
+                #expect(refused.status == 400 && refused.body.contains("Blind-MLX can't read images."))
+                let sighted = try #require(ServeTestClient(port: port))
+                sighted.send(ServeTestClient.http("POST", "/v1/chat/completions", port: port, body: body("Eyes-MLX")))
+                let answer = try #require(await sighted.response())
+                #expect(!answer.body.contains("can't read images"), "not refused for its eyes")
             }
         }
 

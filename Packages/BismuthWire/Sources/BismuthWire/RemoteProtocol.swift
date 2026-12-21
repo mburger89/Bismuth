@@ -2,9 +2,9 @@ import Foundation
 
 public enum RemoteProtocol {
     /// The terminal client requires an exact match.
-    public static let version = 3
+    public static let version = 4
     /// The protocol versions a phone may speak; `negotiate` picks the highest both sides share.
-    public static let phoneVersions: ClosedRange<Int> = 2...3
+    public static let phoneVersions: ClosedRange<Int> = 2...4
 
     /// The highest version both sides speak, or which side must update.
     public static func negotiate(phone: ClosedRange<Int>, mac: ClosedRange<Int>) -> Result<Int, VersionGap> {
@@ -74,6 +74,9 @@ public enum RemoteRequest: Codable, Sendable, Equatable {
     case steerQueued(itemID: String), deleteQueued(itemID: String), takeQueued(itemID: String), confirmTaken(itemID: String)
     /// Resume a reply paused for repeating itself. Clients send it only while the flags carry `pausedNoticeID`.
     case continueReply
+    // Tool picture requests (protocol v4).
+    case toolPicture(blockID: String)
+    case setPictureHidden(blockID: String, hidden: Bool)
 }
 
 /// Where a queued message stands.
@@ -188,12 +191,15 @@ public enum RemoteReply: Codable, Sendable, Equatable {
     case queued(itemID: String)
     /// A queued message handed over for editing.
     case takenMessage(itemID: String, text: String, imageCount: Int)
+    // Tool picture reply (protocol v4).
+    /// A tool step's saved picture as JPEG data.
+    case picture(blockID: String, jpeg: Data)
     /// Decoding fallback for a case this build does not know; never sent.
     case unknown
 
     static let knownCases: Set<String> = [
         "ok", "refused", "line", "hello", "chats", "models", "snapshot", "blocks", "card",
-        "paired", "helloPhone", "versionMismatch", "wouldStop", "queued", "takenMessage", "unknown",
+        "paired", "helloPhone", "versionMismatch", "wouldStop", "queued", "takenMessage", "picture", "unknown",
     ]
 }
 
@@ -216,7 +222,7 @@ public struct RemoteBlock: Codable, Sendable, Equatable {
     public var steered: Bool?
 
     public init(block: StoredBlock, resultClipped: Bool = false, steered: Bool? = nil) {
-        self.block = block
+        self.block = block.withoutLocalPaths
         self.resultClipped = resultClipped
         self.steered = steered
     }

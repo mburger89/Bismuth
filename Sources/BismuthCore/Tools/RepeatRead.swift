@@ -26,9 +26,7 @@ public enum RepeatRead {
     /// resolved or looked at. Touches the disk, so it runs off the main actor.
     public static func probe(_ call: ToolCall, context: ToolContext) -> (key: Key, stamp: Stamp)? {
         guard call.name == "read_file", case .string(let path)? = call.arguments["path"],
-              case .success(let url) = PathScope.check(path, scopes: context.scopes, home: context.home,
-                                                       workDirectory: context.workDirectory,
-                                                       dataDirectory: context.dataDirectory),
+              let url = ReadCheck.verdict(path, subject: .file, context: context).url,
               let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
               let size = (attributes[.size] as? NSNumber)?.intValue,
               let modified = attributes[.modificationDate] as? Date else { return nil }

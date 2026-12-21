@@ -261,6 +261,23 @@ import Testing
         #expect(catalog.scan()[0].displayName == "Fresh1")
     }
 
+    @Test func catalogRereadsOlderEntries() throws {
+        let temp = try makeTemp()
+        defer { try? fm.removeItem(at: temp) }
+        let lm = temp.appendingPathComponent("lm")
+        let file = lm.appendingPathComponent("a.gguf")
+        try fm.createDirectory(at: lm, withIntermediateDirectories: true)
+        try GGUFFixture.write(to: file, kv: GGUFFixture.qwenKV() + [("general.sampling.temp", .f32(0.6))])
+        let catalog = catalog(roots(lmStudio: lm), in: temp)
+        // An entry cached by the previous scan: version 2, no sampling.
+        var entries = catalog.scan()
+        entries[0].info?.sampling = nil
+        entries[0].info?.lazyScanVersion = 2
+        try JSONEncoder().encode(entries).write(to: temp.appendingPathComponent("cache/catalog.json"))
+        #expect(catalog.scan()[0].info?.sampling?.temperature == 0.6)
+        #expect(catalog.scan()[0].info?.lazyScanVersion == 3)
+    }
+
     @Test func followsSymlinkedRoots() throws {
         let temp = try makeTemp()
         defer { try? fm.removeItem(at: temp) }

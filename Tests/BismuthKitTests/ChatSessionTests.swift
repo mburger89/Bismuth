@@ -105,7 +105,7 @@ import Testing
             var settings = f.app.modelSettings(for: small)
             settings.systemPrompt = "Be brief."
             settings.thinking = false
-            f.app.updateSettings(settings, for: small)
+            f.app.updateByHand(settings, for: small)
             let session = try #require(f.app.current)
             session.send("question")
             let params = await session.generateParams(requestID: "r1")

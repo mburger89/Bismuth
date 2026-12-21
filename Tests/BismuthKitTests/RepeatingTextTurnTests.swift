@@ -89,6 +89,7 @@ private final class CountingTool: BismuthTool, @unchecked Sendable {
 
     @Test func repeatingReplyIsCutAndPauses() async throws {
         let r = try await rig(replies: [Self.tokens("Intro. " + Self.many(60))])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         // The cut falls at the firing scalar; two copies of the stretch stay, the second one maybe a little short.
@@ -102,22 +103,22 @@ private final class CountingTool: BismuthTool, @unchecked Sendable {
         #expect(r.session.isGenerating)
         r.session.stop()
         #expect(await r.waitDone())
-        await r.finish()
     }
 
     @Test func stepLimitWinsOverATextPause() async throws {
         let r = try await rig(replies: [Self.tokens(Self.many(60))], limit: 1)
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(r.notices.last == ToolTurn.stepCapNotice(1))
         #expect(!r.notices.contains(Self.notice))
         #expect(r.session.pausedNoticeID == nil)
         #expect(!r.session.isGenerating)
-        await r.finish()
     }
 
     @Test func continueIsPrimed() async throws {
         // The kept tail (2 copies) counts: 49 fresh copies stay under 2000 scalars alone, and pause with the prime.
         let r = try await rig(replies: [Self.tokens(Self.many(60)), Self.tokens(Self.many(49)), ["Done."]])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         r.session.continueReply()
@@ -127,18 +128,18 @@ private final class CountingTool: BismuthTool, @unchecked Sendable {
         #expect(await r.waitDone())
         #expect(r.notices.filter { $0 == Self.notice }.count == 2)
         #expect(r.texts.last == "Done.")
-        await r.finish()
     }
 
     @Test func unprimedCopiesBelowTheThresholdDoNotPause() async throws {
         let r = try await rig(replies: [Self.tokens(Self.many(49)), ["Done."]])
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(!r.notices.contains(Self.notice))
-        await r.finish()
     }
 
     @Test func steerStartsTheTextFresh() async throws {
         let r = try await rig(replies: [Self.tokens(Self.many(60)), Self.tokens(Self.many(49)) + ["Done."]])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         guard case .queued = r.session.submit("try another way", images: []) else { Issue.record("not queued"); return }
@@ -146,13 +147,13 @@ private final class CountingTool: BismuthTool, @unchecked Sendable {
         #expect(r.notices.filter { $0 == Self.notice }.count == 1)
         #expect(r.texts.last?.hasSuffix("Done.") == true)
         #expect(r.generates == 2)
-        await r.finish()
     }
 
     @Test func callsInACutGenerateNeverRun() async throws {
         let tool = CountingTool()
         let call = "<tool_call>\n{\"name\":\"stub_tool\",\"arguments\":{}}\n</tool_call>"
         let r = try await rig(replies: [Self.tokens(call + Self.many(60))], tool: tool)
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         #expect(tool.runs == 0)
@@ -160,7 +161,6 @@ private final class CountingTool: BismuthTool, @unchecked Sendable {
         #expect(r.records.first?.status == .notRun)
         r.session.stop()
         #expect(await r.waitDone())
-        await r.finish()
     }
 
     @Test func longTableReplyIsNotCut() async throws {
@@ -168,38 +168,39 @@ private final class CountingTool: BismuthTool, @unchecked Sendable {
         table += String(repeating: "|----------------------|", count: 6) + "\n"
         for i in 0..<60 { table += "| row \(i) | macOS 15 and later | yes | 12 ms | ok | — |\n" }
         let r = try await rig(replies: [Self.tokens(table)])
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(!r.notices.contains(Self.notice))
         #expect(r.session.pausedNoticeID == nil)
         #expect(r.texts.count == 1)
-        await r.finish()
     }
 
     @Test func repeatInThinkingPauses() async throws {
         let r = try await rig(replies: [["<think>"] + Self.tokens(Self.many(60))])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         let thinking = r.session.log.blocks.compactMap { if case .thinking(_, let t) = $0 { t } else { nil } }
         #expect(thinking == [Self.s + Self.s])
         r.session.stop()
         #expect(await r.waitDone())
-        await r.finish()
     }
 
     @Test func stopWhilePausedEndsWithStopped() async throws {
         let r = try await rig(replies: [Self.tokens(Self.many(60))])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         r.session.stop()
         #expect(await r.waitDone())
         #expect(r.notices.last == "Stopped.")
         #expect(r.session.pausedNoticeID == nil)
-        await r.finish()
     }
 
     @Test func continueDuringTheGapAfterAStubbornSteerIsNotLost() async throws {
         // A steer whose pictures don't fit keeps the reply paused; the next wait must take a Continue that came before it armed.
         let r = try await rig(replies: [Self.tokens(Self.many(60)), ["Done."]])
+        defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
         // Resume with a steer and, in the same main-actor turn, answer Continue: the second lands between the two waits.
@@ -207,6 +208,5 @@ private final class CountingTool: BismuthTool, @unchecked Sendable {
         r.session.continueReply()
         #expect(await r.waitDone())
         #expect(r.texts.last == "Done.")
-        await r.finish()
     }
 }

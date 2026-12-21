@@ -18,11 +18,14 @@ public struct GGUFInfo: Sendable, Equatable, Codable {
     public var lazyBytes: Int64?
     /// Which lazy-tensor scan produced `lazyBytes`; an entry from an older scan is re-read.
     public var lazyScanVersion: Int?
+    /// The file's own recommended sampling (`general.sampling.*`, or `generation_config.json` for MLX); nil when it has none.
+    public var sampling: FileSampling?
 
     public init(architecture: String, name: String? = nil, fileType: UInt32? = nil, blockCount: Int,
                 contextLength: Int, embeddingLength: Int, headCount: Int, headCountKV: [Int],
                 keyLength: Int? = nil, valueLength: Int? = nil, expertCount: Int? = nil,
-                expertUsedCount: Int? = nil, chatTemplate: String? = nil, fileSize: Int64, lazyBytes: Int64? = nil) {
+                expertUsedCount: Int? = nil, chatTemplate: String? = nil, fileSize: Int64, lazyBytes: Int64? = nil,
+                sampling: FileSampling? = nil) {
         self.architecture = architecture
         self.name = name
         self.fileType = fileType
@@ -38,5 +41,6 @@ public struct GGUFInfo: Sendable, Equatable, Codable {
         self.chatTemplate = chatTemplate
         self.fileSize = fileSize
         self.lazyBytes = lazyBytes
+        self.sampling = sampling
     }
 }

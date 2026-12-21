@@ -72,13 +72,21 @@ public struct ToolOutput: Sendable, Equatable {
     /// An image file the model is shown with this result (`web_look`). The tool has already saved it where the user's
     /// snapshot lives, so the tool block shows the same picture.
     public var imageForModel: URL?
+    /// An image the tool saved in the chat's snapshot store that the step shows but the model is not given.
+    public var imageShown: URL?
+    /// The frames of a video the model is shown with this result (`watch_video`). The tool has already saved every frame
+    /// file in the chat's attachment folder.
+    public var clipForModel: VideoClip?
     /// Set when a page was blocked (`captcha`, `login required` or `consent wall`).
     public var blockedReason: String?
     public var isError: Bool
 
     public init(text: String, url: String? = nil, snapshot: Data? = nil, blockedReason: String? = nil,
-                isError: Bool = false, imageForModel: URL? = nil) {
+                isError: Bool = false, imageForModel: URL? = nil, imageShown: URL? = nil,
+                clipForModel: VideoClip? = nil) {
+        self.clipForModel = clipForModel
         self.imageForModel = imageForModel
+        self.imageShown = imageShown
         self.text = text
         self.url = url
         self.snapshot = snapshot
@@ -137,6 +145,49 @@ public struct Scopes: Codable, Sendable, Equatable {
     }
 }
 
+/// What a tool needs to hand an image to the model, or its text to a model that cannot see.
+public struct ToolImages: Sendable {
+    public var canSee: Bool
+    /// Saves engine-ready bytes (data, file extension) where the chat's snapshots live; returns the saved file.
+    public var save: @Sendable (_ data: Data, _ fileExtension: String) throws -> URL
+
+    public init(canSee: Bool, save: @escaping @Sendable (Data, String) throws -> URL) {
+        self.canSee = canSee
+        self.save = save
+    }
+}
+
+/// A video the user attached to this chat, as `watch_video` may find it by name.
+public struct AttachedVideo: Sendable, Equatable {
+    public var name: String
+    public var seconds: Double
+    public var width: Int
+    public var height: Int
+    /// Where the user's file was when it was attached; used for this attachment only.
+    public var sourcePath: String?
+
+    public init(name: String, seconds: Double, width: Int, height: Int, sourcePath: String?) {
+        self.name = name
+        self.seconds = seconds
+        self.width = width
+        self.height = height
+        self.sourcePath = sourcePath
+    }
+}
+
+/// What a tool needs to look at a video and keep its frames in the chat.
+public struct ToolVideos: Sendable {
+    /// The videos the user attached to this chat, oldest first.
+    public var attached: [AttachedVideo]
+    /// Where frames are kept: the chat's attachment folder, so deleting the chat removes them.
+    public var store: AttachmentStore
+
+    public init(attached: [AttachedVideo], store: AttachmentStore) {
+        self.attached = attached
+        self.store = store
+    }
+}
+
 /// What a tool run needs to know about the chat it runs for.
 public struct ToolContext: Sendable {
     public var chatID: UUID
@@ -147,9 +198,15 @@ public struct ToolContext: Sendable {
     public var workDirectory: URL
     /// Bismuth's data directory, which the deny-list protects.
     public var dataDirectory: URL
+    /// nil: images read as any other file.
+    public var images: ToolImages?
+    /// nil: videos can't be opened.
+    public var videos: ToolVideos?
 
     public init(chatID: UUID, resultBudgetTokens: Int, scopes: Scopes, home: URL, workDirectory: URL,
-                dataDirectory: URL = BismuthPaths.dataDirectory()) {
+                dataDirectory: URL = BismuthPaths.dataDirectory(), images: ToolImages? = nil, videos: ToolVideos? = nil) {
+        self.images = images
+        self.videos = videos
         self.chatID = chatID
         self.resultBudgetTokens = resultBudgetTokens
         self.scopes = scopes

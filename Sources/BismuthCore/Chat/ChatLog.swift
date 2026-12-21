@@ -25,6 +25,9 @@ public struct ChatLog: Sendable, Equatable {
     private var openIsThinking = false
     /// Index of the first block of the reply in progress.
     private var replyStart = 0
+    /// The number of the newest reply of the chat; tool blocks made during a reply carry it (`ToolBlockRecord.reply`).
+    /// On load it is the highest number in the file, so new replies number on from the saved ones.
+    private var replyNumber = 0
     /// Finds tool calls in the visible text of the reply in progress; nil when no tools were offered.
     private var parser: ToolCallParser?
     private var parserSeed: ToolCallParser?
@@ -43,11 +46,27 @@ public struct ChatLog: Sendable, Equatable {
     /// The prime the reply in progress began with; stays the tail when a cut trims the reply's block to nothing.
     private var primeTail = ""
 
+    /// False only when no block carries a video, so a send can skip its pass over every block for videos. It may stay true after the
+    /// blocks that carried one are gone (a retry), which only costs that pass.
+    public private(set) var mayHaveVideo = false
+
+    private static func carriesVideo(_ block: ChatBlock) -> Bool {
+        switch block {
+        case .user(_, _, let images): images.contains { $0.clip != nil }
+        case .tool(_, let record): record.hasModelClip
+        default: false
+        }
+    }
+
     public init(blocks: [ChatBlock] = []) {
         self.blocks = blocks
+        mayHaveVideo = blocks.contains(where: Self.carriesVideo)
         for (i, block) in blocks.enumerated() { indexByID[block.id] = i }
         counter = blocks.compactMap { block in
             Int(block.id.drop(while: { !$0.isNumber }))
+        }.max() ?? 0
+        replyNumber = blocks.compactMap { block -> Int? in
+            if case .tool(_, let record) = block { record.reply } else { nil }
         }.max() ?? 0
     }
 
@@ -66,6 +85,7 @@ public struct ChatLog: Sendable, Equatable {
 
     private mutating func append(_ block: ChatBlock) {
         indexByID[block.id] = blocks.count
+        if !mayHaveVideo, Self.carriesVideo(block) { mayHaveVideo = true }
         blocks.append(block)
         if journaling { journal.append(.appended(block)) }
     }
@@ -92,7 +112,7 @@ public struct ChatLog: Sendable, Equatable {
     @discardableResult
     public mutating func appendToolCall(_ call: ToolCall) -> String {
         let id = nextID("k")
-        append(.tool(id: id, record: ToolBlockRecord(call: call, status: .running)))
+        append(.tool(id: id, record: ToolBlockRecord(call: call, status: .running, reply: replyActive ? replyNumber : nil)))
         toolRevision += 1
         openBlockID = nil
         return id
@@ -104,9 +124,24 @@ public struct ChatLog: Sendable, Equatable {
         let before = record
         change(&record)
         guard record != before else { return }
+        if !mayHaveVideo, record.hasModelClip { mayHaveVideo = true }
         blocks[i] = .tool(id: id, record: record)
         if journaling { journal.append(.updated(blocks[i])) }
         toolRevision += 1
+    }
+
+    /// Collapses or shows a tool block's picture. Display only: nothing the model is sent changes, so `toolRevision` stays.
+    /// Only a block with a saved picture or video frames takes it; a shown picture stores nil, never false. Returns whether anything changed.
+    @discardableResult
+    public mutating func setPictureHidden(_ blockID: String, _ hidden: Bool) -> Bool {
+        guard let i = indexByID[blockID], case .tool(let id, var record) = blocks[i],
+              record.snapshotFile != nil || record.clip != nil else { return false }
+        let value: Bool? = hidden ? true : nil
+        guard record.pictureHidden != value else { return false }
+        record.pictureHidden = value
+        blocks[i] = .tool(id: id, record: record)
+        if journaling { journal.append(.updated(blocks[i])) }
+        return true
     }
 
     /// On load: a call that was waiting or running when Bismuth closed never finished, so it becomes not run.
@@ -157,8 +192,9 @@ public struct ChatLog: Sendable, Equatable {
 
     /// Starts a reply. With a parser, calls in the visible text become tool blocks (ids made unique within the chat).
     /// The first `failedBlocksAllowed` unreadable calls also get a failed block where they appeared in the stream.
+    /// `startsInThinking` is true when the template opened `<think>` in the prompt and thinking is on: the reply has no opening tag.
     public mutating func beginReply(modelName: String, parser: ToolCallParser? = nil, failedBlocksAllowed: Int = 0,
-                                    repeatPrime: String = "") {
+                                    repeatPrime: String = "", startsInThinking: Bool = false) {
         repeating = RepeatingText()
         primeTail = String(repeatPrime.unicodeScalars.suffix(2 * RepeatingText.maxStretch))
         if !repeatPrime.isEmpty { repeating.prime(repeatPrime) }
@@ -171,8 +207,9 @@ public struct ChatLog: Sendable, Equatable {
         stepCalls = []
         stepMalformed = []
         self.modelName = modelName
-        splitter = ThinkingSplitter(startsInThinking: false)
+        splitter = ThinkingSplitter(startsInThinking: startsInThinking)
         replyActive = true
+        replyNumber += 1
         openBlockID = nil
         replyStart = blocks.count
     }
@@ -420,18 +457,23 @@ public struct ChatLog: Sendable, Equatable {
         if journaling { journal.append(.updated(blocks[i])) }
     }
 
-    /// Records what a send carries: each image of the two newest image messages goes as an image when the model can see,
-    /// every other one as text. The thumbnails' badges read it.
+    /// Records what a send carries: each image of the newest image messages that fit half the context goes as an image
+    /// when the model can see, every other one as text. The thumbnails' badges read it. `cost` is what a block's pictures cost
+    /// (``ImagePolicy/blockCost(_:_:)``).
     public mutating func recordImageDelivery(canSee: Bool, contextLength: Int = 0,
-                                             available: (ChatBlock) -> Bool = { _ in true }) {
+                                             available: (ChatBlock) -> Bool = { _ in true },
+                                             clipSent: (ImageAttachment) -> Bool = { _ in true },
+                                             cost: ((ChatBlock) -> Int)? = nil) {
         let covered = coveredByNewestCompaction()
         let seen = canSee ? ImagePolicy.imageMessageIndices(in: blocks, available: { !covered.contains($0.id) && available($0) },
-                                                          contextLength: contextLength) : []
+                                                          contextLength: contextLength, cost: cost) : []
         for index in blocks.indices {
             guard case .user(let id, let text, var images) = blocks[index], !images.isEmpty else { continue }
             let flag = seen.contains(index)
-            guard images.contains(where: { $0.sentAsImage != flag }) else { continue }
-            for i in images.indices { images[i].sentAsImage = flag }
+            // A video whose frames are all gone goes as a line, even in a message that is sent.
+            func flagged(_ image: ImageAttachment) -> Bool { flag && (image.clip == nil || clipSent(image)) }
+            guard images.contains(where: { $0.sentAsImage != flagged($0) }) else { continue }
+            for i in images.indices { images[i].sentAsImage = flagged(images[i]) }
             blocks[index] = .user(id: id, text: text, images: images)
             if journaling { journal.append(.updated(blocks[index])) }
         }
@@ -441,62 +483,98 @@ public struct ChatLog: Sendable, Equatable {
         wireMessages(systemPrompt: systemPrompt, images: .textOnly(contextLength: 0))
     }
 
-    /// The chat as the model reads it. A model that can see gets the images of the two most recent user messages that
-    /// have images as `imagePaths`; every other image goes as recognised text.
+    /// The chat as the model reads it. A model that can see gets the images of the newest messages that have images, while
+    /// together they fit half the context, as `imagePaths`; every other image goes as recognised text.
     /// `pinned` is the card's pinned part; it rides in the compaction summary message, so a chat with no compaction ignores it.
     public func wireMessages(systemPrompt: String, images: ImageSendContext, pinned: String? = nil) -> [WireMessage] {
         let compaction = CompactionPlanner.newestRecord(in: blocks)
         let covered = compaction.map { CompactionPlanner.coveredIDs(of: $0.covered, in: blocks) } ?? []
         let summaryAfter = compaction?.covered.last?.last
+        // A mark note was true for the stretch before the newest compaction only.
+        let compactedAt = blocks.lastIndex { if case .compaction = $0 { true } else { false } }
         let clipped = Set(compaction?.clipped ?? [])
         let steps = clipped.isEmpty ? [:] : ToolSteps.numbers(in: blocks)
         let imageMessages = images.canSee
             ? ImagePolicy.imageMessageIndices(in: blocks, available: { !covered.contains($0.id) && ImagePolicy.isSendable($0, images) },
-                                            contextLength: images.contextLength) : []
+                                            contextLength: images.contextLength,
+                                            cost: { ImagePolicy.blockCost($0, images) }) : []
         var messages: [WireMessage] = []
         if !systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             messages.append(WireMessage(role: "system", content: systemPrompt))
         }
         // The assistant message that tool blocks attach to, while only tool messages have followed it.
         var assistantIndex: Int?
+        // The reply the calls in that message came from (nil: unknown, an older file, or none yet).
+        var assistantReply: Int?
+        // The current turn is what follows the newest user block; only its thinking goes back to the model.
+        let turnStart = blocks.lastIndex { if case .user = $0 { true } else { false } } ?? -1
+        // The thinking of the step in progress, for the next assistant message that step creates or extends. Thinking that
+        // no message follows (a step cut after its thinking) is never sent.
+        var pendingReasoning: [String] = []
+        func giveReasoning(to i: Int, in messages: inout [WireMessage]) {
+            guard !pendingReasoning.isEmpty else { return }
+            let joined = pendingReasoning.joined(separator: "\n\n")
+            messages[i].reasoningContent = messages[i].reasoningContent.map { $0 + "\n\n" + joined } ?? joined
+            pendingReasoning = []
+        }
         for (index, block) in blocks.enumerated() {
             if covered.contains(block.id) {
                 // Skipped; the summary stands where the last covered range ends.
                 if let compaction, block.id == summaryAfter { messages.append(CompactionPlanner.summaryMessage(compaction.summary, pinned: pinned)) }
                 assistantIndex = nil
+                assistantReply = nil
                 continue
             }
             switch block {
             case .user(_, let text, let attachments):
+                pendingReasoning = []
                 if attachments.isEmpty {
                     messages.append(WireMessage(role: "user", content: text))
                 } else {
                     let seen = imageMessages.contains(index)
-                    let resolved = seen ? attachments.map { ($0, images.path($0)) } : []
+                    let pictures = attachments.filter { $0.clip == nil }
+                    let videos = attachments.filter { $0.clip != nil }
+                    let resolved = seen ? pictures.map { ($0, images.path($0)) } : []
                     let gone = Set(resolved.filter { $0.1 == nil }.map { $0.0.id })
+                    var moments: [UUID: [WireMoment]] = [:]
+                    if seen { for video in videos { moments[video.id] = images.clipMoments(video.id) } }
                     let content = ImagePolicy.userContent(text: text, images: attachments, asImages: seen,
                                                           canSee: images.canSee, contextLength: images.contextLength,
-                                                          unavailable: gone)
+                                                          unavailable: gone, momentCounts: moments.mapValues(\.count))
+                    let clips = videos.compactMap { moments[$0.id] }.filter { !$0.isEmpty }
                     messages.append(WireMessage(role: "user", content: content,
-                                                imagePaths: seen ? resolved.compactMap { $0.1 } : nil))
+                                                imagePaths: seen && !pictures.isEmpty ? resolved.compactMap { $0.1 } : nil,
+                                                clips: clips.isEmpty ? nil : clips))
                 }
                 assistantIndex = nil
+                assistantReply = nil
             case .assistantText(_, let text, _):
                 if let i = assistantIndex, i == messages.count - 1 {
                     messages[i].content += text
                 } else {
                     messages.append(WireMessage(role: "assistant", content: text))
                     assistantIndex = messages.count - 1
+                    assistantReply = nil
                 }
+                giveReasoning(to: assistantIndex ?? messages.count - 1, in: &messages)
             case .tool(let toolID, let record):
                 let wireCall = WireToolCall(id: record.call.id, name: record.call.name, arguments: record.call.arguments)
+                // A call from another reply than the message's, with a result in between, is a later step: the model made it
+                // after reading that result, so it gets a message of its own. Unmarked calls (older files) join, as they always did.
+                if let i = assistantIndex, i != messages.count - 1, let was = assistantReply, let now = record.reply, was != now {
+                    assistantIndex = nil
+                }
                 if let i = assistantIndex {
                     messages[i].toolCalls = (messages[i].toolCalls ?? []) + [wireCall]
+                    if assistantReply == nil { assistantReply = record.reply }
                 } else {
                     messages.append(WireMessage(role: "assistant", content: "", toolCalls: [wireCall]))
                     assistantIndex = messages.count - 1
+                    assistantReply = record.reply
                 }
+                if let i = assistantIndex { giveReasoning(to: i, in: &messages) }
                 var content = Self.toolContent(record)
+                if let compactedAt, index < compactedAt { content = ContextMarks.withoutNote(content) }
                 if clipped.contains(toolID), content.count > CompactionPlanner.clippedResultChars {
                     content = String(content.prefix(CompactionPlanner.clippedResultChars)) + "\n"
                         + CompactionPlanner.clipNotice(step: steps[toolID] ?? 0)
@@ -507,21 +585,39 @@ public struct ChatLog: Sendable, Equatable {
                         paths = [path]
                     } else {
                         // The wrapper stays first; the line says what was there.
-                        content += record.origin != nil
-                            ? "\n[Earlier image from this tool result.]"
-                            : "\n[Earlier page image from \(record.url ?? "the page").]"
+                        content += record.isPageLook
+                            ? "\n[Earlier page image from \(record.url ?? "the page").]"
+                            : "\n[Earlier image from this tool result.]"
                     }
                 }
+                var toolClips: [[WireMoment]]?
+                if record.hasModelClip, images.canSee, imageMessages.contains(index),
+                   let moments = images.toolClipMoments(record.call.id), !moments.isEmpty {
+                    toolClips = [moments]
+                } else if record.hasModelClip {
+                    content += "\n" + ClipPolicy.earlierFramesLine
+                }
                 messages.append(WireMessage(role: "tool", content: content, toolCallID: record.call.id,
-                                            name: record.call.name, imagePaths: paths))
-            case .thinking, .notice, .compaction:
+                                            name: record.call.name, imagePaths: paths, clips: toolClips))
+            case .thinking(_, let text):
+                guard index > turnStart else { break }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { break }
+                // Thinking after a tool result opens the next step: its calls and text make a message of their own.
+                if let i = assistantIndex, i != messages.count - 1 { assistantIndex = nil }
+                pendingReasoning.append(trimmed)
+            case .notice:
+                // A notice ends the step in progress (a loop pause after a repeating-text cut): its thinking is never sent.
+                pendingReasoning = []
+            case .compaction:
                 break
             }
         }
         return messages
     }
 
-    private func coveredByNewestCompaction() -> Set<String> {
+    /// The ids of the blocks the newest compaction covers; the wire skips them.
+    public func coveredByNewestCompaction() -> Set<String> {
         CompactionPlanner.newestRecord(in: blocks).map { CompactionPlanner.coveredIDs(of: $0.covered, in: blocks) } ?? []
     }
 

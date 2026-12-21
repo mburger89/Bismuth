@@ -20,6 +20,68 @@ import Testing
         #expect(!text.contains(String(repeating: "x", count: 1_201)))
     }
 
+    // MARK: - Thinking and cut results
+
+    @Test func coveredThinkingAppearsInOrderWithItsStep() throws {
+        let blocks: [ChatBlock] = [.user(id: "u1", text: "read it"), .thinking(id: "t2", text: "  I found the fourth code word: NEBULA-23.\n"),
+                                   tool("k3", chars: 50, path: "/b.txt")]
+        let text = try #require(SummaryRequest.transcriptChunks(blocks: blocks, coveredIDs: ["u1", "t2", "k3"], contextLength: 8_192).first)
+        let notes = try #require(text.range(of: "Model's notes: I found the fourth code word: NEBULA-23."))
+        let step = try #require(text.range(of: "Step 1 — read_file(/b.txt)"))
+        #expect(text.range(of: "User: read it")!.lowerBound < notes.lowerBound)
+        #expect(notes.upperBound <= step.lowerBound)
+        #expect(!text.contains("NEBULA-23.\n\n\n"))
+    }
+
+    @Test func uncoveredThinkingIsLeftOut() {
+        let blocks: [ChatBlock] = [.user(id: "u1", text: "a"), .thinking(id: "t2", text: "secret plan")]
+        #expect(!SummaryRequest.transcriptChunks(blocks: blocks, coveredIDs: ["u1"], contextLength: 8_192).joined().contains("secret plan"))
+    }
+
+    @Test func longThinkingKeepsBothEnds() throws {
+        let long = String(repeating: "a", count: 400) + String(repeating: "m", count: 500) + String(repeating: "z", count: 400)
+        let blocks: [ChatBlock] = [.thinking(id: "t1", text: long)]
+        let text = try #require(SummaryRequest.transcriptChunks(blocks: blocks, coveredIDs: ["t1"], contextLength: 8_192).first)
+        #expect(text == "Model's notes: " + String(repeating: "a", count: 400) + "\n[…]\n" + String(repeating: "z", count: 400))
+    }
+
+    @Test func thinkingAtTheLimitIsKeptWhole() throws {
+        let exact = String(repeating: "q", count: SummaryRequest.thinkingNoteLimit)
+        let text = try #require(SummaryRequest.transcriptChunks(blocks: [.thinking(id: "t1", text: " " + exact + "\n")], coveredIDs: ["t1"],
+                                                                 contextLength: 8_192).first)
+        #expect(text == "Model's notes: " + exact)
+        #expect(SummaryRequest.thinkingNoteLimit == 800)
+    }
+
+    @Test func blankThinkingAddsNothing() {
+        let blocks: [ChatBlock] = [.thinking(id: "t1", text: ""), .thinking(id: "t2", text: " \n\t "), .user(id: "u3", text: "hi")]
+        let chunks = SummaryRequest.transcriptChunks(blocks: blocks, coveredIDs: ["t1", "t2", "u3"], contextLength: 8_192)
+        #expect(chunks == ["User: hi"])
+    }
+
+    @Test func noticesAndCompactionsStayOut() {
+        let record = CompactionRecord(summary: "S", summarySkipped: false, covered: [], clipped: [], coveredSteps: 0, trigger: .auto,
+                                      modelName: "m", at: Date(timeIntervalSince1970: 0))
+        let blocks: [ChatBlock] = [.notice(id: "n1", kind: .info, text: "a notice"), .compaction(id: "c2", record: record)]
+        #expect(SummaryRequest.transcriptChunks(blocks: blocks, coveredIDs: ["n1", "c2"], contextLength: 8_192).isEmpty)
+    }
+
+    @Test func cutResultSaysHowMuchIsMissing() throws {
+        let blocks: [ChatBlock] = [tool("k1", chars: 10_500, path: "/big.txt")]
+        let text = try #require(SummaryRequest.transcriptChunks(blocks: blocks, coveredIDs: ["k1"], contextLength: 8_192).first)
+        #expect(text.hasSuffix(String(repeating: "x", count: 1_200) + "\n[Cut here: 9300 more characters are not shown.]"))
+    }
+
+    @Test func resultAtOrUnderTheLimitHasNoCutLine() throws {
+        for chars in [1_199, 1_200] {
+            let text = try #require(SummaryRequest.transcriptChunks(blocks: [tool("k1", chars: chars)], coveredIDs: ["k1"], contextLength: 8_192).first)
+            #expect(!text.contains("Cut here"))
+            #expect(text.hasSuffix(String(repeating: "x", count: chars)))
+        }
+        let one = try #require(SummaryRequest.transcriptChunks(blocks: [tool("k1", chars: 1_201)], coveredIDs: ["k1"], contextLength: 8_192).first)
+        #expect(one.hasSuffix("\n[Cut here: 1 more characters are not shown.]"))
+    }
+
     @Test func onlyCoveredBlocksAreRendered() {
         let blocks: [ChatBlock] = [.user(id: "u1", text: "covered"), .user(id: "u2", text: "kept")]
         let text = SummaryRequest.transcriptChunks(blocks: blocks, coveredIDs: ["u1"], contextLength: 8_192).joined()
@@ -36,6 +98,18 @@ import Testing
         #expect(text.contains("[Image \"shot.png\": " + String(repeating: "t", count: 1_200) + "]"))
         #expect(!text.contains(String(repeating: "t", count: 1_201)))
         #expect(text.contains("[Image \"blank.png\"]"))
+    }
+
+    @Test func videosGoByNameAndText() throws {
+        let clip = ClipPolicyTests.clip(moments: 2)
+        let read = ImageAttachment(name: "trip.mov", file: "f", pixelWidth: 10, pixelHeight: 10, byteCount: 1,
+                                   recognizedText: String(repeating: "t", count: 2_000), clip: clip)
+        let plain = ImageAttachment(name: "quiet.mov", file: "g", pixelWidth: 10, pixelHeight: 10, byteCount: 1, clip: clip)
+        let blocks: [ChatBlock] = [.user(id: "u1", text: "look", images: [read, plain])]
+        let text = try #require(SummaryRequest.transcriptChunks(blocks: blocks, coveredIDs: ["u1"], contextLength: 8_192).first)
+        #expect(text.contains("[Video \"trip.mov\": " + String(repeating: "t", count: 1_200) + "]"))
+        #expect(text.contains("[Video \"quiet.mov\"]"))
+        #expect(!text.contains("[Image"))
     }
 
     @Test func chunkBudgetAt8K() {

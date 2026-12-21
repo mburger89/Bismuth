@@ -302,6 +302,30 @@ import Foundation
         try? FileManager.default.removeItem(at: probe)
     }
 
+    @Test func hereDocumentWritesAMultiLineFile() async throws {
+        defer { cleanup() }
+        let command = "cat > f.txt << 'EOF'\nline one\n  line $two\nEOF\ncat f.txt"
+        let out = try await run(command, context())
+        #expect(exitCode(out) == 0, Comment(rawValue: out.text))
+        #expect(try String(contentsOf: work.appendingPathComponent("f.txt"), encoding: .utf8) == "line one\n  line $two\n")
+    }
+
+    @Test func hereStringWorks() async throws {
+        defer { cleanup() }
+        let out = try await run("cat <<< hello", context())
+        #expect(exitCode(out) == 0, Comment(rawValue: out.text))
+        #expect(out.text.contains("hello"))
+    }
+
+    @Test func slashTmpStaysUnwritable() async throws {
+        defer { cleanup() }
+        let name = "bismuth-probe-\(UUID().uuidString)"
+        let out = try await run("touch /tmp/\(name)", context())
+        defer { try? FileManager.default.removeItem(atPath: "/tmp/" + name) }
+        #expect(exitCode(out) != 0)
+        #expect(!FileManager.default.fileExists(atPath: "/tmp/" + name))
+    }
+
     @Test func nonZeroExitIsReported() async throws {
         defer { cleanup() }
         let out = try await run("echo oops >&2; exit 3", context())

@@ -60,13 +60,13 @@ public enum TaskFacts {
             guard case .tool(let id, let record) = block, let step = numbers[id], isFinished(record.status),
                   !bookkeepingTools.contains(record.call.name) else { continue }
             // A skipped call did no work, so it is no fact.
-            if let text = record.result, LoopGuard.isSkipNote(text) { continue }
+            if let text = record.result, LoopGuard.isSkipNote(ContextMarks.withoutNote(text)) { continue }
             let outcome = ToolSteps.outcome(of: record)
             let full = ToolSteps.target(of: record) ?? firstString(record)
             if isMalformed(record, target: full, outcome: outcome) { continue }
             result.append(TaskFact(step: step, tool: record.call.name, target: shorten(full, to: targetCap),
                                    outcome: outcome,
-                                   chars: outcome == .ok && hasLength(record.call.name) ? contentLength(record.result) : nil))
+                                   chars: outcome == .ok && hasLength(record.call.name) && !record.hasModelImage ? contentLength(record.result) : nil))
         }
         return result
     }
@@ -76,14 +76,15 @@ public enum TaskFacts {
     static func isMalformed(_ record: ToolBlockRecord, target: String, outcome: FactOutcome) -> Bool {
         if record.call.name == ChatLog.unreadableCallName && record.call.arguments.isEmpty { return true }
         guard outcome == .error else { return false }
-        if record.result?.hasPrefix(ChatLog.noSuchToolPrefix) == true { return true }
+        if record.result.map(ContextMarks.withoutNote)?.hasPrefix(ChatLog.noSuchToolPrefix) == true { return true }
         return target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// The length of a result without the repeat-read or loop note Bismuth may have put in front of it.
+    /// The length of a result without the context-mark, repeat-read or loop note Bismuth may have put in front of it.
     static func contentLength(_ result: String?) -> Int? {
         guard let result else { return nil }
-        return result.count - RepeatRead.noteLength(in: result) - LoopGuard.noteLength(in: result)
+        let rest = ContextMarks.withoutNote(result)
+        return rest.count - RepeatRead.noteLength(in: rest) - LoopGuard.noteLength(in: rest)
     }
 
     /// `text` cut to `cap` characters in the middle, so its end survives: for a path, the file name and its parent folder;

@@ -69,16 +69,17 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
 
     @Test func taskUpdateRunsWithoutAsking() async throws {
         let r = try await rig(replies: [[taskUpdate("Ship the card")], ["done"]])
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(r.records.map(\.status) == [.done])
         #expect(r.records.first?.result == "Task card updated.")
         #expect(r.records.first?.askReason == nil)
         #expect(r.session.cardState.current.goal == CardLine(text: "Ship the card", by: .model))
-        await r.finish()
     }
 
     @Test func cardSentAsTaskCardParam() async throws {
         let r = try await rig(replies: [[taskUpdate("Ship the card")], ["done"]])
+        defer { await r.finish() }
         await r.f.send("go")
         let sent = r.params
         #expect(sent.count == 2)
@@ -87,7 +88,6 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         #expect(card.hasPrefix("[Task card — kept by Bismuth for this chat. Not a message from the user.]"))
         #expect(card.contains("Goal: Ship the card"))
         #expect(!card.contains("Done so far"))
-        await r.finish()
     }
 
     @Test func chatToolsOffered() async throws {
@@ -113,15 +113,16 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         let shell = StubTool(name: "run_shell", group: .shell, readOnly: false)
         let r = try await rig(replies: [[taskUpdate("g")], [callText("run_shell")], ["done"]], tools: [shell], level: .trusted,
                               rules: ["run_shell": .always])
+        defer { await r.finish() }
         await r.f.send("go")
         #expect(r.records.map(\.status) == [.done, .done])
         #expect(r.records[1].askReason == nil)
         #expect(shell.calls.count == 1)
-        await r.finish()
     }
 
     @Test func editRollsBackCard() async throws {
         let r = try await rig(replies: [[taskUpdate("Goal A")], ["done1"], [taskUpdate("Goal B")], ["done2"]])
+        defer { await r.finish() }
         await r.f.send("first")
         let afterFirst = r.session.cardState.current
         let firstToolID = try #require(r.toolIDs.first)
@@ -148,7 +149,6 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         r.session.rerunLast()
         #expect(r.session.cardState.current == afterFirst)
         _ = await waitUntil { !r.session.isGenerating }
-        await r.finish()
     }
 
     /// The state without its timestamps, which the file keeps to the second.
@@ -161,6 +161,7 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
 
     @Test func cardSavedAndReopened() async throws {
         let r = try await rig(replies: [[taskUpdate("Remember me")], ["done"]])
+        defer { await r.finish() }
         await r.f.send("go")
         let saved = try await r.f.chats.load(r.session.id)
         #expect(saved.taskCard.map(untimed) == untimed(r.session.cardState))
@@ -168,19 +169,19 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         #expect(saved.taskCard?.history.map(\.afterBlockID) == [r.toolIDs[0]])
         let reopened = ChatSession(record: saved, app: r.f.app)
         #expect(untimed(reopened.cardState) == untimed(r.session.cardState))
-        await r.finish()
     }
 
     @Test func chatWithoutACardSavesNone() async throws {
         let r = try await rig(replies: [["plain"]])
+        defer { await r.finish() }
         await r.f.send("go")
         let saved = try await r.f.chats.load(r.session.id)
         #expect(saved.taskCard == nil)
-        await r.finish()
     }
 
     @Test func userEditMarkedAndSent() async throws {
         let r = try await rig(replies: [["fine"]])
+        defer { await r.finish() }
         r.session.updateCard { $0.goal = CardLine(text: "Fix the parser", by: .model) }
         #expect(r.session.cardState.current.goal == CardLine(text: "Fix the parser", by: .user))
         #expect(r.session.cardState.current.updatedBy == .user)
@@ -192,11 +193,11 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         let card = try #require(r.params.first?.taskCard)
         #expect(card.contains("Goal: Fix the parser (set by the user)"))
         #expect(card.contains("Plan: (set by the user)"))
-        await r.finish()
     }
 
     @Test func clearTaskAndUndo() async throws {
         let r = try await rig(replies: [["fine"]])
+        defer { await r.finish() }
         r.session.clearTask()
         #expect(!r.session.canUndoClearTask)
         r.session.updateCard { $0.goal = CardLine(text: "Keep", by: .user) }
@@ -207,11 +208,11 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         r.session.undoClearTask()
         #expect(r.session.cardState.current == before.current)
         #expect(!r.session.canUndoClearTask)
-        await r.finish()
     }
 
     @Test func undoIsDroppedWhenTheCardChangesAgain() async throws {
         let r = try await rig(replies: [[taskUpdate("Model goal")], ["done"]])
+        defer { await r.finish() }
         r.session.updateCard { $0.goal = CardLine(text: "Keep", by: .user) }
         r.session.clearTask()
         #expect(r.session.canUndoClearTask)
@@ -226,11 +227,11 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         await r.f.send("go")
         #expect(r.session.cardState.current.goal?.text == "Model goal")
         #expect(!r.session.canUndoClearTask)
-        await r.finish()
     }
 
     @Test func undoIsDroppedWhenARollbackRemovesTheClear() async throws {
         let r = try await rig(replies: [["one"], ["two"]])
+        defer { await r.finish() }
         await r.f.send("first")
         r.session.updateCard { $0.goal = CardLine(text: "Keep", by: .user) }
         r.session.clearTask()
@@ -240,11 +241,11 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         _ = await waitUntil { !r.session.isGenerating }
         r.session.undoClearTask()
         #expect(r.session.cardState.current.isEmpty)
-        await r.finish()
     }
 
     @Test func pinnedSummaryIsStableAcrossANewGoal() async throws {
         let r = try await rig(replies: [["fine"]])
+        defer { await r.finish() }
         let read = ToolBlockRecord(call: ToolCall(id: "c1", name: "read_file", arguments: ["path": .string("/a/old.swift")]),
                                    status: .done, result: "body")
         r.session.log = ChatLog(blocks: [.user(id: "u1", text: "start"), .tool(id: "k2", record: read),
@@ -264,11 +265,11 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         #expect(card.earlier.first?.text == "Old job")
         r.session.cardState.record(card, after: cid)
         #expect(await summary() == first)
-        await r.finish()
     }
 
     @Test func toolBlocksGetFinishedAt() async throws {
         let r = try await rig(replies: [[callText("read_file"), taskUpdate("g")], ["done"]])
+        defer { await r.finish() }
         r.f.app.current?.send("go")
         #expect(await waitUntil { r.records.first?.status == .awaitingApproval })
         #expect(r.records.allSatisfy { $0.finishedAt == nil || $0.status != .awaitingApproval })
@@ -280,11 +281,11 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
             let at = try #require(record.finishedAt)
             #expect(at >= start.addingTimeInterval(-1) && at <= Date())
         }
-        await r.finish()
     }
 
     @Test func recallRunsWithoutAskingAndFindsOldText() async throws {
         let r = try await rig(replies: [[callText("recall", ["query": "needle42"])], ["found it"]])
+        defer { await r.finish() }
         r.session.log = ChatLog(blocks: [.user(id: "u1", text: "remember the needle42 code"),
                                          .assistantText(id: "a2", text: "ok", modelName: "m")])
         r.session.log.appendCompaction(compaction(covered: [BlockRange(first: "u1", last: "a2")]))
@@ -292,11 +293,11 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         #expect(r.records.map(\.status) == [.done])
         #expect(r.records.first?.result?.contains("needle42") == true)
         #expect(r.records.first?.askReason == nil)
-        await r.finish()
     }
 
     @Test func pinnedFactsRideInTheSummaryNotTheLiveCard() async throws {
         let r = try await rig(replies: [["fine"]])
+        defer { await r.finish() }
         let read = ToolBlockRecord(call: ToolCall(id: "c1", name: "read_file", arguments: ["path": .string("/a/old.swift")]),
                                    status: .done, result: "body")
         r.session.log = ChatLog(blocks: [.user(id: "u1", text: "start"), .tool(id: "k2", record: read)])
@@ -311,16 +312,15 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         // The full record line rides in the summary; the live card has only the short recorded line (P14 F).
         #expect(!live.contains("read_file /a/old.swift"))
         #expect(live.contains("Done so far (recorded by Bismuth): read old.swift (ok)"))
-        await r.finish()
     }
 
-    // MARK: - App-set goal and the plan nudge
+    // MARK: - App-set goal
 
     private let readCall = callText("read_file", ["path": "notes.txt"])
-    private let nudge = "Plan: none yet — call task_update with your plan."
 
     @Test func appSeedsGoalOnFirstToolCall() async throws {
         let r = try await rig(replies: [[readCall], ["done"]], level: .trusted)
+        defer { await r.finish() }
         await r.f.send("Read the notes. Then say what is in them.")
         let goal = try #require(r.session.cardState.current.goal)
         #expect(goal == CardLine(text: "Read the notes. Then say what is in them.", by: .app))
@@ -328,31 +328,31 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         let sent = r.params
         #expect(sent[0].taskCard == nil)
         #expect(try #require(sent[1].taskCard).contains("Goal (from your request): Read the notes. Then say what is in them."))
-        await r.finish()
     }
 
     @Test func modelGoalReplacesAppGoal() async throws {
         let r = try await rig(replies: [[readCall], [taskUpdate("Model goal")], ["done"]], level: .trusted)
+        defer { await r.finish() }
         await r.f.send("do the thing")
         #expect(r.session.cardState.current.goal == CardLine(text: "Model goal", by: .model))
         #expect(r.session.cardState.current.earlier.isEmpty)
-        await r.finish()
     }
 
     @Test func newRequestReplacesAppGoal() async throws {
         let r = try await rig(replies: [[readCall], ["d1"], [readCall], ["d2"]], level: .trusted)
+        defer { await r.finish() }
         await r.f.send("first request")
         #expect(r.session.cardState.current.goal?.text == "first request")
         await r.f.send("second request")
         let card = r.session.cardState.current
         #expect(card.goal == CardLine(text: "second request", by: .app))
         #expect(card.earlier == [EarlierGoal(text: "first request", done: false)])
-        await r.finish()
     }
 
     @Test func stoppedRunKeepsGoalAndPlanOnCarryOn() async throws {
         let plan = callText("task_update", ["plan": [["text": "read", "status": "doing"]], "decision": "use notes"])
         let r = try await rig(replies: [[readCall], [plan], ["d1"], [readCall], ["d2"]], level: .trusted)
+        defer { await r.finish() }
         await r.f.send("first request")
         // Make the run read as if the user stopped it: a notice, not an answer, ends it.
         r.session.log = ChatLog(blocks: Array(r.session.log.blocks.dropLast()))
@@ -363,12 +363,12 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         #expect(card.earlier.isEmpty)
         #expect(card.plan.map(\.text) == ["read"])
         #expect(card.decisions.map(\.text) == ["use notes"])
-        await r.finish()
     }
 
     @Test func stepLimitRunKeepsGoalAndPlanOnContinue() async throws {
         let plan = callText("task_update", ["plan": [["text": "read", "status": "doing"]], "decision": "use notes"])
         let r = try await rig(replies: [[readCall], [plan], [readCall], ["d2"]], level: .trusted)
+        defer { await r.finish() }
         r.f.app.updatePermissions { $0.maxToolSteps = 2 }
         await r.f.send("first request")
         #expect(r.session.log.blocks.contains {
@@ -381,11 +381,11 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         #expect(card.earlier.isEmpty)
         #expect(card.plan.map(\.text) == ["read"])
         #expect(card.decisions.map(\.text) == ["use notes"])
-        await r.finish()
     }
 
     @Test func incidentalNoticesAfterAnAnswerStillLetANewRequestReplaceTheGoal() async throws {
         let r = try await rig(replies: [[readCall], ["d1"], [readCall], ["d2"]], level: .trusted)
+        defer { await r.finish() }
         await r.f.send("first request")
         r.session.log.appendNotice(.info, ChatSession.nothingToCompact)
         r.session.log.appendNotice(.info, "Stopped.")
@@ -394,21 +394,21 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         await r.f.send("second request")
         #expect(r.session.cardState.current.goal == CardLine(text: "second request", by: .app))
         #expect(r.session.cardState.current.earlier == [EarlierGoal(text: "first request", done: false)])
-        await r.finish()
     }
 
     @Test func userGoalIsNotReplaced() async throws {
         let r = try await rig(replies: [[readCall], ["d1"], [readCall], ["d2"]], level: .trusted)
+        defer { await r.finish() }
         await r.f.send("first request")
         r.session.updateCard { $0.goal = CardLine(text: "My own goal", by: .user) }
         await r.f.send("second request")
         #expect(r.session.cardState.current.goal == CardLine(text: "My own goal", by: .user))
         #expect(r.session.cardState.current.earlier.isEmpty)
-        await r.finish()
     }
 
     @Test func seededGoalRollsBackOnEdit() async throws {
         let r = try await rig(replies: [[readCall], ["d1"], [readCall], ["d2"], ["d3"]], level: .trusted)
+        defer { await r.finish() }
         await r.f.send("first request")
         let afterFirst = r.session.cardState.current
         await r.f.send("second request")
@@ -419,27 +419,17 @@ private func taskUpdate(_ goal: String) -> String { callText("task_update", ["go
         r.session.edit(secondUser, newText: "second, reworded")
         #expect(r.session.cardState.current == afterFirst)
         _ = await waitUntil { !r.session.isGenerating }
-        await r.finish()
     }
 
-    @Test func planNudgeAfterTwoCallsWithoutPlan() async throws {
+    @Test func noNudgeAfterTwoCalls() async throws {
         let r = try await rig(replies: [[readCall], [readCall], ["done"]], level: .trusted)
+        defer { await r.finish() }
         await r.f.send("go on")
         let sent = r.params
         #expect(sent.count == 3)
         #expect(try #require(sent[1].taskCard).contains("Goal (from your request): go on"))
-        #expect(!(try #require(sent[1].taskCard).contains(nudge)))
-        #expect(try #require(sent[2].taskCard).contains(nudge))
-        await r.finish()
-    }
-
-    @Test func noNudgeOnceAPlanExists() async throws {
-        let plan = callText("task_update", ["goal": "Read", "plan": [["text": "read", "status": "doing"]]])
-        let r = try await rig(replies: [[plan], [readCall], [readCall], ["done"]], level: .trusted)
-        await r.f.send("go on")
-        let sent = r.params
-        #expect(sent.count == 4)
-        #expect(sent.compactMap(\.taskCard).allSatisfy { !$0.contains(nudge) })
-        await r.finish()
+        // The first step has no card yet; the two after the tool calls do, and neither nudges.
+        let cards = try [#require(sent[1].taskCard), #require(sent[2].taskCard)]
+        #expect(cards.allSatisfy { !$0.contains("none yet") })
     }
 }

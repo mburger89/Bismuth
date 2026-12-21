@@ -68,3 +68,16 @@ Bismuth can run MLX models (Apple's own format, from the Hugging Face cache or L
 2. In the built app, load the MLX model and chat.
    - Good: it streams exactly as in step 2 (no "metallib" error).
 3. Delete `build/Bismuth.app` afterwards.
+
+## 11. Pictures
+
+Use `mlx-community/Qwen3.5-4B-MLX-4bit`. Pictures cost about 1,030 tokens each and are read again on every reply, so expect a slower first token than a text chat.
+
+1. Attach a screenshot or photo of a colour or an object and ask what it shows.
+   - Good: the answer describes the picture.
+2. Ask the model to read a picture file in the chat's folder with `read_file`.
+   - Good: the step shows the picture and the answer describes it.
+3. Attach a portrait photo from your phone.
+   - Good: the model sees it upright (ask which way up it is).
+4. Switch the chat to a model that cannot see (a text-only MLX or GGUF model) and send another message.
+   - Good: the model gets the text read from the picture; no error.

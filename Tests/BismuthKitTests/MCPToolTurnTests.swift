@@ -72,6 +72,7 @@ extension ProcessSuites {
 
         @Test func toolsJoinTheRegistryAndFollowSettings() async throws {
             let r = try await rig(replies: [["hi"]])
+            defer { await r.finish() }
             #expect(r.f.app.tools.specs.map(\.name) == ["run_shell", "echo", "add", "picture"])
             let echo = try #require(r.f.app.tools.specs.first { $0.name == "echo" })
             #expect(echo.group == .mcp && echo.isReadOnly && echo.ruleKey == "mcp:fake/echo" && !echo.choosesTarget)
@@ -83,11 +84,11 @@ extension ProcessSuites {
             settings.enabled = false
             r.f.app.mcp.apply(settings, scopes: await r.f.permissions.settings.scopes)
             #expect(r.f.app.tools.specs.map(\.name) == ["run_shell"])
-            await r.finish()
         }
 
         @Test func outsideContentTaints() async throws {
             let r = try await rig(replies: [[callText("echo", ["text": "hello"])], [callText("run_shell")], ["done"]])
+            defer { await r.finish() }
             r.session.send("go")
             #expect(await waitUntil { r.records.count == 2 && r.records[1].status == .awaitingApproval })
             #expect(r.records[0].status == .done && r.records[0].result == "hello")
@@ -96,15 +97,14 @@ extension ProcessSuites {
             #expect(r.shell.calls.isEmpty)
             r.session.deny(r.toolIDs[1])
             #expect(await waitUntil { !r.session.isGenerating })
-            await r.finish()
         }
 
         @Test func ownDataDoesNotTaint() async throws {
             let r = try await rig(outsideContent: false, replies: [[callText("echo", ["text": "hello"])], [callText("run_shell")], ["done"]])
+            defer { await r.finish() }
             await r.f.send("go")
             #expect(r.records.map(\.status) == [.done, .done])
             #expect(r.shell.calls.count == 1)
-            await r.finish()
         }
 
         @Test func historySeedsTaint() async throws {
@@ -129,18 +129,19 @@ extension ProcessSuites {
 
         @Test func bigResultClipped() async throws {
             let r = try await rig(flags: ["--big-result", "echo"], replies: [[callText("echo", ["text": "x"])], ["done"]])
+            defer { await r.finish() }
             await r.f.send("go")
             let budget = toolResultBudgetTokens(contextLength: r.f.app.loadedContextLength)
             let result = try #require(r.records.first?.result)
             #expect(r.records.first?.status == .done)
             #expect(result.count <= budget * 4 + 100)
             #expect(result.contains("characters from the end of the result"))
-            await r.finish()
         }
 
         @Test func imageResultToVisionModel() async throws {
             let r = try await rig(replies: [[callText("picture")], ["I see a pixel."]], canSeeImages: true,
                                   rules: ["mcp:fake/picture": .always, "run_shell": .always])
+            defer { await r.finish() }
             await r.f.send("look")
             let record = try #require(r.records.first)
             #expect(record.status == .done)
@@ -149,39 +150,39 @@ extension ProcessSuites {
             let tool = try #require(r.sent.last?.messages.first { $0.role == "tool" })
             #expect(tool.imagePaths?.count == 1)
             if let path = tool.imagePaths?.first { #expect(FileManager.default.fileExists(atPath: path)) }
-            await r.finish()
         }
 
         @Test func imageResultToTextOnlyModel() async throws {
             let r = try await rig(replies: [[callText("picture")], ["no image."]], canSeeImages: false,
                                   rules: ["mcp:fake/picture": .always])
+            defer { await r.finish() }
             await r.f.send("look")
             let record = try #require(r.records.first)
             #expect(record.snapshotFile == nil)
             #expect(record.result?.contains("[image omitted: the model can't see images]") == true)
             #expect(record.result?.contains("A 1x1 pixel") == true)
             #expect(r.sent.last?.messages.first { $0.role == "tool" }?.imagePaths == nil)
-            await r.finish()
         }
 
         @Test func errorResult() async throws {
             let r = try await rig(flags: ["--error", "echo"], replies: [[callText("echo", ["text": "x"])], ["done"]])
+            defer { await r.finish() }
             await r.f.send("go")
             #expect(r.records.first?.status == .failed)
             #expect(r.records.first?.result?.contains("failed on purpose") == true)
-            await r.finish()
         }
 
         @Test func serverFailureIsNamed() async throws {
             let r = try await rig(flags: ["--crash", "echo"], replies: [[callText("echo", ["text": "x"])], ["done"]])
+            defer { await r.finish() }
             await r.f.send("go")
             #expect(r.records.first?.status == .failed)
             #expect(r.records.first?.result?.hasPrefix("The fake server isn't working: ") == true)
-            await r.finish()
         }
 
         @Test func stoppedServerIsShownAsIs() async throws {
             let r = try await rig(flags: ["--hang", "echo"], replies: [[callText("echo", ["text": "x"])], ["done"]])
+            defer { await r.finish() }
             r.session.send("go")
             #expect(await waitUntil { r.records.first?.status == .running })
             var settings = r.f.app.mcp.currentSettings
@@ -190,11 +191,11 @@ extension ProcessSuites {
             #expect(await waitUntil { !r.session.isGenerating })
             #expect(r.records.first?.status == .failed)
             #expect(r.records.first?.result == "The fake server was turned off.")
-            await r.finish()
         }
 
         @Test func allowAlwaysWritesTheToolRule() async throws {
             let r = try await rig(replies: [[callText("add", ["a": 1, "b": 2])], ["three"]], rules: [:], level: .askFirst)
+            defer { await r.finish() }
             r.session.send("go")
             #expect(await waitUntil { r.records.first?.status == .awaitingApproval })
             r.session.approve(r.toolIDs[0], always: true)
@@ -202,11 +203,11 @@ extension ProcessSuites {
             #expect(r.records.first?.result == "3")
             #expect(await r.f.permissions.settings.rules["mcp:fake/add"] == .always)
             #expect(await r.f.permissions.settings.rules["add"] == nil)
-            await r.finish()
         }
 
         @Test func rebuildingFiveHundredToolsIsCheap() async throws {
             let r = try await rig(replies: [["hi"]])
+            defer { await r.finish() }
             let server = UUID()
             let handles = (0..<500).map {
                 MCPToolHandle(serverID: server, server: "big", descriptor: MCPToolDescriptor(
@@ -225,7 +226,6 @@ extension ProcessSuites {
                 best = min(best, elapsed)
             }
             #expect(best < .milliseconds(50))
-            await r.finish()
         }
     }
 }

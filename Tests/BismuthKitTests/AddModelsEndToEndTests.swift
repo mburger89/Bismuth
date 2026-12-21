@@ -115,7 +115,7 @@ import Testing
             let model = try f.model("Added Model")
             var changed = f.app.modelSettings(for: model)
             changed.contextLength = 16_384
-            f.app.updateSettings(changed, for: model)
+            f.app.updateByHand(changed, for: model)
             await f.app.flushSaves()
 
             let again = f.relaunch()

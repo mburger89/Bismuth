@@ -72,6 +72,8 @@ public struct ShellTool: BismuthTool {
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "HOME": context.home.path,
             "TMPDIR": temp.path + "/",
+            // zsh makes here-document temp files at TMPPREFIX (default /tmp/zsh), not in TMPDIR, and the sandbox blocks /tmp.
+            "TMPPREFIX": temp.path + "/zsh",
             "LANG": "en_US.UTF-8",
             "TERM": "dumb",
             "USER": NSUserName(),

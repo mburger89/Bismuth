@@ -73,7 +73,7 @@ extension WebKitSuites {
         }
 
         @Test func mainThreadGapsWhileBrowsing() async throws {
-            WebKitSuites.prepare()
+            try await WebKitSuites.prepare()
             let server = try await LocalPageServer()
             defer { server.stop() }
             let ticker = GapTicker()
@@ -107,7 +107,7 @@ extension WebKitSuites {
             _ = try await ticker.phase("tool web_open hello.html (creates the browser)") {
                 try await run(tools, "web_open", ["url": .string(server.url("/hello.html").absoluteString)], context)
             }
-            await ticker.phase("harness run loop (excluded)") { WebKitSuites.runApplicationBriefly(); try? await Task.sleep(for: .milliseconds(50)) }
+            await ticker.phase("harness run loop (excluded)") { try? await Task.sleep(for: .milliseconds(250)) }
             _ = try await ticker.phase("tool web_open /never-quiet (3 s timeout)") {
                 try await run(tools, "web_open", ["url": .string(server.url("/never-quiet").absoluteString)], context)
             }
@@ -127,7 +127,7 @@ extension WebKitSuites {
             let pieceID = UUID()
             let browser = HiddenBrowser(dataStoreID: pieceID, readiness: WebKitSuites.fastReadiness)
             _ = await ticker.phase("piece browser.load hello.html (creates the browser, WebKit warm)") { await browser.load(server.url("/hello.html")) }
-            await ticker.phase("harness run loop (excluded)") { WebKitSuites.runApplicationBriefly(); try? await Task.sleep(for: .milliseconds(50)) }
+            await ticker.phase("harness run loop (excluded)") { try? await Task.sleep(for: .milliseconds(250)) }
             _ = await ticker.phase("piece browser.load long.html") { await browser.load(server.url("/long.html")) }
             let content = try await ticker.phase("piece PageScripts.readPage (script + result conversion)") { try await PageScripts.readPage(on: browser) }
             let parts = await ticker.phase("piece PageText.parts (detached)") {

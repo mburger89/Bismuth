@@ -73,7 +73,7 @@ public enum Recall {
         }
         let record = found.record
         let arguments = (try? String(data: JSONEncoder().encode(record.call.arguments), encoding: .utf8)) ?? "{}"
-        let text = "\(header(step: number, record: record))\nCall: \(record.call.name) \(arguments)\nResult:\n\(ChatLog.toolContent(record))"
+        let text = "\(header(step: number, record: record))\nCall: \(record.call.name) \(arguments)\nResult:\n\(ContextMarks.withoutNote(ChatLog.toolContent(record)))"
         guard text.count > limit else { return (text, false) }
         return (String(text.prefix(max(0, limit - cutNotice.count - 1))) + "\n" + cutNotice, false)
     }
@@ -117,7 +117,7 @@ public enum Recall {
                 let arguments = (try? String(data: JSONEncoder().encode(record.call.arguments), encoding: .utf8)) ?? "{}"
                 let call = "\(record.call.name) \(arguments)\n"
                 resultStart = call.utf8.count
-                text = call + ChatLog.toolContent(record)
+                text = call + ContextMarks.withoutNote(ChatLog.toolContent(record))
                 if record.call.name.hasPrefix("web_") { webURL = record.url ?? "" }
             case .compaction(_, let record):
                 summaries += 1

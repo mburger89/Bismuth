@@ -15,15 +15,30 @@ public struct ThinkingSplitter: Sendable {
     private var trimLeading = false
     /// True once any think tag has been seen in this reply; only before that is an orphan `</think>` special.
     private var sawTag: Bool
+    /// A reply that starts inside thinking may still open with its own `<think>`: that tag is dropped, not shown or nested.
+    private var dropsOpenTag: Bool
 
     public init(startsInThinking: Bool = false) {
         inThinking = startsInThinking
         sawTag = startsInThinking
+        dropsOpenTag = startsInThinking
     }
 
     public mutating func feed(_ piece: String) -> [Output] {
         var text = pending + piece
         pending = ""
+        if dropsOpenTag {
+            let body = text.drop(while: { $0.isWhitespace })
+            if body.hasPrefix(Self.openTag) {
+                text = String(body.dropFirst(Self.openTag.count).drop(while: { $0.isWhitespace }))
+                dropsOpenTag = false
+            } else if !body.isEmpty, Self.openTag.hasPrefix(body) {
+                pending = text   // maybe the start of the tag: wait for the rest
+                return []
+            } else if !body.isEmpty {
+                dropsOpenTag = false
+            }
+        }
         var out: [Output] = []
         var plain = ""
         while !text.isEmpty {
@@ -61,6 +76,7 @@ public struct ThinkingSplitter: Sendable {
 
     public mutating func flush() -> [Output] {
         var out: [Output] = []
+        dropsOpenTag = false
         var plain = pending
         pending = ""
         emit(&plain, into: &out)

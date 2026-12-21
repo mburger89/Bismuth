@@ -15,6 +15,8 @@ struct ChatBlockView: Component, @MainActor Equatable {
     /// Approve (always or once) and deny, for a tool block that waits for the user; nil where the host cannot.
     var onApprove: ((String, Bool) -> Void)?
     var onDeny: ((String) -> Void)?
+    /// Hides or shows a tool block's picture; nil where the host cannot.
+    var onPictureHidden: ((String, Bool) -> Void)?
     /// The block's collapse before the user toggled it. The `collapsed` binding falls back to it, and it moves without
     /// the block changing (a thinking row collapses once text follows), so `==` compares it.
     var defaultCollapsed: Bool?
@@ -22,14 +24,17 @@ struct ChatBlockView: Component, @MainActor Equatable {
     var steps = 0
     /// A user message that was sent into a running reply (`ChatLog.steeredUserIDs`); it gets a caption.
     var steered = false
+    /// A tool block marked running that is only waiting for an earlier call of its reply.
+    var waiting = false
 
     /// Equal while every stored input that shapes the output is: the block by value, the class input by identity, the
     /// default collapse, and which bindings and closures are present. A binding's value is not compared: the body
     /// reads it through `@Observable` (`ChatUIState.overrides`), which re-evaluates the row whatever `==` says.
     static func == (l: ChatBlockView, r: ChatBlockView) -> Bool {
-        l.block == r.block && l.steps == r.steps && l.steered == r.steered && l.ui === r.ui && l.defaultCollapsed == r.defaultCollapsed
+        l.block == r.block && l.steps == r.steps && l.steered == r.steered && l.waiting == r.waiting && l.ui === r.ui && l.defaultCollapsed == r.defaultCollapsed
             && (l.collapsed == nil) == (r.collapsed == nil) && (l.onEdit == nil) == (r.onEdit == nil)
             && (l.onApprove == nil) == (r.onApprove == nil) && (l.onDeny == nil) == (r.onDeny == nil)
+            && (l.onPictureHidden == nil) == (r.onPictureHidden == nil)
     }
 
     var content: some ElementGroup {
@@ -40,7 +45,8 @@ struct ChatBlockView: Component, @MainActor Equatable {
             case .thinking(let id, let text): ThinkingRow(id: id, text: text, collapsed: collapsed, defaultCollapsed: defaultCollapsed).equatable()
             case .notice(_, let kind, let text): NoticeRow(id: block.id, kind: kind, text: text).equatable()
             case .tool(let id, let record):
-                ToolBlockView(id: id, record: record, ui: ui, onApprove: onApprove, onDeny: onDeny).equatable()
+                ToolBlockView(id: id, record: record, ui: ui, onApprove: onApprove, onDeny: onDeny,
+                              onPictureHidden: onPictureHidden, waiting: waiting).equatable()
             case .compaction(let id, let record): CompactionDivider(id: id, record: record, steps: steps, ui: ui).equatable()
             }
         }
@@ -98,9 +104,16 @@ struct UserBubble: Component, @MainActor Equatable {
                         .accessibilityIdentifier("edit-save-\(blockID)")
                     }
                 } else {
-                    if !images.isEmpty {
+                    // Pictures sit side by side; each video is a strip as wide as the row allows, so they stack.
+                    let pictures = images.filter { $0.clip == nil }
+                    if !pictures.isEmpty {
                         HStack(alignment: .top, spacing: Pixels(8)) {
-                            ForEach(images) { image in ImageThumbnail(attachment: image, ui: ui) }
+                            ForEach(pictures) { image in ImageThumbnail(attachment: image, ui: ui) }
+                        }
+                    }
+                    ForEach(images.filter { $0.clip != nil }) { image in
+                        if let clip = image.clip {
+                            VideoAttachmentView(attachment: image, clip: clip, ui: ui).equatable()
                         }
                     }
                     if !text.isEmpty { Text(text).font(size: 13) }

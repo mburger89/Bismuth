@@ -154,25 +154,28 @@ private func isUser(_ block: ChatBlock, _ text: String) -> Bool {
     }
 
     @Test func fellBehindResnapshots() async throws {
-        // The whole reply (and so the snapshot) fits the 4 KiB bound; its stream of small events does not.
-        let pieces = (0..<500).map { "w\($0 % 10) " }
-        try await withServer(script: ["tokens": pieces, "delayMs": 1], maxBuffered: 4096) { f, server, path in
+        // Each reply (and so the snapshot of the last turn) fits the 4 KiB bound; a dozen of them, sent to a client that
+        // never reads, do not. The count of events does not matter: the app may send a reply's pieces as one event.
+        let pieces = (0..<400).map { "w\($0 % 10) " }
+        try await withServer(script: ["tokens": pieces, "delayMs": 0], maxBuffered: 4096) { f, server, path in
             let session = try #require(f.app.current)
             let fd = try silentClient(path: path)
             defer { Darwin.close(fd) }
             #expect(await waitUntil { server.attachedCount == 1 })
-            session.send("long")
+            for turn in 1...16 where server.attachedCount == 1 {
+                session.send("long \(turn)")
+                #expect(await waitUntil { !session.isGenerating })
+            }
             #expect(await waitUntil { server.attachedCount == 0 })
-            #expect(await waitUntil { !session.isGenerating })
-            // The server answers a new connection, whose attach carries the whole current state.
+            // The server answers a new connection, whose attach carries the current state.
             let client = try TestClient(path: path)
             let hello = await client.hello()
-            let attach = await client.request(.attach(lastBlocks: 20))
+            let attach = await client.request(.attach(lastBlocks: 2))
             guard case .snapshot(let snapshot)? = attach else {
                 Issue.record("no snapshot: \(String(describing: hello)) \(String(describing: attach)) closed=\(client.isClosed)")
                 return
             }
-            #expect(snapshot.blocks.map(\.block) == session.log.blocks.map(StoredBlock.init))
+            #expect(snapshot.blocks.map(\.block) == session.log.blocks.suffix(2).map(StoredBlock.init))
             #expect(snapshot.blocks.count == 2)
         }
     }
@@ -199,10 +202,40 @@ private func isUser(_ block: ChatBlock, _ text: String) -> Bool {
             #expect(!session.log.blocks.contains { isUser($0, "again") })
             let notImage = folder.appendingPathComponent("a.txt").path
             if case .refused(let line)? = await client.request(.send(text: "x", imagePaths: [notImage])) {
-                #expect(line == "Couldn't attach \(notImage): not an image file")
+                #expect(line == "Couldn't attach \(notImage): not an image or video file")
             } else {
                 Issue.record("expected a refusal")
             }
+        }
+    }
+
+    @Test func attachVideoByPath() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bismuth-vid-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("clip.mp4")
+        try await LiveVideoTests.writeClip([(220, 30, 30), (30, 200, 40)], seconds: 2, width: 160, height: 90, to: file)
+        let sound = folder.appendingPathComponent("silent.mov")
+        try Data(repeating: 0, count: 80).write(to: sound)
+        try await withServer { f, _, path in
+            let session = try #require(f.app.current)
+            let client = try await attached(path)
+            // Only the path crosses the wire; the app reads the file itself.
+            #expect(await client.request(.send(text: "watch", imagePaths: [file.path])) == .ok)
+            let videos = session.log.blocks.compactMap { block -> ImageAttachment? in
+                if case .user(_, _, let images) = block { images.first } else { nil }
+            }
+            #expect(videos.count == 1 && videos[0].name == "clip.mp4")
+            let clip = try #require(videos[0].clip)
+            #expect(clip.sourcePath == file.resolvingSymlinksInPath().path && !clip.moments.isEmpty)
+            #expect(FileManager.default.fileExists(atPath: file.path))
+            #expect(await waitUntil { !session.isGenerating })
+            // A file with a video name and no picture is refused with the video message, and nothing is kept.
+            let reply = await client.request(.send(text: "again", imagePaths: [sound.path]))
+            guard case .refused(let line)? = reply else { Issue.record("expected a refusal"); return }
+            #expect(line == "Couldn't attach \(sound.path): \(VideoError.unreadable.userMessage)")
+            let kept = (try? FileManager.default.contentsOfDirectory(atPath: f.app.attachmentStore.root.appendingPathComponent(session.id.uuidString).path)) ?? []
+            #expect(kept.filter { $0.hasPrefix("frame-") }.count == clip.frameFiles.count)
         }
     }
 

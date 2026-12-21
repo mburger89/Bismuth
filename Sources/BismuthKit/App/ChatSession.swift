@@ -27,6 +27,11 @@ public final class ChatSession: ChatHost {
     @ObservationIgnored var currentOffer: ToolOffer?
     /// The names of the tools the latest step sent to the engine.
     @ObservationIgnored var sentToolNames: Set<String> = []
+    /// The tools of the latest step's request (what a read of the next turn's prompt sends).
+    @ObservationIgnored var lastSentTools: [ToolSpec] = []
+    /// How the last run ended (nil before any run), and the tokens the last generate wrote.
+    @ObservationIgnored var lastOutcome: ReplyOutcome?
+    @ObservationIgnored var lastGeneratedTokens = 0
     /// Servers a `find_tools` call has started listing and that haven't finished.
     @ObservationIgnored var findRefreshing: Set<UUID> = []
     @ObservationIgnored private var factsRevision = -1
@@ -116,6 +121,8 @@ public final class ChatSession: ChatHost {
     @ObservationIgnored var beforeApproval: (@MainActor () -> Void)?
     /// Test hook: runs after the step is marked streaming and before the generate is asked for.
     @ObservationIgnored var beforeGenerate: (@MainActor () -> Void)?
+    /// Test hook: runs with what the engine reported when a generate ends (nil when it failed).
+    @ObservationIgnored var afterGenerate: (@MainActor (GenerateResult?) -> Void)?
     /// An id no other chat of the app has used for a queued message (nil without an app: the queue numbers its own).
     private func nextQueueID() -> String? { app?.nextQueueID() }
     /// This run's place in the engine turn line, and whether it has the turn now.
@@ -147,6 +154,15 @@ public final class ChatSession: ChatHost {
     public internal(set) var compactionProgress: Double?
     /// How full the model's window was at the last generate, in whole percent; nil until one reports it and after a compaction.
     public internal(set) var contextPercent: Int?
+    /// The prompt tokens the last chat generate reported (when above 0), for the task card's context line. Cleared with
+    /// `contextPercent`.
+    @ObservationIgnored var contextUsed: Int?
+    /// How full the window is against the compaction point (not the status meter's figure): what the marks measure.
+    var contextMarkPercent: Int? {
+        contextUsed.flatMap { PromptEstimate.usedPercent(promptTokens: $0, contextLength: app?.imageContextLength ?? 0) }
+    }
+    /// Which context marks have told the model how full its window is; reset with `contextPercent`.
+    @ObservationIgnored var contextMarks = ContextMarks()
     /// The last finished reply's decode speed in tokens per second; nil before the first reply of this session.
     public internal(set) var replySpeed: Int?
     /// The running reply's speed so far, over its generates.
@@ -166,6 +182,10 @@ public final class ChatSession: ChatHost {
     @ObservationIgnored var rawCompactionProgress = 0.0
     /// What the engine reported for the last finished generate, and how many messages that prompt held.
     @ObservationIgnored var promptBaseline: (baseline: PromptBaseline, messageCount: Int)?
+    /// How the last request's pictures were resolved and priced, so the compaction planner prices pictures as that send did.
+    @ObservationIgnored var lastImageContext: ImageSendContext?
+    /// How many times a whole send context was planned (tests count them).
+    @ObservationIgnored private(set) var imageContextPasses = 0
     /// A `/compact` typed during a run: it runs before the next generate, or right after the run.
     @ObservationIgnored var queuedCompaction: QueuedCompaction?
     /// Generates started in this session, and the generate each compaction came before (for the context hint).
@@ -188,6 +208,9 @@ public final class ChatSession: ChatHost {
     /// The settings of the model this run uses (those of the kept entry too), nil with no model.
     func resolvedSettings(_ app: AppModel) -> ModelSettings? { resolvedModel(app).map(app.modelSettings(for:)) }
 
+    /// Whether this chat's new tool pictures start hidden. Nil until the chat's first run takes the setting (it never changes after).
+    var toolPicturesStartHidden: Bool?
+
     init(app: AppModel) {
         id = UUID()
         createdAt = Date()
@@ -195,6 +218,7 @@ public final class ChatSession: ChatHost {
         self.app = app
         ui.snapshots.configure(store: app.snapshotStore, chatID: id)
         ui.images.configure(store: app.attachmentStore, chatID: id)
+        configureClips(app)
         configureAnswerImages(app)
     }
 
@@ -207,11 +231,24 @@ public final class ChatSession: ChatHost {
         lastReplyModelID = record.modelID
         permissionLevel = record.permissionLevel
         cardState = record.taskCard ?? TaskCardState()
+        toolPicturesStartHidden = record.hidesToolPictures ?? false
         self.app = app
         refreshCardFacts()
         ui.snapshots.configure(store: app.snapshotStore, chatID: id)
         ui.images.configure(store: app.attachmentStore, chatID: id)
+        configureClips(app)
         configureAnswerImages(app)
+    }
+
+    /// Tells the transcript's video strips where the frames live and how to ask which of them the next send carries.
+    private func configureClips(_ app: AppModel) {
+        ui.clips.configure(store: app.attachmentStore, chatID: id)
+        ui.clips.resolver = { [weak self] key in
+            switch key {
+            case .attachment(let id): self?.shownMoments(attachmentID: id)
+            case .call(let id): self?.shownMoments(callID: id)
+            }
+        }
     }
 
     private func configureAnswerImages(_ app: AppModel) {
@@ -269,7 +306,7 @@ public final class ChatSession: ChatHost {
     public func send(_ text: String, images: [ImageAttachment], by holder: SessionHolder) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isGenerating, !trimmed.isEmpty || !images.isEmpty else { return nil }
-        if !imagesFit(images) { return Self.imagesTooBig }
+        if !imagesFit(images) { return Self.imagesTooBig(for: images) }
         startedBy = holder
         log.appendUser(trimmed, images: images)
         app?.persist(self)
@@ -281,7 +318,10 @@ public final class ChatSession: ChatHost {
     private func imagesFit(_ images: [ImageAttachment]) -> Bool {
         guard !images.isEmpty, let app else { return true }
         let length = app.imageContextLength
-        return length <= 0 || ImagePolicy.fits(images: images, contextLength: length, canSee: app.loadedCanSeeImages)
+        // Before a model is loaded the load result isn't known; the model's own files say whether it can see.
+        return length <= 0 || ImagePolicy.fits(images: images, contextLength: length, canSee: app.currentModelCanSee ?? app.loadedCanSeeImages,
+                                               minimum: app.loadedImageMinTokens, tokenPixels: app.loadedImageTokenPixels,
+                                               maximum: app.loadedImageMaxTokens, mergesVideoFrames: app.loadedMergesVideoFrames)
     }
 
     // MARK: - Queue
@@ -430,7 +470,7 @@ public final class ChatSession: ChatHost {
         let tooMany = images.count > ComposerModel.imagesPerMessage
         if tooMany || !imagesFit(images) {
             queue.restoreToFront(batch)
-            return tooMany ? ImageIntakeError.tooMany.userMessage : Self.imagesTooBig
+            return tooMany ? ImageIntakeError.tooMany.userMessage : Self.imagesTooBig(for: images)
         }
         startedBy = holder
         log.appendUser(text, images: images)
@@ -462,6 +502,12 @@ public final class ChatSession: ChatHost {
     public func imageNotice() -> String? { app?.imageNotice() }
 
     static let imagesTooBig = "These images don't fit in this model's context. Remove some, or use a model with a longer context."
+    static let imagesOrVideosTooBig = "These images or videos don't fit in this model's context. Remove some, or use a model with a longer context."
+
+    /// The refusal line: it names videos only when the message has one.
+    static func imagesTooBig(for images: [ImageAttachment]) -> String {
+        images.contains { $0.clip != nil } ? imagesOrVideosTooBig : imagesTooBig
+    }
 
     public func stop() { stop(origin: .user) }
 
@@ -498,11 +544,34 @@ public final class ChatSession: ChatHost {
     public func rerunLast(by holder: SessionHolder) {
         guard !isGenerating, let last = lastUserBlockID else { return }
         startedBy = holder
+        let removed = blocks(after: last)
         log.truncate(after: last)
+        releaseFiles(of: removed)
         promptBaseline = nil
         rollBackCard()
         app?.persist(self)
         startReply()
+    }
+
+    /// The blocks after `blockID`: what a retry or an edit takes out of the chat.
+    private func blocks(after blockID: String) -> [ChatBlock] {
+        guard let i = log.blocks.firstIndex(where: { $0.id == blockID }) else { return [] }
+        return Array(log.blocks[(i + 1)...])
+    }
+
+    /// Deletes the files of blocks a retry or an edit removed: tool frames, tool pictures, attachments and their scaled copies.
+    /// Never a file that a block still in the chat, a queued message or the composer uses. Nothing brings a removed block back
+    /// (the queue's "pull back" takes queued messages, which are not in the log), so nothing here is kept for an undo.
+    private func releaseFiles(of removed: [ChatBlock]) {
+        guard let app, !removed.isEmpty else { return }
+        let inUse = queue.items.flatMap(\.images) + ui.composer.attachments
+        let released = ChatFiles.released(removed: removed, remaining: log.blocks, inUse: inUse)
+        guard !released.isEmpty else { return }
+        let attachments = app.attachmentStore, snapshots = app.snapshotStore, chat = id
+        Task.detached {
+            attachments.delete(files: released.attachments, chatID: chat)
+            snapshots.delete(files: released.snapshots, chatID: chat)
+        }
     }
 
     public func edit(_ userBlockID: String, newText: String) { edit(userBlockID, newText: newText, by: .window) }
@@ -512,7 +581,9 @@ public final class ChatSession: ChatHost {
         guard !isGenerating, !trimmed.isEmpty else { return }
         startedBy = holder
         log.replaceUserText(userBlockID, with: trimmed)
+        let removed = blocks(after: userBlockID)
         log.truncate(after: userBlockID)
+        releaseFiles(of: removed)
         promptBaseline = nil
         rollBackCard()
         app?.persist(self)
@@ -634,37 +705,120 @@ public final class ChatSession: ChatHost {
         log.appendNotice(.info, "This model's chat format isn't recognised; using a generic one.")
     }
 
+    /// How this chat's pictures are sent and priced now: the files they go as, and what each costs. Empty for a model that cannot see.
+    func imageSendContext(canSee: Bool, length: Int, costs: ImageCosts) async -> ImageSendContext {
+        imageContextPasses += 1
+        let (paths, lookPaths, lookSizes, estimates): ([UUID: String], [String: String], [String: (width: Int, height: Int)], [String: Int]) = canSee
+            ? await Self.resolveImages(blocks: log.blocks, length: length, chatID: id, costs: costs, covered: log.coveredByNewestCompaction(),
+                                       attachments: app?.attachmentStore, snapshots: app?.snapshotStore)
+            : ([:], [:], [:], [:])
+        let resolvedPaths = paths
+        let resolvedLooks = lookPaths
+        let resolvedSizes = lookSizes
+        // A chat that never held a video skips the pass over its blocks.
+        let videos: ResolvedVideos = canSee && log.mayHaveVideo
+            ? await Self.resolveVideos(blocks: log.blocks, length: length, chatID: id, costs: costs, covered: log.coveredByNewestCompaction(),
+                                       attachments: app?.attachmentStore)
+            : ResolvedVideos()
+        let resolvedClips = videos.moments
+        let resolvedToolClips = videos.toolMoments
+        var pricing = costs
+        pricing.estimated = estimates.merging(videos.estimates) { $1 }
+        return ImageSendContext(canSee: canSee, contextLength: length, path: { resolvedPaths[$0.id] },
+                                lookPath: { resolvedLooks[$0] }, lookSize: { resolvedSizes[$0] }, costs: pricing,
+                                clipMoments: { resolvedClips[$0] }, toolClipMoments: { resolvedToolClips[$0] })
+    }
+
+    /// The moments of a video the next send carries: the frame files that really go (scaled copies where there are any), each
+    /// moment with its time and one or two paths, in time order. Empty when the video does not go as frames (an older one that
+    /// no longer fits, frames gone, a model that cannot see). `callID` names a `watch_video` step's call; `attachmentID` a
+    /// video sent with a message. Judged on the last send's context; before any send it is worked out as a send would.
+    func sentMoments(attachmentID: UUID? = nil, callID: String? = nil) async -> [WireMoment] {
+        guard let app, app.loadedCanSeeImages else { return [] }
+        var context = lastImageContext
+        if context == nil {
+            context = await imageSendContext(canSee: true, length: app.imageContextLength, costs: app.currentImageCosts)
+        }
+        guard let context else { return [] }
+        return momentsSent(in: context, attachmentID: attachmentID, callID: callID)
+    }
+
+    /// What a strip shows: the moments the last send carried, as `sentMoments` finds them, without planning anything. Nil before the
+    /// first send of this open chat: opening a chat makes no scaled copies, and the strips show the stored frames until a send decides.
+    func shownMoments(attachmentID: UUID? = nil, callID: String? = nil) -> [WireMoment]? {
+        guard let app, app.loadedCanSeeImages else { return [] }
+        guard let context = lastImageContext else { return nil }
+        return momentsSent(in: context, attachmentID: attachmentID, callID: callID)
+    }
+
+    /// The one place that finds a video's moments in a send context: the messages that still fit, then the video in one of them.
+    private func momentsSent(in context: ImageSendContext, attachmentID: UUID?, callID: String?) -> [WireMoment] {
+        let sent = ImagePolicy.imageMessageIndices(in: log.blocks, available: { ImagePolicy.isSendable($0, context) },
+                                                   contextLength: context.contextLength, cost: { ImagePolicy.blockCost($0, context) })
+        for index in sent {
+            switch log.blocks[index] {
+            case .user(_, _, let images):
+                if let attachmentID, images.contains(where: { $0.id == attachmentID }) { return context.clipMoments(attachmentID) ?? [] }
+            case .tool(_, let record):
+                if let callID, record.call.id == callID { return context.toolClipMoments(callID) ?? [] }
+            default: break
+            }
+        }
+        return []
+    }
+
+    /// What the compaction planner prices a block's pictures at: as the last send did, or, when none was made for this model
+    /// (a manual `/compact` in an idle chat, after a load or a model change), as a send now would. Nil for a model that cannot see.
+    func plannerPictureCost(app: AppModel) async -> (@Sendable (ChatBlock) -> Int)? {
+        let length = app.imageContextLength
+        let costs = app.currentImageCosts
+        guard app.loadedCanSeeImages else { lastImageContext = nil; return nil }
+        var context = lastImageContext
+        if context == nil || context?.contextLength != length || context?.costs.minimum != costs.minimum
+            || context?.costs.tokenPixels != costs.tokenPixels || context?.costs.maximum != costs.maximum {
+            context = await imageSendContext(canSee: true, length: length, costs: costs)
+            lastImageContext = context
+        }
+        guard let context else { return nil }
+        return { ImagePolicy.blockCost($0, context) }
+    }
+
     /// What `chat.generate` is sent: the system prompt first (when set), then the whole history, with this model's sampling.
     /// Images of a model that can see go as scaled copies, made here off the main actor before the messages are built.
-    func generateParams(requestID: String, tools: [ToolSpec] = []) async -> GenerateParams {
+    /// `readOnly` builds the same request without the bookkeeping a send does (the thumbnails' delivery badges, the clip
+    /// strips, the last send's picture plan): a read of the next prompt must leave the chat as it was.
+    func generateParams(requestID: String, tools: [ToolSpec] = [], readOnly: Bool = false) async -> GenerateParams {
         if let delay = paramsDelay { try? await Task.sleep(for: delay) }
         let s = app.flatMap { resolvedSettings($0) } ?? ModelSettings.defaults(for: nil)
         let length = app?.imageContextLength ?? 0
         let canSee = app?.loadedCanSeeImages ?? false
-        let (paths, lookPaths): ([UUID: String], [String: String]) = canSee
-            ? await Self.resolveImages(blocks: log.blocks, length: length, chatID: id,
-                                       attachments: app?.attachmentStore, snapshots: app?.snapshotStore)
-            : ([:], [:])
-        let resolvedPaths = paths
-        let resolvedLooks = lookPaths
-        let context = ImageSendContext(canSee: canSee, contextLength: length, path: { resolvedPaths[$0.id] },
-                                       lookPath: { resolvedLooks[$0] })
-        // The badges on the thumbnails say what this send carries.
-        log.recordImageDelivery(canSee: canSee, contextLength: length, available: { ImagePolicy.isSendable($0, context) })
+        let context = await imageSendContext(canSee: canSee, length: length, costs: app?.currentImageCosts ?? ImageCosts())
+        if !readOnly {
+            lastImageContext = canSee ? context : nil
+            ui.clips.refresh()
+            // The badges on the thumbnails say what this send carries.
+            log.recordImageDelivery(canSee: canSee, contextLength: length, available: { ImagePolicy.isSendable($0, context) },
+                                    clipSent: { context.clipMoments($0.id)?.isEmpty == false },
+                                    cost: { ImagePolicy.blockCost($0, context) })
+        }
         let contextLength = length
+        // The families that keep the current turn's reasoning (Qwen3.8, Qwen4), when the model's template has the switch.
+        let preserve = app.flatMap { app in resolvedModel(app).map { app.family(for: $0)?.preservesThinking == true
+            && ModelFamily.templateHasPreserveThinking($0.info?.chatTemplate) } } == true
         return GenerateParams(requestID: requestID,
                               messages: log.wireMessages(systemPrompt: effectiveSystemPrompt(s.systemPrompt), images: context,
                                                          pinned: pinnedText(contextLength: contextLength)),
                               sampling: s.sampling, thinking: s.thinking,
                               tools: tools.isEmpty ? nil : tools, toolGrammar: tools.isEmpty ? nil : true,
                               taskCard: liveCardText(contextLength: contextLength),
-                              grammarToolNames: lookupGrammarNames(tools))
+                              grammarToolNames: lookupGrammarNames(tools), preserveThinking: preserve ? true : nil)
     }
 
     /// The live card as the next step sends it.
     func liveCardText(contextLength: Int) -> String? {
-        TaskCardRenderer.renderLive(cardState.current, contextLength: contextLength, toolCallsThisRun: toolCallsThisRun,
-                                    recent: chatFacts, toolsInUse: liveToolsInUse)
+        TaskCardRenderer.renderLive(cardState.current, contextLength: contextLength,
+                                    recent: chatFacts, toolsInUse: liveToolsInUse,
+                                    contextUsed: contextUsed)
     }
 
     /// In lookup mode, the MCP tools used or looked up in the part of the chat that is still shown in full.
@@ -695,50 +849,178 @@ public final class ChatSession: ChatHost {
         return count
     }
 
-    /// Finds the file each image of the two newest sendable messages goes as, off the main actor: a scaled copy, or the
-    /// original when it fits. Nothing resolves for an image whose files are gone. Returns user-image paths by ID and
-    /// look-image paths by snapshot file name.
-    private nonisolated static func resolveImages(blocks: [ChatBlock], length: Int, chatID: UUID,
+    /// Finds the file each image of the newest sendable messages goes as, off the main actor: a scaled copy, or the original
+    /// when it fits. Newest first, a message stays while the pictures together cost at most half the context
+    /// (``ImagePolicy/admits(cost:used:contextLength:isNewest:)``, at the measured or estimated cost); the newest always stays.
+    /// Nothing resolves for an image whose files are gone. Returns user-image paths by ID, look-image paths by snapshot file
+    /// name, and the look images' pixel sizes.
+    nonisolated static func resolveImages(blocks: [ChatBlock], length: Int, chatID: UUID, costs: ImageCosts,
+                                                  covered: Set<String> = [],
                                                   attachments: AttachmentStore?, snapshots: SnapshotStore?) async
-        -> ([UUID: String], [String: String]) {
+        -> ([UUID: String], [String: String], [String: (width: Int, height: Int)], [String: Int]) {
         let fm = FileManager.default
         var paths: [UUID: String] = [:]
         var lookPaths: [String: String] = [:]
-        // Newest first, until two messages have an image that can be sent: a message whose files are gone takes no slot.
+        var lookSizes: [String: (width: Int, height: Int)] = [:]
+        var estimates: [String: Int] = [:]
+        var used = 0
         var taken = 0
-        for block in blocks.reversed() where taken < ImagePolicy.imageMessageCount {
+        for block in blocks.reversed() where !covered.contains(block.id) {
             switch block {
             case .user(_, _, let images) where !images.isEmpty:
                 guard let attachments else { continue }
-                var any = false
-                for image in images {
+                var found: [UUID: String] = [:]
+                var foundEstimates: [String: Int] = [:]
+                var cost = 0
+                for image in images where image.clip == nil {   // a video's frames resolve in `resolveClips`
                     let original = attachments.url(chatID: chatID, file: image.file)
-                    let side = ImagePolicy.sendLongestSide(image, contextLength: length)
+                    let side = ImagePolicy.sendLongestSide(image, contextLength: length, minimum: costs.minimum, tokenPixels: costs.tokenPixels)
                     let copy = try? await ImageScaling.modelCopy(of: original, longestSide: side)
                     // The copy, or the original when it fits; nothing when both are gone.
-                    if let found = [copy, original].compactMap({ $0 }).first(where: { fm.fileExists(atPath: $0.path) }) {
-                        paths[image.id] = found.path
-                        any = true
+                    if let path = [copy, original].compactMap({ $0 }).first(where: { fm.fileExists(atPath: $0.path) })?.path {
+                        found[image.id] = path
+                        let estimate = ImagePolicy.estimatedTokens(image, longestSide: side, tokenPixels: costs.tokenPixels, maximum: costs.maximum)
+                        foundEstimates[path] = estimate
+                        cost += costs.tokens(path: path, estimate: estimate)
                     }
                 }
-                if any { taken += 1 }
+                guard !found.isEmpty, ImagePolicy.admits(cost: cost, used: used, contextLength: length, isNewest: taken == 0) else { continue }
+                paths.merge(found) { $1 }
+                estimates.merge(foundEstimates) { $1 }
+                used += cost
+                taken += 1
             case .tool(_, let record) where record.hasModelImage:
                 guard let snapshots, let file = record.snapshotFile else { continue }
                 let original = snapshots.url(chatID: chatID, file: file)
                 guard fm.fileExists(atPath: original.path) else { continue }
                 var path = original.path
+                var estimate = ImagePolicy.toolPictureEstimate
+                var size: (width: Int, height: Int)?
                 if let (w, h) = ImageScaling.displayedPixelSize(of: original) {
+                    size = (w, h)
                     let probe = ImageAttachment(name: "", file: file, pixelWidth: w, pixelHeight: h, byteCount: 0)
-                    let side = ImagePolicy.sendLongestSide(probe, contextLength: length)
+                    let side = ImagePolicy.sendLongestSide(probe, contextLength: length, minimum: costs.minimum, tokenPixels: costs.tokenPixels)
+                    estimate = ImagePolicy.estimatedTokens(probe, longestSide: side, tokenPixels: costs.tokenPixels, maximum: costs.maximum)
                     if let copy = try? await ImageScaling.modelCopy(of: original, longestSide: side),
                        fm.fileExists(atPath: copy.path) { path = copy.path }
                 }
+                let cost = costs.tokens(path: path, estimate: estimate)
+                guard ImagePolicy.admits(cost: cost, used: used, contextLength: length, isNewest: taken == 0) else { continue }
                 lookPaths[file] = path
+                estimates[path] = estimate
+                if let size { lookSizes[file] = size }
+                used += cost
                 taken += 1
             default: break
             }
         }
-        return (paths, lookPaths)
+        return (paths, lookPaths, lookSizes, estimates)
+    }
+
+    /// Finds the frames each video of the newest sendable messages goes as, off the main actor: the moments `ClipPolicy.plan`
+    /// picks, each frame as a scaled copy (or the original when it fits). A moment whose frame files are all gone is left
+    /// out; a clip with none left is not in the result. Newest first, a message stays while its videos together cost at most
+    /// half the context; the newest always stays. Returns the moments by attachment ID and the frame estimates by first path.
+    nonisolated static func resolveClips(blocks: [ChatBlock], length: Int, chatID: UUID, costs: ImageCosts,
+                                         covered: Set<String> = [], attachments: AttachmentStore?) async
+        -> ([UUID: [WireMoment]], [String: Int]) {
+        let found = await resolveVideos(blocks: blocks, length: length, chatID: chatID, costs: costs, covered: covered,
+                                        attachments: attachments)
+        return (found.moments, found.estimates)
+    }
+
+    /// What `resolveVideos` found: the moments of attachment videos by attachment ID, those of `watch_video` results by the ID of
+    /// their call, and the frame estimates by first path.
+    struct ResolvedVideos {
+        var moments: [UUID: [WireMoment]] = [:]
+        var toolMoments: [String: [WireMoment]] = [:]
+        var estimates: [String: Int] = [:]
+    }
+
+    /// Like `resolveClips`, and also the frames of `watch_video` results (planned by `ClipPolicy.toolPlan`). Videos of messages
+    /// and of tool results share one half-context budget, newest first.
+    nonisolated static func resolveVideos(blocks: [ChatBlock], length: Int, chatID: UUID, costs: ImageCosts,
+                                          covered: Set<String> = [], attachments: AttachmentStore?) async -> ResolvedVideos {
+        guard let attachments else { return ResolvedVideos() }
+        let fm = FileManager.default
+        var result = ResolvedVideos()
+        var used = 0
+        var taken = 0
+        /// The moments of `clip` that plan keeps, as scaled copies or originals; those with no file left are dropped.
+        func resolve(_ clip: VideoClip, plan: (moments: [Int], longestSide: Int), frame: Int) async
+            -> (moments: [WireMoment], estimates: [String: Int], cost: Int) {
+            var moments: [WireMoment] = []
+            var estimates: [String: Int] = [:]
+            var cost = 0
+            for index in plan.moments {
+                let moment = clip.moments[index]
+                var paths: [String] = []
+                for file in moment.files {
+                    let original = attachments.url(chatID: chatID, file: file)
+                    let copy = try? await ImageScaling.modelCopy(of: original, longestSide: plan.longestSide)
+                    if let path = [copy, original].compactMap({ $0 }).first(where: { fm.fileExists(atPath: $0.path) })?.path {
+                        paths.append(path)
+                    }
+                }
+                guard let first = paths.first else { continue }
+                moments.append(WireMoment(seconds: moment.seconds, paths: paths))
+                estimates[first] = frame
+                cost += costs.momentTokens(path: first, estimate: frame) + ClipPolicy.timeTokens
+            }
+            return (moments, estimates, cost)
+        }
+        for block in blocks.reversed() where !covered.contains(block.id) {
+            switch block {
+            case .user(_, _, let images):
+                var messageMoments: [UUID: [WireMoment]] = [:]
+                var messageEstimates: [String: Int] = [:]
+                var cost = 0
+                let budgets = ImagePolicy.clipBudgets(for: images, contextLength: length, costs: costs)
+                var planned: [(image: ImageAttachment, clip: VideoClip, plan: (moments: [Int], longestSide: Int), frame: Int)] = []
+                for image in images {
+                    guard let clip = image.clip else { continue }
+                    let plan = ClipPolicy.plan(clip, width: image.pixelWidth, height: image.pixelHeight, contextLength: length, costs: costs,
+                                               budget: budgets[image.id])
+                    let frame = ClipPolicy.frameTokens(width: image.pixelWidth, height: image.pixelHeight, longestSide: plan.longestSide, costs: costs)
+                    planned.append((image, clip, plan, frame))
+                }
+                // Scaling frames takes time: a message whose videos cannot be admitted even at their estimated cost is skipped first.
+                let estimated = planned.reduce(0) { $0 + $1.plan.moments.count * ($1.frame + ClipPolicy.timeTokens) }
+                guard estimated > 0, ImagePolicy.admits(cost: estimated, used: used, contextLength: length, isNewest: taken == 0) else { continue }
+                for (image, clip, plan, frame) in planned {
+                    let one = await resolve(clip, plan: plan, frame: frame)
+                    if !one.moments.isEmpty { messageMoments[image.id] = one.moments }
+                    messageEstimates.merge(one.estimates) { $1 }
+                    cost += one.cost
+                }
+                guard !messageMoments.isEmpty, ImagePolicy.admits(cost: cost, used: used, contextLength: length, isNewest: taken == 0) else { continue }
+                result.moments.merge(messageMoments) { $1 }
+                result.estimates.merge(messageEstimates) { $1 }
+                used += cost
+                taken += 1
+            case .tool(_, let record) where record.hasModelClip:
+                guard let clip = record.clip else { continue }
+                let plan = ClipPolicy.toolPlan(clip, contextLength: length, costs: costs)
+                let size = ClipPolicy.size(of: clip)
+                let frame = ClipPolicy.frameTokens(width: size.width, height: size.height, longestSide: plan.longestSide, costs: costs)
+                let estimated = plan.moments.count * (frame + ClipPolicy.timeTokens)
+                guard estimated > 0, ImagePolicy.admits(cost: estimated, used: used, contextLength: length, isNewest: taken == 0) else { continue }
+                let one = await resolve(clip, plan: plan, frame: frame)
+                guard !one.moments.isEmpty, ImagePolicy.admits(cost: one.cost, used: used, contextLength: length, isNewest: taken == 0) else { continue }
+                result.toolMoments[record.call.id] = one.moments
+                result.estimates.merge(one.estimates) { $1 }
+                used += one.cost
+                taken += 1
+            default: break
+            }
+        }
+        return result
+    }
+
+    /// Collapses or shows one tool picture; saved with the chat. Display only.
+    public func setPictureHidden(_ blockID: String, hidden: Bool) {
+        guard log.setPictureHidden(blockID, hidden) else { return }
+        app?.persist(self)
     }
 
     private func startReply() { startRun { await $0.runReply() } }
@@ -746,6 +1028,7 @@ public final class ChatSession: ChatHost {
     /// Starts a run (a reply, or a compaction on its own): the chat is generating until `body` returns.
     func startRun(pushes: Bool = true, _ body: @escaping @MainActor (ChatSession) async -> Void) {
         isGenerating = true
+        if toolPicturesStartHidden == nil { toolPicturesStartHidden = app?.hideToolPicturesInNewChats ?? false }
         replyMeter = ReplyMeter()
         runModel = app?.currentModel
         stopRequested = false
@@ -762,6 +1045,8 @@ public final class ChatSession: ChatHost {
             guard let self else { return }
             await body(self)
             drainQueue()
+            // The run is over and nothing queued started: the user is thinking now.
+            if !isGenerating, let app { app.considerReadAhead(self) }
         }
     }
 
@@ -792,6 +1077,7 @@ public final class ChatSession: ChatHost {
         var endedWithError = false
         if case .notice(_, .error, _)? = log.blocks.last { endedWithError = true }
         let outcome = ReplyOutcome.map(stopOrigin: lastStopOrigin, hitLimit: endedOnLimit, endedWithError: endedWithError)
+        lastOutcome = outcome
         if saveNoticePending {
             saveNoticePending = false
             appendSaveNotice()
@@ -898,6 +1184,7 @@ public final class ChatSession: ChatHost {
         if let ended = contextEnd(outcome) { return ended }
         // `recall` joins the list with the first compaction; the parser must know it too.
         sentToolNames = Set(sent.map(\.name))
+        lastSentTools = sent
         // The parser knows every switched-on MCP tool, so a call to one the model didn't look up still parses and coerces.
         let parser = sent.isEmpty ? nil : ToolCallParser(format: app.loadedToolFormat,
                                                          specs: offer.mode == .lookup ? sent + offer.mcpSpecs : sent,
@@ -913,7 +1200,8 @@ public final class ChatSession: ChatHost {
         let blocksSent = log.blocks.count
         let compactionSent = newestCompactionID
         log.beginReply(modelName: model.displayName, parser: parser,
-                       failedBlocksAllowed: max(0, 1 - turn.malformedCount), repeatPrime: turn.repeatPrime ?? "")
+                       failedBlocksAllowed: max(0, 1 - turn.malformedCount), repeatPrime: turn.repeatPrime ?? "",
+                       startsInThinking: app.loadedOpensThinking && params.thinking)
         turn.repeatPrime = nil
         lastReplyModelID = model.id
         var result: GenerateResult?
@@ -924,25 +1212,31 @@ public final class ChatSession: ChatHost {
         beforeGenerate?()
         do {
             var sawEvent = false
-            for try await event in await app.engine.generate(params) {
-                // A cut asked for before the engine knew the request may have been lost: ask again, now that it runs.
-                if !sawEvent {
-                    sawEvent = true
-                    if steerCutRequested || repeatCutRequested, let requestID { Task { await app.engine.cancel(requestID: requestID) } }
-                }
-                // A steer that came before the stream did cuts it with its first event.
-                if queue.hasSteering { requestSteerCut() }
-                switch event {
-                case .text(let piece):
-                    if !markedFirstToken { markedFirstToken = true; FrameMarkers.shared.mark(FrameMarker.replyStart) }
-                    log.applyPiece(piece)
-                    if log.repeatCut { requestRepeatCut() }
-                case .finished(let finished): result = finished
+            for try await batch in await app.engine.generateBatches(params) {
+                for event in batch {
+                    // A cut asked for before the engine knew the request may have been lost: ask again, now that it runs.
+                    if !sawEvent {
+                        sawEvent = true
+                        if steerCutRequested || repeatCutRequested, let requestID { Task { await app.engine.cancel(requestID: requestID) } }
+                    }
+                    // A steer that came before the stream did cuts it with its first event.
+                    if queue.hasSteering { requestSteerCut() }
+                    switch event {
+                    case .text(let piece):
+                        if !markedFirstToken { markedFirstToken = true; FrameMarkers.shared.mark(FrameMarker.replyStart) }
+                        log.applyPiece(piece)
+                        if log.repeatCut { requestRepeatCut() }
+                    case .finished(let finished): result = finished
+                    }
                 }
             }
             log.finishReply(result, stoppedText: (steerCutRequested || repeatCutRequested) && !stopRequested ? nil : stoppedNotice)
             noteBaseline(result, params: params, tools: sent, model: model, blockCount: blocksSent, compactionID: compactionSent)
             noteStatus(result)
+            afterGenerate?(result)
+            app.noteImageCosts(paths: params.messages.flatMap { $0.imagePaths ?? [] }, tokens: result?.imageTokens)
+            app.noteMomentCosts(paths: params.messages.flatMap { $0.clips ?? [] }.flatMap { $0 }.compactMap { $0.paths.first },
+                                tokens: result?.momentTokens)
         } catch {
             // The projector failed to load on the first image: the model is text-only now, and with no Stop pending
             // the images go as recognised text, on one retry (which cannot meet this error again).
@@ -1053,6 +1347,10 @@ public final class ChatSession: ChatHost {
         case .restartLimit?:
             app.engineDidStop()
             log.failReply("The engine keeps stopping. Bismuth will try again in a few minutes; check the model file or settings meanwhile.")
+        case .rpc(let rpc)? where rpc.code == EngineErrorCode.engineNeedsReload:
+            // The engine dropped the broken load: the next send loads the model again. Not a crash, so no restart count.
+            app.engineDidStop()
+            log.failReply(rpc.message)
         case .rpc(let rpc)?:
             log.failReply("The model couldn't answer: \(rpc.message)")
         default:

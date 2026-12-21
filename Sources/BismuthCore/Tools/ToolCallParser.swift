@@ -229,7 +229,9 @@ public struct ToolCallParser: Sendable {
             let key = inner[p.upperBound..<pEnd.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
             let raw = String(inner[pEnd.upperBound..<vEnd.lowerBound])
             let type = properties?[key]?["type"]?.stringValue ?? "string"
-            switch Self.coerce(raw, type: type) {
+            // `task_update`'s plan is the one array that may be plain text; the tool reads it line by line.
+            let isTextPlan = name == TaskUpdate.spec.name && key == TaskUpdate.planParameter
+            switch Self.coerce(raw, type: type, textIfNotJSON: isTextPlan) {
             case .success(let v): arguments[key] = v
             case .failure(let f): return .failure(ParseFailure(reason: "parameter \(key): \(f.reason)"))
             }
@@ -239,7 +241,7 @@ public struct ToolCallParser: Sendable {
     }
 
     /// Turns a parameter's text into a value of the schema type. Strings lose one leading and one trailing newline.
-    private static func coerce(_ raw: String, type: String) -> Result<JSONValue, ParseFailure> {
+    private static func coerce(_ raw: String, type: String, textIfNotJSON: Bool = false) -> Result<JSONValue, ParseFailure> {
         var text = Substring(raw)
         if text.first == "\n" { text = text.dropFirst() }
         if text.last == "\n" { text = text.dropLast() }
@@ -263,6 +265,7 @@ public struct ToolCallParser: Sendable {
             return .failure(ParseFailure(reason: "not a JSON object"))
         case "array":
             if let v = JSONValue.parse(Data(trimmed.utf8)), case .array = v { return .success(v) }
+            if textIfNotJSON { return .success(.string(String(text))) }
             return .failure(ParseFailure(reason: "not a JSON array"))
         default:
             return .success(.string(String(text)))

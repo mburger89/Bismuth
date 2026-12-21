@@ -27,6 +27,47 @@ import Testing
         #expect(info.chatTemplate?.contains("<|im_start|>") == true)
     }
 
+    @Test func ggufSamplingKeysRead() throws {
+        let url = tempFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try GGUFFixture.write(to: url, kv: GGUFFixture.qwenKV() + [
+            ("general.sampling.temp", .f32(0.6)), ("general.sampling.top_p", .f32(0.95)),
+            ("general.sampling.top_k", .i32(20)), ("general.sampling.min_p", .f32(0)),
+        ])
+        let sampling = try #require(try GGUFReader.read(url: url).sampling)
+        #expect(sampling.temperature == 0.6)
+        #expect(sampling.topP == 0.95)
+        #expect(sampling.topK == 20)
+        #expect(sampling.minP == 0)
+        #expect(sampling.presencePenalty == nil)
+    }
+
+    @Test func ggufWithoutSamplingKeysIsNil() throws {
+        let url = tempFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try GGUFFixture.write(to: url, kv: GGUFFixture.qwenKV())
+        #expect(try GGUFReader.read(url: url).sampling == nil)
+    }
+
+    @Test func nonsenseKeysDroppedOneByOne() throws {
+        let url = tempFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try GGUFFixture.write(to: url, kv: GGUFFixture.qwenKV() + [
+            ("general.sampling.temp", .f32(.nan)), ("general.sampling.top_p", .f32(0.9)),
+            ("general.sampling.top_k", .i32(-1)), ("general.sampling.min_p", .f32(0.05)),
+        ])
+        let sampling = try #require(try GGUFReader.read(url: url).sampling)
+        #expect(sampling.temperature == nil)
+        #expect(sampling.topK == 0)
+        #expect(sampling.topP == 0.9)
+        #expect(sampling.minP == 0.05)
+    }
+
+    @Test func topKAboveTheStepperIsDropped() {
+        #expect(FileSampling.sanitised(temperature: nil, topP: nil, topK: 201, minP: nil, presence: nil) == nil)
+        #expect(FileSampling.sanitised(temperature: nil, topP: nil, topK: 200, minP: nil, presence: nil)?.topK == 200)
+    }
+
     @Test func perLayerHeadCountKV() throws {
         let url = tempFile()
         defer { try? FileManager.default.removeItem(at: url) }

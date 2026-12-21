@@ -107,6 +107,22 @@ import Testing
         #expect(plan.coveredSteps == 5)
     }
 
+    @Test func coveredThinkingIsInCoveredIDsButAKeptTailOneIsNot() throws {
+        var blocks: [ChatBlock] = [.user(id: "u1", text: "read the files")]
+        for i in 0..<5 {
+            blocks.append(.thinking(id: "t\(i)", text: "found word \(i)"))
+            blocks.append(tool("k\(i)", chars: 5_600))
+        }
+        let plan = try #require(CompactionPlanner.plan(blocks: blocks, contextLength: 8_192))
+        #expect(plan.coveredIDs.contains("t0") && plan.coveredIDs.contains("t3"))
+        #expect(plan.coveredIDs.contains("k0"))
+        // The thinking that goes with the kept step stays out, as does the request.
+        #expect(!plan.coveredIDs.contains("t4") && !plan.coveredIDs.contains("u1"))
+        #expect(plan.coveredIDs == CompactionPlanner.coveredIDs(of: plan.covered, in: blocks).filter { $0 != "u1" }.sorted { id1, id2 in
+            blocks.firstIndex { $0.id == id1 }! < blocks.firstIndex { $0.id == id2 }!
+        })
+    }
+
     @Test func requestNeverCovered() throws {
         let plan = try #require(CompactionPlanner.plan(blocks: fixture(), contextLength: 8_192))
         #expect(!plan.coveredIDs.contains("u4"))
@@ -240,5 +256,54 @@ import Testing
         #expect(huge.tailIDs == ["a20", "k21"])
         #expect(huge.clipped.isEmpty)
         #expect(CompactionPlanner.targetTokens(contextLength: 8_192) == 4_505)
+    }
+
+    // MARK: - Pictures
+
+    private func look(_ id: String) -> ChatBlock {
+        .tool(id: id, record: ToolBlockRecord(call: ToolCall(id: "c\(id)", name: "web_look", arguments: [:]), status: .done,
+                                              result: "Page: P", url: "https://a.test/", snapshotFile: "\(id).jpg"))
+    }
+
+    /// A projector minimum of 1,024 at 8,192: four looks are 4,096 tokens of pictures. The plan covers older looks so that
+    /// the prompt after the compaction, pictures included, is under the 55% target; the send-time estimate then agrees.
+    @Test func pictureCostMakesRoomForLooks() throws {
+        let blocks: [ChatBlock] = [.user(id: "u1", text: "look at these")] + (1...4).map { look("k\($0)") }
+        // Blind to pictures the four looks all fit the tail, so there is nothing to cover.
+        #expect(CompactionPlanner.plan(blocks: blocks, contextLength: 8_192) == nil)
+        let context = ImageSendContext(canSee: true, contextLength: 8_192, path: { _ in nil }, lookPath: { "/s/\($0)" },
+                                       lookSize: { _ in (1_344, 1_344) }, costs: ImageCosts(minimum: 1_024))
+        let plan = try #require(CompactionPlanner.plan(blocks: blocks, contextLength: 8_192, fixedTokens: 1_500,
+                                                       pictureCost: { ImagePolicy.blockCost($0, context) }))
+        #expect(plan.tailIDs == ["k4"])
+        #expect(plan.coveredSteps == 3)
+        // What the next prompt carries: fixed part, the kept look's picture, the reply reserve.
+        let after = 1_500 + 1_024 + PromptEstimate.replyReserve(contextLength: 8_192)
+        #expect(!PromptEstimate.needsCompaction(after, contextLength: 8_192))
+    }
+
+    @Test func requestPicturesCountInTheBase() throws {
+        let images = [ImageAttachment(name: "p", file: "p.png", pixelWidth: 10, pixelHeight: 10, byteCount: 1)]
+        let blocks: [ChatBlock] = [.user(id: "u1", text: "old")] + units(from: 2, count: 3, chars: 400)
+            + [.user(id: "u9", text: "see this", images: images)] + units(from: 10, count: 3, chars: 400)
+        let plain = try #require(CompactionPlanner.plan(blocks: blocks, contextLength: 8_192, fixedTokens: 0))
+        let heavy = try #require(CompactionPlanner.plan(blocks: blocks, contextLength: 8_192, fixedTokens: 0,
+                                                        pictureCost: { if case .user(_, _, let i) = $0, !i.isEmpty { 3_000 } else { 0 } }))
+        #expect(heavy.tailIDs.count < plain.tailIDs.count)
+    }
+
+    @Test func costCountsTheCurrentTurnsThinking() {
+        let thought = String(repeating: "r", count: 400)
+        let blocks: [ChatBlock] = [.user(id: "u1", text: "go"), .thinking(id: "t2", text: thought), tool("k3", chars: 100)]
+        let unit = CompactionPlanner.units(in: blocks, range: 1..<3, skip: [])[0]
+        let with = CompactionPlanner.cost(of: unit, in: blocks, newest: true, turnStart: 0)
+        let without = CompactionPlanner.cost(of: unit, in: blocks, newest: true)
+        // The delta is what PromptEstimate adds for the same reasoning on the same message.
+        let call = ToolCall(id: "call-k3", name: "read_file", arguments: ["path": .string("/a")])
+        let base = "read_file".count + CompactionPlanner.argumentChars(of: call)
+        #expect(with - without == PromptEstimate.messageTokens(chars: base + 400, calls: 1) - PromptEstimate.messageTokens(chars: base, calls: 1))
+        #expect(with > without)
+        // Thinking before the newest user message is an earlier turn's: not counted.
+        #expect(CompactionPlanner.cost(of: unit, in: blocks, newest: true, turnStart: 5) == without)
     }
 }

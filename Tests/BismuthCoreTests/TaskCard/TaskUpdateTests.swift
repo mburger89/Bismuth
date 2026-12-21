@@ -123,7 +123,7 @@ import Foundation
     @Test func wrongTypesAreErrorsAndLeaveCardUntouched() {
         var card = TaskCard(goal: CardLine(text: "G", by: .model))
         let before = card
-        #expect(apply(["plan": .string("a, b")], to: &card)
+        #expect(apply(["plan": .number(3)], to: &card)
                 == .failure(TaskUpdateError(message: "Error: \"plan\" must be a list of {text, status} items.")))
         #expect(apply(["goal": .string("X"), "now": .number(3)], to: &card)
                 == .failure(TaskUpdateError(message: "Error: \"now\" must be a string.")))
@@ -204,5 +204,96 @@ import Foundation
         #expect(before.history.count == 1)
         state = before
         #expect(state.current.goal?.text == "a")
+    }
+
+    // MARK: A plan written as plain text or as strings
+
+    @Test func numberedTextBecomesSteps() {
+        var card = TaskCard()
+        let text = "1. Analyze the provided image.\n2) Identify the color.\n\n  - Say it.\n* [x] Done already\n3. [ ] Check\n-\n"
+        #expect(apply(["plan": .string(text)], to: &card) == .success("Task card updated."))
+        #expect(card.plan == [PlanItem(text: "Analyze the provided image.", status: .todo),
+                              PlanItem(text: "Identify the color.", status: .todo),
+                              PlanItem(text: "Say it.", status: .todo),
+                              PlanItem(text: "Done already", status: .done),
+                              PlanItem(text: "Check", status: .todo)])
+        #expect(card.planBy == .model)
+    }
+
+    @Test func checkboxesAndPlainLines() {
+        var card = TaskCard()
+        _ = apply(["plan": .string("[X] first\n[ ] second\nthird\n- [x] fourth\n-5 degrees\n1.5 litres")], to: &card)
+        #expect(card.plan == [PlanItem(text: "first", status: .done), PlanItem(text: "second", status: .todo),
+                              PlanItem(text: "third", status: .todo), PlanItem(text: "fourth", status: .done),
+                              PlanItem(text: "-5 degrees", status: .todo), PlanItem(text: "1.5 litres", status: .todo)])
+    }
+
+    @Test func arrayOfStringsBecomesSteps() {
+        var card = TaskCard()
+        _ = apply(["plan": .array([.string("Observe the image."), .string("2. Answer"), .string("[x] Look"), .string("  ")])],
+                  to: &card)
+        #expect(card.plan == [PlanItem(text: "Observe the image.", status: .todo), PlanItem(text: "Answer", status: .todo),
+                              PlanItem(text: "Look", status: .done)])
+    }
+
+    @Test func textPlanKeepsTheLimits() {
+        var card = TaskCard()
+        let lines = (0..<25).map { "\($0 + 1). " + String(repeating: "x", count: 500) }.joined(separator: "\n")
+        _ = apply(["plan": .string(lines)], to: &card)
+        #expect(card.plan.count == 20)
+        #expect(card.plan.allSatisfy { $0.text.count == 120 })
+    }
+
+    @Test func aBlankTextPlanIsStillAnError() {
+        var card = TaskCard(plan: [PlanItem(text: "keep", status: .todo)])
+        let before = card
+        #expect(apply(["plan": .string(" \n - \n")], to: &card)
+                == .failure(TaskUpdateError(message: "Error: \"plan\" must be a list of {text, status} items.")))
+        #expect(card == before)
+    }
+
+    @Test func objectPlansAreHandledAsBefore() {
+        var card = TaskCard()
+        let message = "Error: each plan item needs text and a status of todo, doing or done."
+        #expect(apply(["plan": .array([item("a", "doing"), .string("b")])], to: &card) == .success("Task card updated."))
+        #expect(card.plan == [PlanItem(text: "a", status: .doing), PlanItem(text: "b", status: .todo)])
+        #expect(apply(["plan": .array([item("a", "finished")])], to: &card) == .failure(TaskUpdateError(message: message)))
+        #expect(apply(["plan": .array([.number(1)])], to: &card) == .failure(TaskUpdateError(message: message)))
+    }
+
+    // MARK: Steps repeated without a status keep the one they have
+
+    @Test func bareStringsKeepTheStatusOfStepsTheCardHas() {
+        var card = TaskCard(plan: [PlanItem(text: "Read the file", status: .done), PlanItem(text: "Fix the bug", status: .doing),
+                                   PlanItem(text: "Run tests", status: .todo)])
+        _ = apply(["plan": .array([.string("read  the FILE"), .string("2. fix the bug"), .string("Run tests"), .string("New step")])], to: &card)
+        #expect(card.plan == [PlanItem(text: "read the FILE", status: .done), PlanItem(text: "fix the bug", status: .doing),
+                              PlanItem(text: "Run tests", status: .todo), PlanItem(text: "New step", status: .todo)])
+    }
+
+    @Test func textLinesKeepStatusToo_andAGivenCheckboxWins() {
+        var card = TaskCard(plan: [PlanItem(text: "one", status: .done), PlanItem(text: "two", status: .doing), PlanItem(text: "three", status: .done)])
+        _ = apply(["plan": .string("1. One\n2. Two\n3. [ ] Three")], to: &card)
+        #expect(card.plan.map(\.status) == [.done, .doing, .todo])
+    }
+
+    @Test func oneBarePlainSentenceIsOneStepOnASmallCard() {
+        var card = TaskCard(plan: [PlanItem(text: "only", status: .doing)])
+        #expect(apply(["plan": .string("Look at the picture and answer")], to: &card) == .success("Task card updated."))
+        #expect(card.plan == [PlanItem(text: "Look at the picture and answer", status: .todo)])
+        var empty = TaskCard()
+        #expect(apply(["plan": .string("Just answer")], to: &empty) == .success("Task card updated."))
+        #expect(empty.plan == [PlanItem(text: "Just answer", status: .todo)])
+    }
+
+    @Test func oneBarePlainSentenceCannotReplaceALongerPlan() {
+        var card = TaskCard(plan: [PlanItem(text: "a", status: .done), PlanItem(text: "b", status: .todo)])
+        let before = card
+        #expect(apply(["plan": .string("Look at the picture and answer")], to: &card)
+                == .failure(TaskUpdateError(message: "Error: \"plan\" must be a list of {text, status} items.")))
+        #expect(card == before)
+        // With a list mark it is a list, and goes through.
+        #expect(apply(["plan": .string("1. Look at the picture")], to: &card) == .success("Task card updated."))
+        #expect(card.plan == [PlanItem(text: "Look at the picture", status: .todo)])
     }
 }

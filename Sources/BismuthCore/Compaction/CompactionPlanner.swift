@@ -96,14 +96,14 @@ public enum CompactionPlanner {
         return nil
     }
 
-    private struct Unit {
+    struct Unit {
         var indices: [Int] = []
         var hasText = false
         var hasTool = false
     }
 
     /// The units among `range`: a reply's text and thinking with the tool call that follows (or each call alone). Blocks in `skip` belong to none.
-    private static func units(in blocks: [ChatBlock], range: Range<Int>, skip: Set<String>) -> [Unit] {
+    static func units(in blocks: [ChatBlock], range: Range<Int>, skip: Set<String>) -> [Unit] {
         var result: [Unit] = []
         var current = Unit()
         func close() {
@@ -135,8 +135,10 @@ public enum CompactionPlanner {
     /// Tokens a unit costs, counted the way `PromptEstimate` counts a prompt: the assistant message with its call names and
     /// arguments, and each result, at the content margin, plus 8 a message and 24 a call. An older unit's long results count
     /// as clipped.
-    private static func cost(of unit: Unit, in blocks: [ChatBlock], newest: Bool) -> Int {
+    static func cost(of unit: Unit, in blocks: [ChatBlock], newest: Bool, turnStart: Int = .max,
+                     pictureCost: ((ChatBlock) -> Int)? = nil) -> Int {
         var assistantChars = 0
+        var reasoningChars = 0
         var assistantMessage = false
         var calls = 0
         var total = 0
@@ -149,14 +151,18 @@ public enum CompactionPlanner {
                 assistantChars += record.call.name.count + argumentChars(of: record.call)
                 assistantMessage = true
                 calls += 1
+                total += pictureCost?(blocks[i]) ?? 0
                 let length = ChatLog.toolContent(record).count
                 total += PromptEstimate.messageTokens(chars: newest || length <= clippedResultChars
                     ? length : clippedResultChars + clipNotice(step: 1_000).count + 1)
+            case .thinking(_, let text) where i > turnStart:
+                // The current turn's thinking goes back as reasoning (`ChatLog.wireMessages`), and counts as message text.
+                reasoningChars += text.trimmingCharacters(in: .whitespacesAndNewlines).count
             default:
                 break
             }
         }
-        return total + (assistantMessage ? PromptEstimate.messageTokens(chars: assistantChars, calls: calls) : 0)
+        return total + (assistantMessage ? PromptEstimate.messageTokens(chars: assistantChars + reasoningChars, calls: calls) : 0)
     }
 
     /// The most tokens the prompt right after a compaction should take: 55% of the context, leaving room for the next steps.
@@ -164,19 +170,23 @@ public enum CompactionPlanner {
 
     /// Tokens the prompt after a compaction is projected to take besides the kept tail: `fixedTokens` (tools, system prompt,
     /// live card), the request, and the summary message at its cap with the pinned card at its cap.
-    static func projectedBase(request: ChatBlock, contextLength: Int, fixedTokens: Int) -> Int {
+    static func projectedBase(request: ChatBlock, contextLength: Int, fixedTokens: Int,
+                              pictureCost: ((ChatBlock) -> Int)? = nil) -> Int {
         var requestChars = 0
         if case .user(_, let text, _) = request { requestChars = text.count }
-        return fixedTokens + PromptEstimate.messageTokens(chars: requestChars)
+        return fixedTokens + PromptEstimate.messageTokens(chars: requestChars) + (pictureCost?(request) ?? 0)
             + summaryCapTokens(contextLength: contextLength) + TaskCard.pinnedBudgetTokens(contextLength: contextLength)
             + PromptEstimate.messageTokens(chars: 0)
     }
 
+    /// `pictureCost` is what a block's pictures cost when sent (``ImagePolicy/blockCost(_:_:)``), so the plan agrees with the
+    /// send-time estimate; without it pictures count nothing.
     /// The plan for compacting `blocks` at `contextLength`, or nil when there is no request or nothing would be covered.
     /// The kept tail takes at most 20% of the context by the estimate. When the projected prompt after the compaction
     /// (`fixedTokens` for the tools, system prompt and live card, plus the request, summary, pinned card and tail) would
     /// pass 55% of the context, the oldest tail steps are covered too, down to the newest step alone.
-    public static func plan(blocks: [ChatBlock], contextLength: Int, fixedTokens: Int = 0) -> CompactionPlan? {
+    public static func plan(blocks: [ChatBlock], contextLength: Int, fixedTokens: Int = 0,
+                            pictureCost: ((ChatBlock) -> Int)? = nil) -> CompactionPlan? {
         guard let requestIndex = blocks.lastIndex(where: { if case .user = $0 { true } else { false } }) else { return nil }
         let prior = newestRecord(in: blocks).map { coveredIDs(of: $0.covered, in: blocks) } ?? []
 
@@ -192,14 +202,15 @@ public enum CompactionPlanner {
         var used = 0
         let budget = tailBudgetTokens(contextLength: contextLength)
         for (n, unit) in units.reversed().enumerated() {
-            let cost = cost(of: unit, in: blocks, newest: n == 0)
+            let cost = cost(of: unit, in: blocks, newest: n == 0, turnStart: requestIndex, pictureCost: pictureCost)
             if n > 0, used + cost > budget { break }
             used += cost
             tail.insert(unit, at: 0)
             costs.insert(cost, at: 0)
         }
         // Over the post-compaction target, cover the oldest kept steps too; the newest always stays.
-        let base = projectedBase(request: blocks[requestIndex], contextLength: contextLength, fixedTokens: fixedTokens)
+        let base = projectedBase(request: blocks[requestIndex], contextLength: contextLength, fixedTokens: fixedTokens,
+                                 pictureCost: pictureCost)
         while tail.count > 1, base + used > targetTokens(contextLength: contextLength) {
             used -= costs.removeFirst()
             tail.removeFirst()
@@ -215,6 +226,18 @@ public enum CompactionPlanner {
             }
         }
         guard !newIDs.isEmpty else { return nil }
+        // A covered reply's thinking is covered with it (the ranges say so); the summary reads it, as it holds what the model
+        // found between its steps. Ids stay in chat order.
+        let withReplies = Set(newIDs)
+        let coveredRanges = ranges(covering: prior.union(withReplies), in: blocks)
+        let inRanges = coveredIDs(of: coveredRanges, in: blocks)
+        newIDs = blocks.compactMap { block in
+            switch block {
+            case .user, .assistantText, .tool: withReplies.contains(block.id) ? block.id : nil
+            case .thinking: inRanges.contains(block.id) && !prior.contains(block.id) ? block.id : nil
+            case .notice, .compaction: nil
+            }
+        }
 
         var clipped: [String] = []
         for unit in tail.dropLast() {
@@ -222,9 +245,9 @@ public enum CompactionPlanner {
                 if case .tool(let id, let record) = blocks[i], ChatLog.toolContent(record).count > clippedResultChars { clipped.append(id) }
             }
         }
-        let all = prior.union(newIDs)
+        let all = prior.union(withReplies)
         return CompactionPlan(
-            covered: ranges(covering: all, in: blocks), coveredIDs: newIDs, requestID: blocks[requestIndex].id,
+            covered: coveredRanges, coveredIDs: newIDs, requestID: blocks[requestIndex].id,
             tailIDs: tail.flatMap { $0.indices.map { blocks[$0].id } }, clipped: clipped,
             coveredSteps: blocks.reduce(0) { count, block in
                 if case .tool(let id, _) = block, all.contains(id) { count + 1 } else { count }

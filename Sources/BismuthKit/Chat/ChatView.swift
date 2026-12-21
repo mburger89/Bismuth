@@ -26,6 +26,7 @@ public struct ChatColumn<Host: ChatHost>: Component {
         let ui = host.ui
         let sheetItem = Binding<SnapshotSheetItem?>(get: { ui.snapshotSheet }, set: { ui.snapshotSheet = $0 })
         let imageItem = Binding<ImageSheetItem?>(get: { ui.imageSheet }, set: { ui.imageSheet = $0 })
+        let clipItem = Binding<ClipSheetItem?>(get: { ui.clipSheet }, set: { ui.clipSheet = $0 })
         let style = style
         let inset = composerHeight > 0 ? composerHeight : style.composerBarHeightEstimate
         VStack(spacing: 0) {
@@ -54,6 +55,9 @@ public struct ChatColumn<Host: ChatHost>: Component {
         }
         .sheet(item: imageItem) { item in
             ImageSheet(attachment: item.attachment, ui: ui)
+        }
+        .sheet(item: clipItem) { item in
+            ClipSheet(item: item, ui: ui)
         }
     }
 
@@ -89,6 +93,7 @@ struct TranscriptView<Host: ChatHost>: Component {
         let blocks = host.log.blocks
         let steeredIDs = host.log.steeredUserIDs
         let defaults = Self.defaults(blocks)
+        let waiting = ToolSteps.waitingIDs(in: blocks)
         let ui = host.ui
         let overrides = Binding(get: { ui.overrides }, set: { ui.overrides = $0 })
         let cache = ui.markdownCache
@@ -113,9 +118,10 @@ struct TranscriptView<Host: ChatHost>: Component {
                                       ui: ui, onEdit: onEdit,
                                       onApprove: { id, always in host.approve(id, always: always) },
                                       onDeny: { id in host.deny(id) },
+                                      onPictureHidden: { id, hidden in host.setPictureHidden(id, hidden: hidden) },
                                       defaultCollapsed: defaults[block.id],
                                       steps: block.isCompaction ? ui.compactionSteps(for: block.id, in: blocks) : 0,
-                                      steered: steeredIDs.contains(block.id)).equatable()
+                                      steered: steeredIDs.contains(block.id), waiting: waiting.contains(block.id)).equatable()
                     case .replyPiece(let blockID, let block):
                         ReplyPiece(blockID: blockID, block: block, imageProvider: imageProvider).equatable()
                     case .rerun(let blockID):

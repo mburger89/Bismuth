@@ -6,8 +6,15 @@ public struct ModelSettings: Codable, Sendable, Equatable {
     public var systemPrompt: String
     public var thinking: Bool
     public var kvCache: KVCacheType
+    /// The fields the user set by hand; the others follow the recommended values. nil only for an entry written by an
+    /// older build, whose flags are worked out on read (`legacyCustom`) and written at the next save.
+    public var custom: Set<SettingField>?
 
-    public init(contextLength: Int, sampling: Sampling, systemPrompt: String, thinking: Bool, kvCache: KVCacheType) {
+    private enum CodingKeys: String, CodingKey { case contextLength, sampling, systemPrompt, thinking, kvCache, custom }
+
+    public init(contextLength: Int, sampling: Sampling, systemPrompt: String, thinking: Bool, kvCache: KVCacheType,
+                custom: Set<SettingField>? = []) {
+        self.custom = custom
         self.contextLength = contextLength
         self.sampling = sampling
         self.systemPrompt = systemPrompt
@@ -28,4 +35,51 @@ public struct ModelSettings: Codable, Sendable, Equatable {
             sampling: Sampling(temperature: 0.7, topP: 0.95, topK: 40, minP: 0.05, seed: nil, maxTokens: nil),
             systemPrompt: "", thinking: true, kvCache: .f16)
     }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        contextLength = try c.decode(Int.self, forKey: .contextLength)
+        sampling = try c.decode(Sampling.self, forKey: .sampling)
+        systemPrompt = try c.decode(String.self, forKey: .systemPrompt)
+        thinking = try c.decode(Bool.self, forKey: .thinking)
+        kvCache = try c.decode(KVCacheType.self, forKey: .kvCache)
+        // Lenient: a field name from a newer build is dropped, and a malformed value reads as absent (nil).
+        if let names = try? c.decodeIfPresent([String].self, forKey: .custom) {
+            custom = Set(names.compactMap(SettingField.init(rawValue:)))
+        } else {
+            custom = nil
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(contextLength, forKey: .contextLength)
+        try c.encode(sampling, forKey: .sampling)
+        try c.encode(systemPrompt, forKey: .systemPrompt)
+        try c.encode(thinking, forKey: .thinking)
+        try c.encode(kvCache, forKey: .kvCache)
+        try c.encodeIfPresent(custom?.map(\.rawValue).sorted(), forKey: .custom)
+    }
+
+    /// The flags for an entry saved before they existed: a field is custom when its value differs from the old default
+    /// (today's sampling defaults; context `defaultContext(trained:)`). A saved context of 0 (v0.1.0's form for an
+    /// unknown trained length) is never custom.
+    public static func legacyCustom(_ saved: ModelSettings, trained: Int) -> Set<SettingField> {
+        let d = SamplingTable.todaysDefaults
+        var out: Set<SettingField> = []
+        if saved.sampling.temperature != d.temperature { out.insert(.temperature) }
+        if saved.sampling.topP != d.topP { out.insert(.topP) }
+        if saved.sampling.topK != d.topK { out.insert(.topK) }
+        if saved.sampling.minP != d.minP { out.insert(.minP) }
+        if (saved.sampling.presencePenalty ?? 0) != d.presencePenalty { out.insert(.presencePenalty) }
+        if saved.contextLength > 0, saved.contextLength != defaultContext(trained: trained) { out.insert(.contextLength) }
+        return out
+    }
+}
+
+/// A setting the user can change by hand. A changed field is "custom" and stops following the recommended value.
+public enum SettingField: String, Codable, CaseIterable, Sendable {
+    case temperature, topP, topK, minP, presencePenalty, contextLength
+
+    public static let sampling: Set<SettingField> = [.temperature, .topP, .topK, .minP, .presencePenalty]
 }

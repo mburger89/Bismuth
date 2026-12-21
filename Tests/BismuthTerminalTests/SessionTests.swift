@@ -89,9 +89,9 @@ func snapshot(_ blocks: [RemoteBlock] = [], card: TaskCard = TaskCard(), flags: 
 
 func user(_ id: String, _ text: String) -> RemoteBlock { RemoteBlock(block: .user(id: id, text: text, images: [])) }
 
-func shellBlock(_ id: String, status: ToolStatus, result: String? = nil) -> RemoteBlock {
+func shellBlock(_ id: String, status: ToolStatus, result: String? = nil, reply: Int? = nil) -> RemoteBlock {
     let call = ToolCall(id: "c-\(id)", name: "run_shell", arguments: ["command": .string("ls -la")])
-    return RemoteBlock(block: .tool(id: id, record: ToolBlockRecord(call: call, status: status, result: result)))
+    return RemoteBlock(block: .tool(id: id, record: ToolBlockRecord(call: call, status: status, result: result, reply: reply)))
 }
 
 /// A server that answers hello, attach and chats, and `.ok` to the rest; `extra` answers first.
@@ -547,6 +547,16 @@ struct Harness {
         #expect(body.allSatisfy { displayWidth($0) <= 20 })
         let joined = body.joined().replacingOccurrences(of: "> ", with: "")
         #expect(joined.components(separatedBy: "lazy dog").count == 2, "printed once: \(joined)")
+        _ = await h.finish()
+    }
+
+    @Test func aCallThatWaitsForAnEarlierOneSaysWaiting() async {
+        let h = Harness(server(snapshot(flags: RemoteFlags(generating: true))))
+        await h.waitForOutput("Chat one")
+        h.connection.emit(.blockAppended(shellBlock("t1", status: .awaitingApproval, reply: 1)))
+        h.connection.emit(.blockAppended(shellBlock("t2", status: .running, reply: 1)))
+        await h.waitForOutput("waiting")
+        #expect(!h.output.text.contains("running"))
         _ = await h.finish()
     }
 

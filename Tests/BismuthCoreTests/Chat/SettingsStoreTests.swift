@@ -35,6 +35,21 @@ import Testing
         #expect(await reopened.settings(for: "m2", info: nil) == .defaults(for: nil))
     }
 
+    @Test func customRoundTrips() async throws {
+        let file = tempFile()
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        var s = ModelSettings.defaults(for: nil)
+        #expect(s.custom == [])
+        s.custom = [.topK]
+        try await SettingsStore(file: file).update(s, for: "m1")
+        #expect(await SettingsStore(file: file).settings(for: "m1", info: nil).custom == [.topK])
+        s.custom = []
+        try await SettingsStore(file: file).update(s, for: "m1")
+        let text = try String(contentsOf: file, encoding: .utf8)
+        #expect(text.contains("\"custom\":[]"))
+        #expect(await SettingsStore(file: file).settings(for: "m1", info: nil).custom == [])
+    }
+
     @Test func lastModelIDPersists() async throws {
         let file = tempFile()
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
@@ -152,5 +167,23 @@ import Testing
         #expect(ModelSettings.defaultContext(trained: 0) == 8192)
         #expect(ModelSettings.defaultContext(trained: -1) == 8192)
         #expect(ModelSettings.defaults(for: nil).contextLength == 8192)
+    }
+}
+
+@Suite struct HideToolPicturesSettingTests {
+    @Test func settingIsSavedAndReadBack() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bismuth-set-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("settings.json")
+        let first = SettingsStore(file: file)
+        #expect(await first.hideToolPicturesInNewChats == false)
+        try await first.setHideToolPicturesInNewChats(true)
+        #expect(await SettingsStore(file: file).hideToolPicturesInNewChats == true)
+        let text = try String(contentsOf: file, encoding: .utf8)
+        #expect(text.contains("\"hideToolPicturesInNewChats\""))
+        try await first.setGlass(false)
+        let again = SettingsStore(file: file)
+        #expect(await again.hideToolPicturesInNewChats == true)
+        #expect(await again.glass == false)
     }
 }

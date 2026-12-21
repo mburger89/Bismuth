@@ -20,7 +20,7 @@ private func withStatusRig(_ body: (AppFixture, URL, PairedPhones, PairingCodes)
         let small = try f.model(AppFixture.small)
         var settings = f.app.modelSettings(for: small)
         settings.contextLength = 10_000
-        f.app.updateSettings(settings, for: small)
+        f.app.updateByHand(settings, for: small)
         await f.app.select(model: small)
         try await body(f, path, phones, pairing)
     }

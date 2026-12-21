@@ -95,7 +95,7 @@ import Testing
         #expect(log.blocks[0] == .user(id: u1, text: "edited"))
     }
 
-    @Test func wireMessagesExcludeThinkingAndNotices() {
+    @Test func wireMessagesCarryTheTurnsThinkingAsReasoningAndSkipNotices() {
         var log = ChatLog()
         log.appendUser("q")
         log.beginReply(modelName: "m")
@@ -104,7 +104,7 @@ import Testing
         #expect(log.wireMessages(systemPrompt: "sys") == [
             WireMessage(role: "system", content: "sys"),
             WireMessage(role: "user", content: "q"),
-            WireMessage(role: "assistant", content: "a")
+            WireMessage(role: "assistant", content: "a", reasoningContent: "t")
         ])
         #expect(log.wireMessages(systemPrompt: "  \n").first?.role == "user")
     }
@@ -115,7 +115,7 @@ import Testing
         log.beginReply(modelName: "m")
         log.applyPiece("a<think>t</think>b")
         log.finishReply(nil)
-        #expect(log.wireMessages(systemPrompt: "").last == WireMessage(role: "assistant", content: "ab"))
+        #expect(log.wireMessages(systemPrompt: "").last == WireMessage(role: "assistant", content: "ab", reasoningContent: "t"))
     }
 }
 

@@ -19,22 +19,25 @@ struct ModelSettingsView: Component {
         tokens >= 1024 && tokens % 1024 == 0 ? "\(tokens / 1024)K" : "\(tokens)"
     }
 
-    private func binding<V>(_ keyPath: WritableKeyPath<ModelSettings, V>) -> Binding<V> {
+    /// `field` marks the setting custom when it is changed by hand.
+    private func binding<V>(_ keyPath: WritableKeyPath<ModelSettings, V>, marks field: SettingField? = nil) -> Binding<V> {
         let app = app, model = model
         return Binding(get: { app.modelSettings(for: model)[keyPath: keyPath] },
                        set: { value in
                            var next = app.modelSettings(for: model)
                            next[keyPath: keyPath] = value
+                           if let field { next.custom = (next.custom ?? []).union([field]) }
                            app.updateSettings(next, for: model)
                        })
     }
 
-    private func samplingBinding<V>(_ keyPath: WritableKeyPath<Sampling, V>) -> Binding<V> {
+    private func samplingBinding<V>(_ keyPath: WritableKeyPath<Sampling, V>, marks field: SettingField) -> Binding<V> {
         let app = app, model = model
         return Binding(get: { app.modelSettings(for: model).sampling[keyPath: keyPath] },
                        set: { value in
                            var next = app.modelSettings(for: model)
                            next.sampling[keyPath: keyPath] = value
+                           next.custom = (next.custom ?? []).union([field])
                            app.updateSettings(next, for: model)
                        })
     }
@@ -44,9 +47,19 @@ struct ModelSettingsView: Component {
         let settings = app.modelSettings(for: model)
         let row = app.row(for: model)
         let options = Self.contextOptions(for: model, current: settings.contextLength)
-        let context = binding(\.contextLength), kv = binding(\.kvCache), prompt = binding(\.systemPrompt)
-        let temperature = samplingBinding(\.temperature), topP = samplingBinding(\.topP)
-        let minP = samplingBinding(\.minP), topK = samplingBinding(\.topK)
+        let context = binding(\.contextLength, marks: .contextLength), kv = binding(\.kvCache), prompt = binding(\.systemPrompt)
+        let temperature = samplingBinding(\.temperature, marks: .temperature), topP = samplingBinding(\.topP, marks: .topP)
+        let minP = samplingBinding(\.minP, marks: .minP), topK = samplingBinding(\.topK, marks: .topK)
+        let presence = Binding<Double>(
+            get: { app.modelSettings(for: model).sampling.presencePenalty ?? 0 },
+            set: { value in
+                var next = app.modelSettings(for: model)
+                next.sampling.presencePenalty = value
+                next.custom = (next.custom ?? []).union([.presencePenalty])
+                app.updateSettings(next, for: model)
+            })
+        let sourceLabel = RecommendedSettings.label(app.samplingSource(for: model), thinking: settings.thinking && app.canThink(for: model))
+        let anyCustom = settings.custom?.isEmpty == false
         ScrollView {
             VStack(alignment: .leading, spacing: Pixels(12)) {
                 HStack(spacing: Pixels(8)) {
@@ -65,10 +78,15 @@ struct ModelSettingsView: Component {
                         .font(size: 12).foregroundColor(.mutedInk)
                         .accessibilityIdentifier("memory-estimate")
                 }
+                // The title has its own line: beside seven segments it was squeezed until it broke mid-word.
+                Text(verbatim: "Context length").font(size: 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("context-length-title")
                 Picker("Context length", selection: context) {
                     ForEach(options, id: \.self) { tokens in Text(verbatim: Self.contextLabel(tokens)).tag(tokens) }
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
                 .accessibilityIdentifier("context-length")
                 if model.format != .mlx {
                     Picker("KV cache", selection: kv) {
@@ -81,9 +99,25 @@ struct ModelSettingsView: Component {
                      ? "Context length applies the next time the model loads. Choose the model again to reload it."
                      : "Context length and KV cache apply the next time the model loads. Choose the model again to reload it.")
                     .font(size: 11).foregroundColor(.mutedInk)
+                HStack(spacing: Pixels(8)) {
+                    // The label takes all the width the button leaves, and the row is as high as two lines of it, so the
+                    // sliders below stay put when the label changes between one line and two.
+                    if let sourceLabel {
+                        Text(verbatim: sourceLabel).font(size: 12).foregroundColor(.mutedInk)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityIdentifier("sampling-source")
+                    } else {
+                        Spacer()
+                    }
+                    Button("Use recommended") { app.useRecommended(for: model) }
+                        .disabled(!anyCustom)
+                        .accessibilityIdentifier("use-recommended")
+                }
+                .frame(minHeight: Pixels(32))
                 sliderRow("Temperature", value: temperature, range: 0...2, step: 0.05, id: "temperature")
                 sliderRow("Top P", value: topP, range: 0...1, step: 0.01, id: "top-p")
                 sliderRow("Min P", value: minP, range: 0...1, step: 0.01, id: "min-p")
+                sliderRow("Presence penalty", value: presence, range: 0...2, step: 0.05, id: "presence-penalty")
                 Stepper("Top K: \(settings.sampling.topK)", value: topK, in: 0...200)
                     .accessibilityIdentifier("top-k")
                 Text(verbatim: "System prompt").font(size: 12).foregroundColor(.mutedInk)

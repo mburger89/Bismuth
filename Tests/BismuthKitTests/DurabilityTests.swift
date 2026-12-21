@@ -73,10 +73,12 @@ import Testing
             var changed = f.app.modelSettings(for: small)
             changed.contextLength = 4096
             changed.systemPrompt = "be brief"
-            f.app.updateSettings(changed, for: small)
+            f.app.updateByHand(changed, for: small)
+            let expected = f.app.modelSettings(for: small)
+            #expect(expected.contextLength == 4096 && expected.systemPrompt == "be brief" && expected.custom == [.contextLength])
             await f.app.shutdown()
             let reread = SettingsStore(file: f.root.appendingPathComponent("settings.json"))
-            #expect(await reread.settings(for: small.id, info: small.info) == changed)
+            #expect(await reread.settings(for: small.id, info: small.info) == expected)
         }
     }
 
@@ -88,12 +90,13 @@ import Testing
             var next = f.app.modelSettings(for: small)
             for step in 1...5 {
                 next.sampling.temperature = Double(step) / 10
-                f.app.updateSettings(next, for: small)
+                f.app.updateByHand(next, for: small)
             }
-            #expect(await f.settings.settings(for: small.id, info: small.info) != next, "not written yet")
-            #expect(f.app.modelSettings(for: small) == next, "but the cache already has it")
+            let expected = f.app.modelSettings(for: small)
+            #expect(expected.sampling.temperature == 0.5 && expected.custom == [.temperature], "the cache already has it")
+            #expect(await f.settings.settings(for: small.id, info: small.info) != expected, "not written yet")
             await f.app.flushSaves()
-            #expect(await f.settings.settings(for: small.id, info: small.info) == next)
+            #expect(await f.settings.settings(for: small.id, info: small.info) == expected)
         }
     }
 
@@ -145,13 +148,14 @@ import Testing
             try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: f.root.path)
             var changed = f.app.modelSettings(for: small)
             changed.contextLength = 4096
-            f.app.updateSettings(changed, for: small)
+            f.app.updateByHand(changed, for: small)
             await f.app.flushSaves()
             #expect(f.app.settingsSaveError != nil)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: f.root.path)
             await f.app.flushSaves()
             #expect(f.app.settingsSaveError == nil, "the failed change is retried and now written")
-            #expect(await f.settings.settings(for: small.id, info: small.info) == changed)
+            #expect(await f.settings.settings(for: small.id, info: small.info) == f.app.modelSettings(for: small))
+            #expect(await f.settings.settings(for: small.id, info: small.info).contextLength == 4096)
         }
     }
 
@@ -235,14 +239,14 @@ import Testing
             #expect(f.app.loadHistory == [small.id], "unchanged params: no reload")
             var changed = f.app.modelSettings(for: small)
             changed.contextLength = 4096
-            f.app.updateSettings(changed, for: small)
+            f.app.updateByHand(changed, for: small)
             await f.app.select(model: small)
             #expect(f.app.loadHistory == [small.id, small.id])
             let status = try await f.engine.status()
             #expect(status.loadedModelPath == small.fileURL.path)
             // Sampling and the system prompt are not load params.
             changed.systemPrompt = "x"
-            f.app.updateSettings(changed, for: small)
+            f.app.updateByHand(changed, for: small)
             await f.app.select(model: small)
             #expect(f.app.loadHistory.count == 2)
         }

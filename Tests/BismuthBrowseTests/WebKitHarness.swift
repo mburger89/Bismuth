@@ -3,6 +3,16 @@ import Foundation
 import Testing
 @testable import BismuthBrowse
 
+extension Trait where Self == ConditionTrait {
+    /// macOS slows every page's timers and animation frames down while the screen is locked or asleep.
+    static var needsAwakeScreen: Self {
+        .enabled("the screen is locked or asleep") {
+            let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+            return CGDisplayIsAsleep(CGMainDisplayID()) == 0 && session?["CGSSessionScreenIsLocked"] as? Bool != true
+        }
+    }
+}
+
 /// Stops the test process quitting when the last window closes.
 private final class KeepAlive: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -21,34 +31,29 @@ extension WebKitSuites {
     private static var prepared = false
 
     /// A command-line test has no application run loop. WebKit only learns that a window is visible from the events
-    /// that loop handles, and until then it throttles the page like a hidden tab. `prepare` sets up an application.
-    static func prepare() {
-        guard !prepared else { return }
-        prepared = true
-        NSApplication.shared.delegate = delegate
-        NSApplication.shared.setActivationPolicy(.regular)
-    }
-
-    /// Runs the application's own event loop for a moment, then stops it. (Taking events off its queue by hand
-    /// ends the process's main loop, so the loop is run the way AppKit expects.)
-    static func runApplicationBriefly() {
+    /// that loop handles, and until then it throttles the page like a hidden tab. An event that arrives while no such loop
+    /// runs also ends the process's main loop, and the test process then exits with success halfway. So `prepare` starts the
+    /// application's own loop once and leaves it running, as in a real app.
+    static func prepare() async throws {
         let app = NSApplication.shared
-        Timer.scheduledTimer(withTimeInterval: 0.2, repeats: false) { _ in
-            MainActor.assumeIsolated {
-                app.stop(nil)
-                if let wake = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
-                                                 windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
-                    app.postEvent(wake, atStart: true)
-                }
+        if !prepared {
+            prepared = true
+            app.delegate = delegate
+            app.setActivationPolicy(.regular)
+            // From a run loop block, not a main queue block: inside one of those the main queue would stand still.
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                MainActor.assumeIsolated { NSApplication.shared.run() }
             }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
         }
-        app.run()
+        for _ in 0..<500 where !app.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(app.isRunning)
     }
 
     /// Creates the view, then lets the application handle the window's events so WebKit treats the page as visible.
     static func showToWebKit(_ browser: HiddenBrowser, _ server: LocalPageServer) async throws {
         _ = await browser.load(server.url("/hello.html"))
-        runApplicationBriefly()
+        try await Task.sleep(for: .milliseconds(200))
     }
 
     /// Runs `body` with a real hidden browser and a local page server. A fresh data store per run is removed afterwards.
@@ -56,7 +61,7 @@ extension WebKitSuites {
         readiness: PageReadiness.Config = fastReadiness,
         _ body: (HiddenBrowser, LocalPageServer) async throws -> Void
     ) async throws {
-        prepare()
+        try await prepare()
         let server = try await LocalPageServer()
         let id = UUID()
         let browser = HiddenBrowser(dataStoreID: id, readiness: readiness)

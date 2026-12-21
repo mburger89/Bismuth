@@ -253,3 +253,56 @@ import Testing
         await f.tearDown()
     }
 }
+
+@MainActor
+@Suite struct ChatRowSelectionTests {
+    /// The selected row draws on the accent fill. The state word and date must still be built there, in both colour schemes
+    /// (they read `backgroundProminence` to take the title's colour instead of the red and the grey).
+    @Test(arguments: [ColorScheme.light, .dark], [ChatRowState.awaitingApproval, .running])
+    func theStateWordShowsOnTheSelectedRowAndOnOthers(scheme: ColorScheme, state: ChatRowState) throws {
+        let chats = [ChatSummary(id: UUID(), title: "Picked", updatedAt: Date()), ChatSummary(id: UUID(), title: "Other", updatedAt: Date())]
+        var picked: UUID? = chats[0].id
+        let selection = Binding<UUID?>(get: { picked }, set: { picked = $0 })
+        let window = try TestWindow(size: Size(width: Pixels(300), height: Pixels(200)), colorScheme: scheme) {
+            List(chats, selection: selection, rowHeight: Pixels(48)) { chat in
+                Column { ChatRow(chat: chat, state: state).equatable() }
+            }
+        }
+        window.tick()
+        window.tick()
+        let word = state == .awaitingApproval ? "Needs OK" : "Running"
+        for chat in chats {
+            #expect(try window.element(identifier: "chat-state-\(chat.id.uuidString)").value == word)
+        }
+    }
+}
+
+@MainActor
+@Suite struct ChatRowInkTests {
+    private let roles: [ChatRow.Role] = [.title, .date, .state, .stop]
+
+    /// Light mode, selected: the accent fill is strong, so everything in the row is white, as in macOS.
+    @Test(arguments: [ChatRowState.idle, .awaitingApproval, .running])
+    func selectedRowIsWhiteInLightMode(state: ChatRowState) {
+        for role in roles {
+            #expect(ChatRow.ink(role, state: state, selected: true, scheme: .light) == .white, "\(role)")
+        }
+    }
+
+    /// Dark mode, selected: left as it was (the colours the row inherits).
+    @Test func selectedRowKeepsItsLookInDarkMode() {
+        for role in roles {
+            #expect(ChatRow.ink(role, state: .awaitingApproval, selected: true, scheme: .dark) == nil, "\(role)")
+        }
+    }
+
+    /// An unselected row is as before in both schemes: the grey date, the red or grey state, the rest inherited.
+    @Test(arguments: [ColorScheme.light, .dark])
+    func unselectedRowIsAsBefore(scheme: ColorScheme) {
+        #expect(ChatRow.ink(.title, state: .idle, selected: false, scheme: scheme) == nil)
+        #expect(ChatRow.ink(.stop, state: .running, selected: false, scheme: scheme) == nil)
+        #expect(ChatRow.ink(.date, state: .idle, selected: false, scheme: scheme) == .mutedInk)
+        #expect(ChatRow.ink(.state, state: .awaitingApproval, selected: false, scheme: scheme) == .errorInk)
+        #expect(ChatRow.ink(.state, state: .running, selected: false, scheme: scheme) == .mutedInk)
+    }
+}
