@@ -47,7 +47,7 @@ hidden by the title: the title shortens first, then the model name.
 - The gear for Settings is at the bottom left.
 
 ### Chat
-- Sent messages: accent bubbles on the right. Replies: grey bubbles on the left, at most 520 wide. A reply's paragraphs are bubbles 3 apart;
+- Sent messages: accent bubbles on the right. Replies: grey bubbles on the left, at most 75 % of the chat column, and never under 520 where the column has it. A reply's paragraphs are bubbles 3 apart;
   code, tables and pictures get a bubble of their own. Text can be selected as today.
 - Thinking is a small pink chip with its duration, and opens into a pink bubble. A tool step is an icon with one or two words, coloured by kind, and opens
   into its details. A failed step is red. Everything a tool block shows today is in the opened step, including "Unsandboxed".
@@ -66,7 +66,7 @@ hidden by the title: the title shortens first, then the model name.
   speed of the last reply, and the loaded model's memory. The status line goes; its model name is already in the title bar.
 
 ### Queued messages
-- Outlined bubbles at the end of the chat, oldest at the top, scrolling with it. To the left of each: Edit, Steer, Remove (a trash can).
+- Outlined bubbles with a light tint of the outline (15 %) at the end of the chat, oldest at the top, scrolling with it. To the left of each: Edit, Steer, Remove (a trash can).
 - One label under the stack: "Queued, not sent yet", or "3 queued, not sent yet". They go together as one message when the reply ends, as today.
 - When no reply runs, Steer becomes Send. A steered message says "Steering…", and one taken on another device "Editing on iPhone", in place of the icons.
 

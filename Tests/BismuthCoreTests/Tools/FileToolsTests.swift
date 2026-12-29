@@ -162,6 +162,130 @@ import Foundation
         #expect(out.text == "Not allowed: \(home.path)/.SSH/nope is in a protected location.", "\(out.text)")
     }
 
+    /// The other ways this Mac accepts for writing the path of an item that exists. The temp folder is on the data volume.
+    private func spellings(_ url: URL) throws -> [String] {
+        let c = try #require(realpath(url.path, nil))
+        defer { free(c) }
+        let real = String(cString: c)
+        var info = stat()
+        try #require(stat(real, &info) == 0)
+        let byNumber = "/.vol/\(info.st_dev)/\(info.st_ino)"
+        return ["/System/Volumes/Data" + real, "/system/volumes/DATA" + real, "/.nofollow" + real, "/.NoFollow" + real,
+                "/.resolve/1" + real, byNumber, "/.nofollow/System/Volumes/Data" + real, "/.nofollow/.resolve/1" + real,
+                "/.resolve/1" + byNumber]
+    }
+
+    private func check(_ path: String, _ ctx: ToolContext) -> Result<URL, ToolDenied> {
+        PathScope.check(path, scopes: ctx.scopes, home: home, workDirectory: work, dataDirectory: data)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func otherSpellingsComeBackAsTheUsualPath() throws {
+        defer { cleanup() }
+        let file = notes.appendingPathComponent("a.txt")
+        try "x".write(to: file, atomically: true, encoding: .utf8)
+        let ctx = context(readable: [home.path])
+        let usual = try check(file.path, ctx).get().path
+        for spelling in try spellings(file) {
+            #expect((try? check(spelling, ctx).get())?.path == usual, "\(spelling)")
+        }
+        for folder in try spellings(notes) {
+            #expect((try? check(folder, ctx).get())?.path == (usual as NSString).deletingLastPathComponent, "\(folder)")
+            // Parts that don't exist yet are kept, as under the usual spelling.
+            #expect((try? check(folder + "/new/file", ctx).get())?.path
+                == (usual as NSString).deletingLastPathComponent + "/new/file", "\(folder)")
+        }
+        // The readable folder and the work folder may be written another way too.
+        for folder in try spellings(notes) {
+            #expect((try? check(file.path, context(readable: [folder])).get())?.path == usual, "\(folder)")
+        }
+        try "w".write(to: work.appendingPathComponent("f"), atomically: true, encoding: .utf8)
+        for spelling in try spellings(work.appendingPathComponent("f")) {
+            #expect((try? check(spelling, ctx).get()) != nil, "\(spelling)")
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func protectedPlacesStayProtectedUnderEverySpelling() throws {
+        defer { cleanup() }
+        let ssh = home.appendingPathComponent(".ssh")
+        try "secret".write(to: ssh.appendingPathComponent("id"), atomically: true, encoding: .utf8)
+        try "d".write(to: data.appendingPathComponent("settings.json"), atomically: true, encoding: .utf8)
+        let ctx = context(readable: ["/"])
+        var paths = try spellings(ssh.appendingPathComponent("id")) + spellings(ssh)
+        paths += try spellings(ssh).map { $0 + "/new" }
+        paths += try spellings(data.appendingPathComponent("settings.json"))
+        // A link to another spelling is followed like any link.
+        let link = notes.appendingPathComponent("k")
+        try FileManager.default.createSymbolicLink(atPath: link.path,
+                                                   withDestinationPath: try spellings(ssh.appendingPathComponent("id"))[0])
+        paths.append(link.path)
+        for path in paths {
+            guard case .failure(let denied) = check(path, ctx) else {
+                Issue.record("allowed: \(path)")
+                continue
+            }
+            #expect(denied.message.hasSuffix("is in a protected location."), "\(path)")
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aSpellingWithNoUsualPathIsRefused() throws {
+        defer { cleanup() }
+        let secret = home.appendingPathComponent(".ssh/id")
+        try "secret".write(to: secret, atomically: true, encoding: .utf8)
+        let other = notes.appendingPathComponent("other-name")
+        try FileManager.default.linkItem(at: secret, to: other)
+        var info = stat()
+        try #require(stat(other.path, &info) == 0)
+        let ctx = context(readable: ["/"])
+        // A file with two names, asked for by number: either name could be meant.
+        for path in ["/.vol/\(info.st_dev)/\(info.st_ino)", "/.vol/\(info.st_dev)/999999999999",
+                     "/.VOL/\(info.st_dev)/\(info.st_ino)"] {
+            #expect((try? check(path, ctx).get()) == nil, "\(path)")
+        }
+        // Named under another spelling, the name asked for is the one checked.
+        #expect((try? check(try spellings(secret)[0], ctx).get()) == nil)
+        #expect((try? check(try spellings(other)[0], ctx).get())?.path.hasSuffix("/notes/other-name") == true)
+    }
+
+    /// Foundation gives a file reference no path, which once made `resolve` walk up for ever.
+    @Test(.timeLimit(.minutes(1))) func aFileReferenceIsRefused() async throws {
+        defer { cleanup() }
+        let ctx = context(readable: ["/"])
+        for path in ["/.file/id=1.2", "/.file/id=1.2/x", "/.FILE/id=1.2", "/.File/ID=1.2/X", "/.file/ID=1.2", "/.nofollow/.file/id=1.2",
+                     "/.resolve/1/.file/id=1.2/x"] {
+            #expect((try? check(path, ctx).get()) == nil, "\(path)")
+            let call = ToolCall(id: "1", name: "list_directory", arguments: ["path": .string(path)])
+            for out in [try await read(["path": .string(path)], ctx), try await ListDirectoryTool().run(call, context: ctx)] {
+                #expect(out.isError && out.text.hasPrefix("Not allowed:"), "\(path): \(out.text)")
+            }
+        }
+        // As an allowed folder it gives nothing.
+        #expect((try? check(home.path, context(readable: ["/.file/id=1.2"])).get()) == nil)
+        let profile = SandboxProfile.make(scopes: context(readable: ["/.file/id=1.2"]).scopes, workDirectory: work, home: home,
+                                          dataDirectory: data)
+        #expect(!profile.contains("/.file"))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func devicesAndOpenFilesAreProtected() throws {
+        defer { cleanup() }
+        let ctx = context(readable: ["/"])
+        let link = notes.appendingPathComponent("fds")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/dev/fd")
+        // Only checked, never read: an open file of this process must not be touched.
+        for path in ["/dev", "/dev/fd", "/dev/fd/0", "/DEV/fd/0", "/dev/FD/0", "/dev/null", "/dev/fd/999999", "/usr/../dev/fd/0",
+                     link.path, link.path + "/0", "/.nofollow/dev/fd/0", "/.resolve/1/dev/fd/0", "/.nofollow" + link.path + "/0"] {
+            guard case .failure(let denied) = check(path, ctx) else {
+                Issue.record("allowed: \(path)")
+                continue
+            }
+            #expect(denied.message == "Not allowed: \(path) is in a protected location.", "\(path)")
+        }
+        // The shell is not the file tools: it keeps /dev and may write to /dev/null.
+        let profile = SandboxProfile.make(scopes: ctx.scopes, workDirectory: work, home: home, dataDirectory: data)
+        #expect(profile.contains("(subpath \"/dev\")"))
+        #expect(profile.contains("(literal \"/dev/null\")"))
+        #expect(!profile.split(separator: "\n").contains { $0.hasPrefix("(deny file") && $0.contains("\"/dev") })
+    }
+
     @Test func refusesWorkEscapes() async throws {
         defer { cleanup() }
         try "d".write(to: data.appendingPathComponent("settings.json"), atomically: true, encoding: .utf8)

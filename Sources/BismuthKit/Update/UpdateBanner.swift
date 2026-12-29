@@ -61,6 +61,7 @@ extension UpdateBanner: Equatable {
 /// The release notes over the chat column, like Settings: Markdown through the transcript's renderer.
 struct UpdateNotesOverlay: Component {
     let model: UpdateModel
+    var opener = LinkOpener.standard
     @State var cache = MarkdownCache()
 
     var content: some ElementGroup {
@@ -74,7 +75,7 @@ struct UpdateNotesOverlay: Component {
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        MarkdownText(blockID: "update-notes", text: notes, cache: cache)
+                        MarkdownText(blockID: "update-notes", text: notes, cache: cache, opener: opener)
                     }
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("update-notes-body")

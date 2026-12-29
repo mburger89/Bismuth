@@ -14,13 +14,14 @@ import Testing
     }
 
     /// `turns` of a message, a thought, a tool step and a reply, with their times.
-    private static func longChat(turns: Int) -> ChatLog {
+    private static func longChat(turns: Int, linked: Bool = false) -> ChatLog {
         var blocks: [ChatBlock] = []
         var times: [String: Date] = [:]
         var seconds: [String: Double] = [:]
         for i in 0..<turns {
             var reply = sentence(i, 18) + " " + sentence(i + 3, 14)
             if i % 5 == 1 { reply += "\n\n- " + sentence(i, 5) + "\n- " + sentence(i + 1, 6) }
+            if linked { reply += " [page \(i)](https://a.example/\(i))" }
             if i % 7 == 2 { reply += "\n\n```swift\nprint(total)\n```" }
             let call = ToolCall(id: "call\(i)", name: "read_file", arguments: ["path": .string("notes/page-\(i).txt")])
             blocks += [.user(id: "u\(i)", text: sentence(i, 6 + i % 11)), .thinking(id: "t\(i)", text: sentence(i + 1, 20)),
@@ -35,9 +36,9 @@ import Testing
     }
 
     /// Element requests of each of 200 streamed words under a long chat, one frame a word.
-    private func costs() throws -> [Int] {
+    private func costs(linked: Bool = false) throws -> [Int] {
         let host = StubHost()
-        host.log = Self.longChat(turns: 250)
+        host.log = Self.longChat(turns: 250, linked: linked)
         host.log.appendUser("go")
         host.log.beginReply(modelName: "m")
         host.isGenerating = true
@@ -60,6 +61,15 @@ import Testing
         let costs = try costs()
         let usual = costs.sorted()[costs.count / 2], mean = costs.reduce(0, +) / costs.count
         print("MEASURE long chat word, median / mean:", usual, mean)
+        #expect(usual <= 63)
+        #expect(mean <= 80)
+    }
+
+    /// A link in every reply costs no more than the same limits allow.
+    @Test func linksInRepliesKeepTheBudget() throws {
+        let costs = try costs(linked: true)
+        let usual = costs.sorted()[costs.count / 2], mean = costs.reduce(0, +) / costs.count
+        print("MEASURE long chat word with links, median / mean:", usual, mean)
         #expect(usual <= 63)
         #expect(mean <= 80)
     }

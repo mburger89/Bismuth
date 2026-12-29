@@ -2,7 +2,7 @@
 
 Private AI chat with models that run on your Mac. Use any model you choose, with no account and no cloud service. Chats with Claude and Codex are an extra that is off until you switch it on; those chats leave your Mac.
 
-**Status: version 0.3.0 is out**, with the new look, the Claude and Codex chats, faster replies with MTP and DFlash 2, and chats kept on disk. Site: https://mburger89.github.io/Bismuth/ . Licence: MIT.
+**Status: version 0.3.1 is out**, a small safety update. Version 0.3.0 brought the new look, the Claude and Codex chats, faster replies with MTP and DFlash 2, and chats kept on disk. Site: https://mburger89.github.io/Bismuth/ . Licence: MIT.
 
 Bismuth is a native macOS app (Swift, on MetalUI) that runs GGUF models you already have from LM Studio and Ollama. It has
 tools with permission levels, web browsing, MCP servers, image input, long-chat summaries, a local OpenAI-compatible

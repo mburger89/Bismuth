@@ -264,8 +264,10 @@ public final class ChatUIState {
     @ObservationIgnored private(set) lazy var answerImageProvider = AnswerImageProvider(ui: self)
     /// The image whose sheet is open.
     var imageSheet: ImageSheetItem?
+    /// What a click on a link does, in this chat's Markdown and in `openURL`.
+    @ObservationIgnored let linkOpener = LinkOpener()
     /// Opens a page in the user's default browser (`Open in Safari`); tests replace it.
-    @ObservationIgnored var openURL: @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
+    @ObservationIgnored lazy var openURL: @MainActor (URL) -> Void = { [linkOpener] in linkOpener.open($0) }
     /// Steps the compaction block `id` newly covers, worked out once per block.
     func compactionSteps(for id: String, in blocks: [ChatBlock]) -> Int {
         if let cached = compactionStepCounts[id] { return cached }

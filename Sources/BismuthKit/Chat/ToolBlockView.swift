@@ -394,9 +394,10 @@ struct StepBubble: Component {
             }
         }
         .padding(inset(14, 10))
-        .frame(maxWidth: Pixels(BlockStyle.bubbleWidth), alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.bubbleFill)
         .clipShape(BubbleShape.shape(.reply, lastOfRun: lastOfRun))
+        .bubbleWidth()
         .lineSpacing(TextSpacing.small)
     }
 }
@@ -605,10 +606,13 @@ struct ApprovalBubble: Component {
             }
             }
             .padding(inset(14, 12))
-            .frame(maxWidth: Pixels(BlockStyle.bubbleWidth), alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.bubbleFill)
             .clipShape(BubbleShape.shape(.reply, lastOfRun: lastOfRun))
             .lineSpacing(TextSpacing.small)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("approval-\(id)")
+            .bubbleWidth()
             HStack(spacing: Pixels(4)) {
                 Image(systemName: "hand.raised.fill").font(.system(size: 11)).foregroundColor(.warnInk).accessibilityHidden(true)
                 Text(verbatim: "Waiting for your OK").font(size: 11).foregroundColor(.warnInk)

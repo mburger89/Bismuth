@@ -70,8 +70,7 @@ struct QueuedRow<Host: ChatHost>: Component, @MainActor Equatable {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("queue-row-\(id)")
         // The limit is on the whole row, icons included, so the bubble hugs its text and they stay beside it.
-        .frame(maxWidth: Pixels(BubbleMetrics.maxWidth + 92), alignment: .trailing)
-        .frame(maxWidth: .infinity, alignment: .trailing)
+        .bubbleWidth(extra: 92, trailing: true)
     }
 
     private func edit(_ id: String, model: ComposerModel) -> some ElementGroup {
@@ -114,8 +113,12 @@ struct QueuedRow<Host: ChatHost>: Component, @MainActor Equatable {
         // without laying the row out again.
         .padding(inset(BubbleMetrics.paddingH, BubbleMetrics.paddingV))
         .background(alignment: .center) {
-            // Inside the edge. A stroke centred on it, half in, covers two half pixels at 1x.
-            BubbleShape.shape(.sent, lastOfRun: true).strokeBorder(Color.accentFill, lineWidth: Pixels(1))
+            let shape = BubbleShape.shape(.sent, lastOfRun: true)
+            ZStack {
+                shape.fill(Color.accentFill.opacity(0.15))
+                // Inside the edge. A stroke centred on it, half in, covers two half pixels at 1x.
+                shape.strokeBorder(Color.accentFill, lineWidth: Pixels(1))
+            }
         }
     }
 }

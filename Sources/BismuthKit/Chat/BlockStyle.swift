@@ -12,9 +12,6 @@ struct BlockStyle {
     var ink: Color
     var icon: String
 
-    /// The widest a bubble in the transcript gets.
-    static let bubbleWidth: Float = 520
-
     static func style(_ kind: BlockKind) -> BlockStyle {
         switch kind {
         case .error: BlockStyle(tint: .errorTint, ink: .errorInk, icon: "xmark.circle")

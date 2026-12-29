@@ -327,7 +327,7 @@ private final class GapsHost: ChatHost {
         #expect(chip.minY == first.minY && after.minY == first.minY, "the chips share their line")
         #expect(abs(strip.minX.value - first.minX.value - 8) < 0.5, "\(strip.minX) \(first.minX)")
         #expect(strip.minY.value >= chip.maxY.value)
-        #expect(strip.maxX.value + 8 <= first.minX.value + BlockStyle.bubbleWidth + 0.5)
+        #expect(strip.maxX.value + 8 <= first.minX.value + BubbleMetrics.limit(column: 760) + 0.5)
         // Hide stands on the line with the times, not under it.
         let hide = try window.element(identifier: "clip-hide-\(watch)")
         #expect(hide.label == "Hide")

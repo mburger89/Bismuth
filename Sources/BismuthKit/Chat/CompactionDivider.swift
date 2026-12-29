@@ -49,15 +49,15 @@ struct CompactionDivider: Component, @MainActor Equatable {
                         Text(verbatim: Self.count(steps)).font(size: 11).foregroundColor(.mutedInk)
                             .accessibilityIdentifier("summary-steps-\(id)")
                     }
-                    MarkdownText(blockID: "summary-\(id)", text: record.summary, cache: ui.markdownCache).equatable()
+                    MarkdownText(blockID: "summary-\(id)", text: record.summary, cache: ui.markdownCache, opener: ui.linkOpener).equatable()
                 }
                 .textSelection(.enabled)
                 .padding(inset(BubbleMetrics.paddingH, BubbleMetrics.paddingV))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(alignment: .center) { BubbleShape.shape(.reply, lastOfRun: true).fill(Color.bubbleFill) }
-                .frame(maxWidth: Pixels(BubbleMetrics.maxWidth), alignment: .leading)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("summary-\(id)")
+                .bubbleWidth()
                 .lineSpacing(TextSpacing.small)
             }
         }

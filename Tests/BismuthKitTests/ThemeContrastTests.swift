@@ -71,6 +71,15 @@ import Testing
         check([("text on accent", .onAccent)], on: fills([("accent", .accentFill)], dark: dark), dark: dark)
     }
 
+    /// A queued message's tint lies over whatever the island shows.
+    @Test(arguments: [false, true]) func textIsReadableOnTheQueuedTint(dark: Bool) {
+        let theme = dark ? Theme.bismuthDark : Theme.bismuthLight
+        var tint = resolve(.accentFill, dark: dark)
+        tint.a = 0.15
+        check([("text", Color(theme.textPrimary.toRgba())), ("quiet text", .mutedInk)],
+              on: islands(dark: dark).map { ("queued tint on \($0.0)", over(tint, $0.1)) }, dark: dark)
+    }
+
     @Test(arguments: [false, true]) func statusInksAreReadableOnTheirTints(dark: Bool) {
         for (name, ink, tint) in [("thinking", Color.thinkingInk, Color.thinkingTint), ("error", .errorInk, .errorTint),
                                   ("warn", .warnInk, .warnTint)] {

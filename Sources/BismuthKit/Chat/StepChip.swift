@@ -336,6 +336,7 @@ struct StepPicturesSlot: Component {
                 .padding(inset(8, 8))
                 .background(Color.bubbleFill)
                 .clipShape(BubbleShape.shape(.reply, lastOfRun: lastOfRun))
+                .bubbleWidth()
             } else {
                 // A line of words stands as the chips' words do.
                 let left: Float = record.pictureHidden == true ? 8 : 0

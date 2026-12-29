@@ -16,9 +16,9 @@ struct LimitBubble: Component, @MainActor Equatable {
         .padding(inset(BubbleMetrics.paddingH, 12))
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(alignment: .center) { BubbleShape.shape(.reply, lastOfRun: lastOfRun).fill(Color.bubbleFill) }
-        .frame(maxWidth: Pixels(BubbleMetrics.maxWidth), alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([notice.title, notice.detail].compactMap(\.self).joined(separator: ". "))
         .accessibilityIdentifier("block-\(notice.noticeID)")
+        .bubbleWidth()
     }
 }

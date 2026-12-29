@@ -20,8 +20,9 @@ struct BlockChrome: Component {
         .accessibilityIdentifier("block-header-\(id)")
         // The notice keeps the height it had with a body under its words.
         .padding(Edges(top: Pixels(10), right: Pixels(14), bottom: Pixels(16), left: Pixels(14)))
-        .frame(maxWidth: Pixels(BlockStyle.bubbleWidth), alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(style.tint)
         .cornerRadius(Pixels(18))
+        .bubbleWidth()
     }
 }

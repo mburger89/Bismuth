@@ -96,10 +96,10 @@ public enum ReadCheck {
     /// readable folders needs every one of them there (a nested one may be a mount point of its own).
     static func foldersExist(for url: URL, context: ToolContext) -> Bool {
         let home = context.home, work = context.workDirectory
-        let workParts = PathScope.resolve(work.path, home: home, workDirectory: work).pathComponents.map(PathScope.fold)
-        if PathScope.isInside(url.pathComponents.map(PathScope.fold), workParts) { return true }
+        let workParts = PathScope.resolve(work.path, home: home, workDirectory: work)?.pathComponents.map(PathScope.fold)
+        if let workParts, PathScope.isInside(url.pathComponents.map(PathScope.fold), workParts) { return true }
         let containing = context.scopes.readable
-            .map { PathScope.resolve($0, home: home, workDirectory: work) }
+            .compactMap { PathScope.resolve($0, home: home, workDirectory: work) }
             .filter { PathScope.isInside(url.pathComponents, $0.pathComponents) }
         return containing.allSatisfy { presence(atPath: $0.path) == .present }
     }

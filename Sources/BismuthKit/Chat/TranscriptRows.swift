@@ -249,13 +249,6 @@ extension TranscriptRow {
     }
 }
 
-/// How wide a bubble gets.
-enum BubbleMetrics {
-    static let maxWidth: Float = 520
-    static let paddingH: Float = 14
-    static let paddingV: Float = 10
-}
-
 /// One top-level Markdown block of a reply, as a bubble of its own. Piece 0 is identified `block-<reply id>`, the others
 /// `block-<reply id>-md<block id>`. Equatable on the stored values, so a streaming token re-runs only the last piece.
 /// The space above it is its own, without a wrapper: this is the row that is built for every word.
@@ -263,6 +256,7 @@ struct ReplyPiece: Component, @MainActor Equatable {
     let blockID: String
     let block: MarkdownBlock?
     var imageProvider: AnswerImageProvider?
+    var opener = LinkOpener.standard
     var lastOfRun = false
     var top: Float = 0
 
@@ -271,23 +265,23 @@ struct ReplyPiece: Component, @MainActor Equatable {
     @MainActor private static func noteBuild() { buildCount += 1 }
 
     static func == (l: ReplyPiece, r: ReplyPiece) -> Bool {
-        l.blockID == r.blockID && l.block == r.block && l.imageProvider === r.imageProvider && l.lastOfRun == r.lastOfRun
-            && l.top == r.top
+        l.blockID == r.blockID && l.block == r.block && l.imageProvider === r.imageProvider && l.opener === r.opener
+            && l.lastOfRun == r.lastOfRun && l.top == r.top
     }
 
     var content: some ElementGroup {
         let _ = Self.noteBuild()
         let identifier = "block-\(TranscriptRow.replyPiece(blockID: blockID, block: block).id)"
-        let blockID = blockID, lastOfRun = lastOfRun
+        let blockID = blockID, lastOfRun = lastOfRun, opener = opener
         let above = Edges(top: Pixels(top), right: Pixels(0), bottom: Pixels(0), left: Pixels(0))
         if let block {
             if block.kind == .thematicBreak {
-                VStack(alignment: .leading, spacing: 0) { MarkdownTopBlock(blockID: blockID, block: block).equatable() }
+                VStack(alignment: .leading, spacing: 0) { MarkdownTopBlock(blockID: blockID, block: block, opener: opener).equatable() }
                     .padding(inset(0, 4))
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier(identifier)
                     // As wide as a bubble at most, not the column.
-                    .frame(maxWidth: Pixels(BubbleMetrics.maxWidth), alignment: .leading)
+                    .bubbleWidth()
                     .padding(above)
             } else {
                 // Code has its own box in the bubble (with Copy in its corner), so it needs less room around it.
@@ -295,14 +289,14 @@ struct ReplyPiece: Component, @MainActor Equatable {
                     inset(BubbleMetrics.paddingH, BubbleMetrics.paddingV)
                 }
                 VStack(alignment: .leading, spacing: 0) {
-                    MarkdownTopBlock(blockID: blockID, block: block, imageProvider: imageProvider).equatable()
+                    MarkdownTopBlock(blockID: blockID, block: block, imageProvider: imageProvider, opener: opener).equatable()
                 }
                 .padding(padding)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(alignment: .center) { BubbleShape.shape(.reply, lastOfRun: lastOfRun).fill(Color.bubbleFill) }
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier(identifier)
-                .frame(maxWidth: Pixels(BubbleMetrics.maxWidth), alignment: .leading)
+                .bubbleWidth()
                 .padding(above)
             }
         } else {

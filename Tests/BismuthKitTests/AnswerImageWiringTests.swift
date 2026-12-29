@@ -147,12 +147,12 @@ import Testing
             costs.append(w.lastFrameWork.elementRequests)
         }
         print("ANSWERIMAGE streaming element requests per frame: \(costs)")
-        // Measured with bubbles: [40, 34, 25, 25, 25, 25]: the two warm-up frames carry the message box
-        // with its field and round button.
+        // Measured with bubbles: [42, 35, 26, 26, 26, 26]: the two warm-up frames carry the message box
+        // with its field and round button. One request a bubble is the layout that keeps it to its share of the chat.
         #expect(costs.allSatisfy { $0 <= Self.firstFramesBudget }, "\(costs)")
         #expect(costs.dropFirst(2).allSatisfy { $0 <= Self.laterFrameBudget }, "\(costs)")
     }
 
-    static let firstFramesBudget = 40
-    static let laterFrameBudget = 25
+    static let firstFramesBudget = 42
+    static let laterFrameBudget = 26
 }

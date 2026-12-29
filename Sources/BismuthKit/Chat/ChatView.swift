@@ -156,7 +156,8 @@ struct TranscriptView<Host: ChatHost>: Component {
                                  onDeny: { id in host.deny(id) },
                                  onPictureHidden: { id, hidden in host.setPictureHidden(id, hidden: hidden) }).equatable()
                     case .replyPiece(let blockID, let block):
-                        ReplyPiece(blockID: blockID, block: block, imageProvider: imageProvider, lastOfRun: lastOfRun, top: top).equatable()
+                        ReplyPiece(blockID: blockID, block: block, imageProvider: imageProvider, opener: ui.linkOpener, lastOfRun: lastOfRun,
+                                   top: top).equatable()
                     case .time(let id, let date, let withDay):
                         TimeRow(id: id, date: date, withDay: withDay, day: day).spaced(top)
                     case .rerun(let blockID):

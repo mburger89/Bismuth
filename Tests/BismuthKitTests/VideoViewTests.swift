@@ -643,7 +643,7 @@ private final class StripHost: ChatHost {
             window.tick()
             window.tick()
             let strip = try window.element(identifier: "clip-strip-c-c1").frame
-            #expect(strip.size.width.value <= BlockStyle.bubbleWidth - 16, "open: \(open)")
+            #expect(strip.size.width.value <= BubbleMetrics.limit(column: 760) - 16, "open: \(open)")
             if sent <= 8 {
                 let last = try window.element(identifier: "clip-frame-c-c1-\(sent - 1)").frame
                 #expect(abs(strip.maxX.value - last.maxX.value) < 1.5, "no empty end, open: \(open)")

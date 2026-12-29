@@ -69,17 +69,18 @@ struct MarkdownText: Component, @MainActor Equatable {
     let blockID: String
     let text: String
     let cache: MarkdownCache
+    var opener = LinkOpener.standard
 
     static func == (l: MarkdownText, r: MarkdownText) -> Bool {
-        l.blockID == r.blockID && l.text == r.text && l.cache === r.cache
+        l.blockID == r.blockID && l.text == r.text && l.cache === r.cache && l.opener === r.opener
     }
 
     var content: some ElementGroup {
         let document = cache.document(for: blockID, text: text)
-        let blockID = blockID
+        let blockID = blockID, opener = opener
         VStack(alignment: .leading, spacing: bismuthMarkdownTheme.blockSpacing) {
             ForEach(document.blocks, id: \.id) { block in
-                MarkdownTopBlock(blockID: blockID, block: block).equatable()
+                MarkdownTopBlock(blockID: blockID, block: block, opener: opener).equatable()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -96,13 +97,20 @@ struct MarkdownTopBlock: Component, @MainActor Equatable {
     let block: MarkdownBlock
     /// The chat's picture drawer, for assistant answers only; `nil` draws pictures as alt text.
     var imageProvider: AnswerImageProvider?
+    /// Decides what a click on a link does.
+    var opener = LinkOpener.standard
 
     var content: some ElementGroup {
-        MarkdownBlockView(block).codeHighlighter(bismuthCodeHighlighter)
+        let view = MarkdownBlockView(block).codeHighlighter(bismuthCodeHighlighter)
             .markdownImageProvider(imageProvider)
             .markdownTheme(theme)
             .equatable()
-            .lineSpacing(lineSpacing)
+        // The action cannot be compared, so all below it is built again every frame: only where a link may be.
+        if SafeLink.mayHoldLink(block) {
+            view.environment(\.openURL, opener.action).lineSpacing(lineSpacing)
+        } else {
+            view.lineSpacing(lineSpacing)
+        }
     }
 
     /// A table's rows stay as they are: none of two lines is drawn. A fence inside a list or a quote takes the words'.
@@ -130,5 +138,7 @@ struct MarkdownTopBlock: Component, @MainActor Equatable {
         return theme
     }
 
-    static func == (l: MarkdownTopBlock, r: MarkdownTopBlock) -> Bool { l.blockID == r.blockID && l.block == r.block && l.imageProvider === r.imageProvider }
+    static func == (l: MarkdownTopBlock, r: MarkdownTopBlock) -> Bool {
+        l.blockID == r.blockID && l.block == r.block && l.imageProvider === r.imageProvider && l.opener === r.opener
+    }
 }

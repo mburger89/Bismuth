@@ -287,8 +287,8 @@ struct VideoStrip: Component, @MainActor Equatable {
         let height = Self.frameHeight(for: clip, width: width) + Self.captionHeight
         // The stored moments say how many there will be before the frames are worked out; a send may carry fewer.
         let count = Float(frames.isEmpty ? clip.moments.count : frames.count)
-        // Never wider than a bubble with its 8 pt margins: past that the strip scrolls inside.
-        let wide: Pixels = fits ? Pixels(min(count * width + max(0, count - 1) * spacing, BlockStyle.bubbleWidth - 16)) : .infinity
+        // Offered less than its frames need (a narrow bubble), the strip scrolls inside.
+        let wide: Pixels = fits ? Pixels(count * width + max(0, count - 1) * spacing) : .infinity
         ScrollView(.horizontal) {
             LazyHStack(alignment: .top, spacing: Pixels(spacing)) {
                 // A cell is its place and its picture: when the sent frames replace the stored ones, the cells are new and

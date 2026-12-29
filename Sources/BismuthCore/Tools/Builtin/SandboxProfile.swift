@@ -20,8 +20,9 @@ public enum SandboxProfile {
                             dataDirectory: URL = BismuthPaths.dataDirectory(),
                             tempDirectory: URL? = nil) -> String {
         let work = real(workDirectory.path, home: home, work: workDirectory)
-        let readable = scopes.readable.map { real($0, home: home, work: workDirectory) }
-        let writable = scopes.writable.map { real($0, home: home, work: workDirectory) }
+        // A folder spelled so that it has no usual path is not allowed at all.
+        let readable = scopes.readable.compactMap { PathScope.resolve($0, home: home, workDirectory: workDirectory)?.path }
+        let writable = scopes.writable.compactMap { PathScope.resolve($0, home: home, workDirectory: workDirectory)?.path }
         let temp = tempDirectory.map { real($0.path, home: home, work: workDirectory) }
 
         var out: [String] = ["(version 1)", "(deny default)"]
@@ -101,7 +102,8 @@ public enum SandboxProfile {
 
     /// The real path (symlinks followed, `/var` becomes `/private/var`), because the sandbox matches vnode paths.
     static func real(_ path: String, home: URL, work: URL) -> String {
-        PathScope.resolve(path, home: home, workDirectory: work).path
+        // A spelling with no usual path stays as written: the sandbox matches real paths only, so the rule matches nothing.
+        PathScope.resolve(path, home: home, workDirectory: work)?.path ?? path
     }
 
     /// An SBPL string literal: backslash and double quote escaped.
@@ -124,7 +126,9 @@ public enum SandboxProfile {
             var url = URL(fileURLWithPath: p)
             while url.path != "/" {
                 seen.insert(url.path)
-                url = url.deletingLastPathComponent()
+                let parent = url.deletingLastPathComponent()
+                guard parent.path.count < url.path.count else { break }
+                url = parent
             }
         }
         return seen.sorted()

@@ -306,6 +306,16 @@ extension ProcessSuites {
             #expect(viaLink.contains(bin.path))
         }
 
+        @Test(.timeLimit(.minutes(1))) func homeUnderAnotherSpellingIsNotExposed() throws {
+            let env = try Env(); defer { env.cleanup() }
+            let tool = env.home.appendingPathComponent("tool")
+            try Data("x".utf8).write(to: tool)
+            let real = try #require(realpath(tool.path, nil))
+            defer { free(real) }
+            let folders = MCPLaunch.executableFolders("/System/Volumes/Data" + String(cString: real), home: env.home)
+            #expect(folders.isEmpty, "\(folders)")
+        }
+
         @Test func symlinkedFoldersAreJudgedByTheirTarget() throws {
             let env = try Env(); defer { env.cleanup() }
             let fm = FileManager.default

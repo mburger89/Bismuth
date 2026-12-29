@@ -298,16 +298,17 @@ final class StubHost: ChatHost {
         #expect(eight <= none + 3)
     }
 
-    @Test func repliesAreAtMost520WideAndNarrowerWithTheWindow() async throws {
+    @Test func repliesTakeTheBubbleLimitAndNarrowWithTheWindow() async throws {
         let host = StubHost()
         host.log.appendUser("q")
         host.log.beginReply(modelName: "m")
         host.log.applyPiece("short\n\n```\n" + String(repeating: "long ", count: 80) + "\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |")
         let wide = try sized(host, width: 900)
         try await wide.runUntil { has(wide, "block-a2") }
-        #expect(try width(wide, "block-a2") == 520)
-        #expect(try width(wide, "block-a2-md1") == 520)
-        #expect(try width(wide, "block-a2-md2") == 520)
+        // Three quarters of the 860 pt column.
+        #expect(try width(wide, "block-a2") == 645)
+        #expect(try width(wide, "block-a2-md1") == 645)
+        #expect(try width(wide, "block-a2-md2") == 645)
         #expect(try width(wide, "bubble-u1") < 100, "a sent bubble hugs its text")
         let narrow = try sized(host, width: 420)
         try await narrow.runUntil { has(narrow, "block-a2") }
@@ -315,13 +316,13 @@ final class StubHost: ChatHost {
         #expect(try width(narrow, "block-a2-md1") == 380)
     }
 
-    @Test func aLongSentMessageStopsAt520() async throws {
+    @Test func aLongSentMessageStopsAtTheBubbleLimit() async throws {
         let host = StubHost()
         host.log.appendUser(String(repeating: "many words here ", count: 30))
         let window = try sized(host, width: 900)
         try await window.runUntil { has(window, "bubble-u1") }
-        #expect(try width(window, "bubble-u1") <= 520)
-        #expect(try width(window, "bubble-u1") > 400)
+        #expect(try width(window, "bubble-u1") <= 645)
+        #expect(try width(window, "bubble-u1") > 600)
         let bubble = try window.element(identifier: "bubble-u1").frame
         #expect(abs(Float(bubble.maxX.value) - 880) < 1, "on the right, one margin in")
     }

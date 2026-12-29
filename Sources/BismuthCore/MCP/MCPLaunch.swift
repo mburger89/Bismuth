@@ -106,10 +106,8 @@ public enum MCPLaunch {
         var folders: [String] = []
         var seen = Set<String>()
         var candidates = [path]
-        if let real = realpath(path, nil) {
-            candidates.append(String(cString: real))
-            free(real)
-        }
+        let followed = resolved(path)
+        if followed != path { candidates.append(followed) }
         for candidate in candidates {
             // Every folder is resolved before it is checked, as `make` resolves it later: a symlinked folder or parent
             // that points at home must be judged by where it lands.
@@ -125,9 +123,11 @@ public enum MCPLaunch {
         return folders
     }
 
+    /// Symlinks followed, and the usual spelling, so `isBroad` knows home however the path was written.
     private static func resolved(_ path: String) -> String {
         guard let real = realpath(path, nil) else { return path }
         defer { free(real) }
-        return String(cString: real)
+        let followed = String(cString: real)
+        return PathScope.usualSpelling(URL(fileURLWithPath: followed))?.path ?? followed
     }
 }

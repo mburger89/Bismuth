@@ -83,28 +83,26 @@ struct UserBubble: Component, @MainActor Equatable {
         let hover = $hovered
         let begin: @MainActor () -> Void = { ui.editDraft = text; ui.editingID = blockID }
         let shown = hovered || editFocused
-        return HStack(spacing: 0) {
-            Spacer(minLength: Pixels(40))
-            VStack(alignment: .trailing, spacing: 0) {
-                HStack(spacing: Pixels(6)) {
-                    // Edit keeps its place while a reply runs, so the message never wraps anew.
-                    if !editing {
-                        VStack(spacing: 0) {
-                            if editable {
-                                VStack(spacing: 0) {
-                                    VStack(spacing: 0) { IconButton(.edit, id: "edit-\(blockID)", action: begin) }
-                                        .focused($editFocused)
-                                }
-                                .opacity(shown ? 1 : 0)
+        return VStack(alignment: .trailing, spacing: 0) {
+            HStack(spacing: Pixels(6)) {
+                // Edit keeps its place while a reply runs, so the message never wraps anew.
+                if !editing {
+                    VStack(spacing: 0) {
+                        if editable {
+                            VStack(spacing: 0) {
+                                VStack(spacing: 0) { IconButton(.edit, id: "edit-\(blockID)", action: begin) }
+                                    .focused($editFocused)
                             }
+                            .opacity(shown ? 1 : 0)
                         }
-                        .frame(width: Pixels(28))
                     }
-                    if editing { editor } else { message(begin: editable ? begin : nil) }
+                    .frame(width: Pixels(28))
                 }
+                if editing { editor } else { message(begin: editable ? begin : nil) }
             }
-            .frame(maxWidth: Pixels(BubbleMetrics.maxWidth + (editing ? 0 : 34)), alignment: .trailing)
         }
+        // 34 is Edit's room beside the message; 40 stays free on the other side.
+        .bubbleWidth(extra: editing ? 0 : 34, reserve: 40, trailing: true)
         .onHover { hover.wrappedValue = $0 }
     }
 
@@ -296,9 +294,10 @@ struct ThinkingRow: Component, @MainActor Equatable {
                 }
             }
             .padding(inset(14, 12))
-            .frame(maxWidth: Pixels(BlockStyle.bubbleWidth), alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.thinkingTint)
             .clipShape(BubbleShape.shape(.reply, lastOfRun: lastOfRun))
+            .bubbleWidth()
         }
     }
 }
@@ -457,6 +456,6 @@ struct LoopPauseRow: Component, @MainActor Equatable {
         .padding(inset(BubbleMetrics.paddingH, 14))
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(alignment: .center) { BubbleShape.shape(.reply, lastOfRun: lastOfRun).fill(Color.bubbleFill) }
-        .frame(maxWidth: Pixels(BubbleMetrics.maxWidth), alignment: .leading)
+        .bubbleWidth()
     }
 }
