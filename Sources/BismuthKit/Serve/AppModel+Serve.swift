@@ -180,7 +180,7 @@ extension AppModel {
                 try await serveStore.save(settings)
                 serveSaveError = nil
             } catch {
-                serveSaveError = error.localizedDescription
+                serveSaveError = "Couldn\u{2019}t save these settings: \(error.localizedDescription)"
             }
         }
         await reconcileServe()
@@ -188,6 +188,8 @@ extension AppModel {
 
     /// Makes the host match the settings: off stops it; on starts it, and restarts it when the port or key changed.
     private func reconcileServe() async {
+        // An edit saved on the way out, as a typed port is, must not start the server again.
+        guard !isShuttingDown else { return }
         let wanted = serveSettings
         guard wanted.enabled else {
             if serveHost != nil { stopServing() }
@@ -196,7 +198,15 @@ extension AppModel {
         }
         var key: String?
         if wanted.requireKey {
-            key = serveKey() ?? makeServeKey()
+            key = serveKey()
+            if key == nil {
+                if serveSecrets.contains(Self.serveKeyAccount) {
+                    // Apps may be using it, so it is never replaced unasked.
+                    serveSaveError = Self.unreadableKeyReason
+                } else {
+                    key = makeServeKey()
+                }
+            }
             guard key != nil else {
                 // Never serve without the key the user asked for.
                 stopServing()
@@ -211,12 +221,23 @@ extension AppModel {
 
     // MARK: Key
 
+    static let unreadableKeyReason = "The key couldn\u{2019}t be read from the Keychain. Turn serving off and on to try again."
+
+    /// The key for the clipboard. Nil, with the reason shown, when it can't be read.
+    func serveKeyToCopy() -> String? {
+        if let key = serveKey() { return key }
+        serveSaveError = Self.unreadableKeyReason
+        return nil
+    }
+
     /// The stored API key, if one was made.
     public func serveKey() -> String? { serveSecrets.value(for: Self.serveKeyAccount) }
 
     /// A new key replaces the stored one; a running host that requires a key restarts with it.
     public func regenerateServeKey() {
         guard makeServeKey() != nil else { return }
+        serveSaveError = nil
+        serveKeyRevision += 1
         scheduleServe(save: nil)
     }
 
@@ -248,7 +269,7 @@ extension AppModel {
             let context = modelSettings(for: model).contextLength
             guard context < Self.serveMinimumContext else { return nil }
             return ServeContextWarning(modelID: model.id,
-                                       text: "\(model.displayName) is set to \(context / 1024)K context. Coding agents need 32K or more.")
+                                       text: "\(model.shownName) is set to \(context / 1024)K context. Coding agents need 32K or more.")
         }
     }
 }

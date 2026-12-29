@@ -352,7 +352,8 @@ private func isListChanged(_ event: RemoteEvent) -> Bool { event == .chatListCha
             #expect(f.app.current?.id == windowChat)
             // The phone is told it moved.
             let switched = await phone.waitForEvent { if case .chatSwitched = $0 { true } else { false } }
-            guard case .chatSwitched(let newID, _)? = switched else { Issue.record("no chatSwitched"); return }
+            guard case .chatSwitched(let newID, let title)? = switched else { Issue.record("no chatSwitched"); return }
+            #expect(title == ChatRecord.title(from: []))
             guard let snap = await snapshot(phone) else { Issue.record("no snapshot"); return }
             #expect(snap.chatID == newID)
             #expect(snap.chatID != id)

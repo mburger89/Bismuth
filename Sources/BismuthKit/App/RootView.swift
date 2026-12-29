@@ -5,7 +5,7 @@ import MetalUI
 /// The window's one root: the title island over the sidebar and chat islands, on the window backdrop.
 @MainActor
 public func rootView(app: AppModel) -> some Element {
-    VStack(spacing: 0) { RootView(app: app).equatable() }
+    VStack(spacing: 0) { RootView(app: app).equatable().windowRoot() }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
 }
 
@@ -15,6 +15,11 @@ struct RootView: Component {
     var content: some ElementGroup {
         let app = app
         let style = app.appearance
+        let question = app.quitQuestion
+        // Put away with no button is Cancel. A button's own action comes after this write, so this one waits a turn.
+        let asking = Binding(get: { app.quitQuestion != nil }, set: { shown in
+            if !shown { Task { @MainActor in app.answerQuit(false) } }
+        })
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 TitleIsland(app: app).equatable()
@@ -29,6 +34,10 @@ struct RootView: Component {
         .background(alignment: .center) { WindowBackdropView(style: style).equatable() }
         .windowTitleBarMetrics(height: Pixels(Float(style.titleBandHeight)),
                                controlsLeading: Pixels(Float(style.titleControlsLeading)))
+        .alert(question ?? "", isPresented: asking) {
+            Button("Quit Anyway", role: .destructive) { app.answerQuit(true) }
+            Button("Cancel", role: .cancel) {}
+        }
     }
 }
 
@@ -43,7 +52,8 @@ struct IslandRow: Component {
         HSplitView {
             SidebarView(app: app).equatable()
                 .island(style: style, identifier: "island.sidebar")
-                .frame(minWidth: Pixels(200), idealWidth: Pixels(260), maxWidth: Pixels(380))
+                .onGeometryChange(for: Float.self, of: { $0.size.width.value }) { app.sidebarWidth = $0 }
+                .frame(minWidth: Pixels(200), idealWidth: Pixels(320), maxWidth: Pixels(380))
             ChatPane(app: app).equatable()
                 .island(style: style, identifier: "island.chat")
                 .frame(minWidth: Pixels(420), maxWidth: .infinity)

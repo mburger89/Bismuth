@@ -3,7 +3,9 @@ import Foundation
 
 /// The numbered chat and model lists.
 public enum ListRenderer {
-    public static func chats(_ chats: [RemoteChat], width: Int, style: Style, now: Date) -> [String] {
+    /// `paused` is a chat known to wait for a person with nothing to approve. The list's rows don't say which do, so
+    /// only the chat the terminal is attached to can be named.
+    public static func chats(_ chats: [RemoteChat], width: Int, style: Style, now: Date, paused: UUID? = nil) -> [String] {
         if chats.isEmpty { return [style.apply(.dim, to: "No chats yet.")] }
         let width = max(Wrap.minimumWidth, width)
         let digits = String(chats.count).count
@@ -11,7 +13,7 @@ public enum ListRenderer {
         for (index, chat) in chats.enumerated() {
             let number = String(index + 1)
             let lead = (chat.isCurrent ? "* " : "  ") + String(repeating: " ", count: digits - number.count) + number + "  "
-            let (state, attrs) = stateText(chat, now: now)
+            let (state, attrs) = stateText(chat, now: now, paused: chat.id == paused)
             let title = Wrap.sanitizedLine(chat.title)
             let room = width - displayWidth(lead) - displayWidth(state) - 2
             if room >= 8 {
@@ -48,12 +50,12 @@ public enum ListRenderer {
         return lines
     }
 
-    private static func stateText(_ chat: RemoteChat, now: Date) -> (String, TextAttrs) {
+    private static func stateText(_ chat: RemoteChat, now: Date, paused: Bool) -> (String, TextAttrs) {
         switch chat.state {
         case .idle: ("idle · " + ago(chat.updatedAt, now: now), [])
         case .generating: ("generating", [])
         case .runningStep(let step, let limit): (limit > 0 ? "running · step \(step)/\(limit)" : "running · step \(step)", [])
-        case .awaitingApproval: ("waiting for approval", .yellow)
+        case .awaitingApproval: (paused ? "waiting for you" : "waiting for approval", .yellow)
         case .compacting: ("compacting", [])
         case .saveFailed: ("save failed", .red)
         }

@@ -221,8 +221,8 @@ private let slowReply = [String](repeating: "x", count: 40)
         defer { await r.finish() }
         // The steer lands after the policy decided to ask and before the prompt is registered.
         var steered = false
-        r.session.beforeApproval = { [unowned session = r.session] in
-            guard !steered else { return }
+        r.session.beforeApproval = { [weak session = r.session] in
+            guard !steered, let session else { return }
             steered = true
             if let id = session.submit("steer me", images: []).queuedID { _ = session.steerQueued(id) }
         }
@@ -255,8 +255,8 @@ private let slowReply = [String](repeating: "x", count: 40)
         let r = try await rig(replies: [slowReply, ["ok"]])
         defer { await r.finish() }
         var steered = false
-        r.session.beforeGenerate = { [unowned session = r.session] in
-            guard !steered else { return }
+        r.session.beforeGenerate = { [weak session = r.session] in
+            guard !steered, let session else { return }
             steered = true
             if let id = session.submit("steer me", images: []).queuedID { _ = session.steerQueued(id) }
         }

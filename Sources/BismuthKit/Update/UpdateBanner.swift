@@ -17,16 +17,27 @@ struct UpdateBanner: Component {
                          : "\(model.busySessionCount) chats are still replying. Restarting stops them.")
                         .font(size: 11).foregroundColor(.mutedInk)
                         .accessibilityIdentifier("update-restart-confirm-text")
-                    HStack(spacing: Pixels(8)) {
-                        Button("Restart anyway") { model.confirmRestart() }.accessibilityIdentifier("update-restart-confirm")
-                        Button("Cancel") { model.cancelRestart() }.accessibilityIdentifier("update-restart-cancel")
+                        .lineSpacing(TextSpacing.small)
+                    HStack(spacing: Pixels(6)) {
+                        Button("Restart anyway") { model.confirmRestart() }
+                            .buttonStyle(CardButtonStyle(fill: .buttonFill, sides: 8))
+                            .cornerRadius(Pixels(8))
+                            .accessibilityIdentifier("update-restart-confirm")
+                        Button("Cancel") { model.cancelRestart() }
+                            .buttonStyle(CardButtonStyle(fill: .buttonFill, sides: 8))
+                            .cornerRadius(Pixels(8))
+                            .accessibilityIdentifier("update-restart-cancel")
                     }
                 } else {
-                HStack(spacing: Pixels(8)) {
+                HStack(spacing: Pixels(6)) {
                     Button("Restart to update") { model.restartToUpdate() }
+                        .buttonStyle(CardButtonStyle(fill: .buttonFill, sides: 8))
+                        .cornerRadius(Pixels(8))
                         .accessibilityIdentifier("update-restart")
                     if model.notes != nil {
                         Button("Release notes") { model.showingNotes = true }
+                            .buttonStyle(CardButtonStyle(fill: .buttonFill, sides: 8))
+                            .cornerRadius(Pixels(8))
                             .accessibilityIdentifier("update-show-notes")
                     }
                 }
@@ -35,9 +46,10 @@ struct UpdateBanner: Component {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(inset(10, 8))
             .background(Color.cardFill)
-            .cornerRadius(Pixels(8))
+            .cornerRadius(Pixels(12))
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("update-banner")
+            .padding(inset(10, 6))   // here, so it goes when the row does
         }
     }
 }
@@ -58,12 +70,7 @@ struct UpdateNotesOverlay: Component {
                 HStack(spacing: 0) {
                     Text(title).font(size: 16).accessibilityIdentifier("update-notes-title")
                     Spacer()
-                    Button { model.showingNotes = false } label: {
-                        Image(systemName: "xmark").font(.system(size: 13)).padding(Pixels(4))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Close release notes")
-                    .accessibilityIdentifier("update-notes-close")
+                    IconButton(.close, help: "Close release notes", id: "update-notes-close") { model.showingNotes = false }
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
@@ -95,23 +102,32 @@ struct UpdateNotesOverlay: Component {
 struct UpdatesSection: Component {
     let model: UpdateModel
 
+    static let checkHelp = "Check for updates now"
+
     var content: some ElementGroup {
         let model = model
-        VStack(alignment: .leading, spacing: Pixels(8)) {
-            Toggle(isOn: Binding(get: { model.automaticChecks }, set: { model.setAutomaticChecks($0) })) {
-                Text("Check for updates automatically").font(size: 13)
+        let status = Self.status(model)
+        ScrollView {
+            SettingsPage(startsWithCard: true) {
+                SettingsCard {
+                    SettingsRow(title: "Check for updates automatically",
+                                isOn: Binding(get: { model.automaticChecks }, set: { model.setAutomaticChecks($0) }),
+                                id: "settings-update-automatic")
+                    SettingsRule()
+                    let checked = Self.lastChecked(model)
+                    // With nothing to report, the time line stands alone.
+                    SettingsRow(title: status.isEmpty ? checked : status, status: status.isEmpty ? nil : checked,
+                                titleInk: model.lastFailure == nil ? nil : .errorInk,
+                                titleID: status.isEmpty ? "settings-update-last-checked" : "settings-update-status",
+                                statusID: "settings-update-last-checked") {
+                        IconButton(.again, help: Self.checkHelp, id: "settings-update-check", isDisabled: model.isBusy) {
+                            model.checkForUpdates()
+                        }
+                    }
+                }
             }
-            .accessibilityIdentifier("settings-update-automatic")
-            Text(Self.status(model)).font(size: 11).foregroundColor(model.lastFailure == nil ? .mutedInk : .errorInk)
-                .accessibilityIdentifier("settings-update-status")
-            Text(Self.lastChecked(model)).font(size: 11).foregroundColor(.mutedInk)
-                .accessibilityIdentifier("settings-update-last-checked")
-            Button("Check for Updates\u{2026}") { model.checkForUpdates() }
-                .disabled(model.isBusy)
-                .accessibilityIdentifier("settings-update-check")
         }
-        .padding(Pixels(16))
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("settings-update-section")
     }

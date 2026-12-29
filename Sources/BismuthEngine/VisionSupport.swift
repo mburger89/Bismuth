@@ -238,12 +238,35 @@ final class VisionSupport: @unchecked Sendable {
     }
 
     /// Encodes and decodes one chunk into sequence 0 at `position`; returns the position after it and the status.
+    /// `onDecoded` is called after each decoded sub-batch of a picture or video, with the embeddings it held, until it
+    /// returns false; the chunk is decoded in full either way. It is not called with `logitsLast`, which only
+    /// `mtmd_helper_eval_chunk_single` takes.
     func evaluate(chunk index: Int, of prompt: MediaPrompt, context lctx: OpaquePointer, position: Int, batchSize: Int,
-                  logitsLast: Bool) -> (next: Int, status: Int32) {
+                  logitsLast: Bool, onDecoded: ((mtmd_helper_embd_batch) -> Bool)? = nil) -> (next: Int, status: Int32) {
         guard let chunk = mtmd_input_chunks_get(prompt.chunks, index) else { return (position, -1) }
         // new_n_past is accumulated into, not assigned: it must start at the position the chunk is decoded at.
         var next = llama_pos(position)
-        let status = mtmd_helper_eval_chunk_single(context, lctx, chunk, llama_pos(position), 0, Int32(batchSize), logitsLast, &next)
+        guard let onDecoded, !logitsLast, mtmd_input_chunk_get_type(chunk) != MTMD_INPUT_CHUNK_TYPE_TEXT else {
+            let status = mtmd_helper_eval_chunk_single(context, lctx, chunk, llama_pos(position), 0, Int32(batchSize), logitsLast, &next)
+            return (Int(next), status)
+        }
+        // The same two steps the helper takes, with a callback between the sub-batches.
+        let encoded = mtmd_encode_chunk(context, chunk)
+        guard encoded == 0 else { return (position, encoded) }
+        final class Observer {
+            var call: ((mtmd_helper_embd_batch) -> Bool)?
+            init(_ call: @escaping (mtmd_helper_embd_batch) -> Bool) { self.call = call }
+        }
+        let observer = Observer(onDecoded)
+        let status = withExtendedLifetime(observer) {
+            mtmd_helper_decode_image_chunk(context, lctx, chunk, mtmd_get_output_embd(context), llama_pos(position), 0,
+                                           Int32(batchSize), &next, { batch, data in
+                guard let batch, let data else { return 0 }
+                let observer = Unmanaged<Observer>.fromOpaque(data).takeUnretainedValue()
+                if observer.call?(batch.pointee) == false { observer.call = nil }
+                return 0  // never fail the decode for the observer
+            }, Unmanaged.passUnretained(observer).toOpaque())
+        }
         return (Int(next), status)
     }
 }

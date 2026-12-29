@@ -107,7 +107,7 @@ public final class MCPServerManager {
             for tool in entry.tools where !config.disabledTools.contains(tool.name) {
                 out.append(MCPToolHandle(serverID: config.id, server: config.name, descriptor: tool,
                                          outsideContent: config.outsideContent,
-                                         unsandboxed: config.sandbox.unsandboxed || (!scopes.sandbox && Self.isStdio(config)),
+                                         unsandboxed: Self.isStdio(config) && (config.sandbox.unsandboxed || !scopes.sandbox),
                                          safe: config.safeTools.contains(tool.name)))
             }
         }

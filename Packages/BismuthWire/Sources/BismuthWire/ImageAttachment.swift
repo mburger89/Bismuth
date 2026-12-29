@@ -10,8 +10,10 @@ public struct ImageAttachment: Codable, Sendable, Equatable, Identifiable {
     public var pixelWidth: Int
     public var pixelHeight: Int
     public var byteCount: Int
-    /// Text read from the image; nil until recognised.
+    /// Text read from the image; nil until recognised, and when the read failed.
     public var recognizedText: String?
+    /// True when reading the text failed, which is not the same as finding none. Encoded only when set.
+    public var textUnreadable: Bool?
     /// What this image's message last carried to the model: true when the image itself went, false when only the text
     /// read from it did. nil until a send has decided (and in chats from before images). Stored with the block, so the
     /// thumbnail's `seen` / `text only` badge survives reopening the chat. Encoded only when set.
@@ -21,8 +23,9 @@ public struct ImageAttachment: Codable, Sendable, Equatable, Identifiable {
     public var clip: VideoClip?
 
     public init(id: UUID = UUID(), name: String, file: String, pixelWidth: Int, pixelHeight: Int, byteCount: Int,
-                recognizedText: String? = nil, sentAsImage: Bool? = nil, clip: VideoClip? = nil) {
+                recognizedText: String? = nil, textUnreadable: Bool? = nil, sentAsImage: Bool? = nil, clip: VideoClip? = nil) {
         self.clip = clip
+        self.textUnreadable = textUnreadable
         self.id = id
         self.name = name
         self.file = file
@@ -162,6 +165,12 @@ public struct VideoClip: Codable, Sendable, Equatable {
 }
 
 extension ImageAttachment {
+    /// Keeps what a read of the text gave; nil means it failed.
+    public mutating func keepText(_ text: String?) {
+        recognizedText = text
+        textUnreadable = text == nil ? true : nil
+    }
+
     /// Every file this attachment keeps: its own and each frame of its clip.
     public var allFiles: [String] { [file] + (clip?.frameFiles ?? []).filter { $0 != file } }
 }

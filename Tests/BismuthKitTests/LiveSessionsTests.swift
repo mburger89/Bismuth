@@ -3,8 +3,8 @@ import BismuthCore
 import Foundation
 import Testing
 
-private func callText(_ name: String) -> String {
-    let data = try! JSONSerialization.data(withJSONObject: ["name": name, "arguments": [String: Any]()])
+private func callText(_ name: String) throws -> String {
+    let data = try JSONSerialization.data(withJSONObject: ["name": name, "arguments": [String: Any]()])
     return "<tool_call>\n\(String(decoding: data, as: UTF8.self))\n</tool_call>"
 }
 
@@ -121,6 +121,7 @@ private func callText(_ name: String) -> String {
             let switching = Task { await f.app.select(model: medium) }
             // The moment the stop has let the background session go, open the chat from a phone connection.
             #expect(await waitUntil(timeout: .seconds(20)) { !a.isGenerating })
+            await f.app.flushSaves()   // it goes once it is saved
             #expect(f.app.sessionFor(a.id) == nil, "dropped: nobody held it")
             let reopened = try #require(await f.app.holdSession(a.id, by: .connection(9)))
             #expect(noticeTexts(reopened) == ["Stopped: the model changed."], "the notice was written before the drop and saved")
@@ -156,8 +157,8 @@ private func callText(_ name: String) -> String {
             f.app.newChat()
             #expect(f.app.sessionFor(a.id) === a, "kept while its reply runs")
             #expect(await waitUntil { !a.isGenerating })
+            await f.app.flushSaves()   // it goes once it is saved
             #expect(f.app.sessionFor(a.id) == nil)
-            await f.app.flushSaves()
             #expect((try? await f.chats.load(a.id)) != nil)
             // A held chat stays; a released idle one goes.
             let held = try #require(await f.app.holdSession(a.id, by: .connection(7)))

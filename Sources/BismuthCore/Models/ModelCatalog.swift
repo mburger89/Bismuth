@@ -128,6 +128,8 @@ public struct ModelCatalog: Sendable {
             let failedPlace = isInFailedRoot(old, failedRoots)
                 || isOfflineAdded(old, places: uniqueAdded, among: failedPlaces)
             guard missingPlace || (failedPlace && !Self.isCertainlyGone(old.fileURL, fm)) else { continue }
+            // An older build listed drafters.
+            guard old.info?.architecture != Self.drafterArchitecture else { continue }
             guard listed.insert(Self.realPath(old.fileURL)).inserted else { continue }
             old.isOffline = true
             byID[old.id] = old
@@ -276,6 +278,7 @@ public struct ModelCatalog: Sendable {
             let entryID = id(Location(relative: relative, absolute: url.path))
             let shards = Self.shards(of: url, firstSize: stat.size)
             var info = loadInfo(url, stat: stat, expectedSize: shards.totalSize, cached: cache[entryID])
+            guard !Self.isDrafter(info, url: url) else { return }
             if requireChatTemplate {
                 guard let template = info?.chatTemplate,
                       !template.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -288,6 +291,7 @@ public struct ModelCatalog: Sendable {
                                    fileURL: url, info: info, modifiedAt: stat.modified,
                                    unavailableReason: shards.missing)
             attachProjector(&entry, siblingFolder: url.deletingLastPathComponent(), ollamaLayer: nil, fm: fm)
+            attachMTP(&entry, siblingFolder: url.deletingLastPathComponent(), fm: fm)
             result.entries.append(entry)
         })
         result.failed = result.failed || outcome.failed
@@ -320,6 +324,10 @@ public struct ModelCatalog: Sendable {
             }
             let shards = Self.shards(of: url, firstSize: fileStat.size)
             var gguf = loadInfo(url, stat: fileStat, expectedSize: shards.totalSize, cached: cache[entryID])
+            guard !Self.isDrafter(gguf, url: url) else {
+                result.problem = "This file helps another model guess. It isn\u{2019}t a chat model."
+                return result
+            }
             guard gguf != nil else {
                 result.problem = "Bismuth can\u{2019}t read this file as a GGUF model."
                 return result
@@ -329,6 +337,7 @@ public struct ModelCatalog: Sendable {
                                    source: .folder, fileURL: url, info: gguf, modifiedAt: fileStat.modified,
                                    unavailableReason: shards.missing)
             attachProjector(&entry, siblingFolder: url.deletingLastPathComponent(), ollamaLayer: nil, fm: fm)
+            attachMTP(&entry, siblingFolder: url.deletingLastPathComponent(), fm: fm)
             result.entries = [entry]
             return result
         }
@@ -421,6 +430,9 @@ public struct ModelCatalog: Sendable {
         return FileStat(size: Int64(size), modified: modified, isDirectory: values.isDirectory ?? false)
     }
 
+    /// The size of the file at `url`, of its target when it is a link; 0 when it cannot be read.
+    public static func fileBytes(at url: URL) -> UInt64 { stat(url).map { UInt64($0.size) } ?? 0 }
+
     /// The path with every link resolved; the path itself when that fails.
     static func realPath(_ url: URL) -> String {
         guard let resolved = realpath(url.path, nil) else { return url.path }
@@ -435,11 +447,23 @@ public struct ModelCatalog: Sendable {
         return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
     }
 
+    /// The architecture of a DFlash drafter: it only guesses for another model, so it is never listed as a chat model.
+    private static let drafterArchitecture = "dflash"
+
+    /// `info` is nil when the header lacks what a chat model needs; the architecture alone still says what the file is.
+    private static func isDrafter(_ info: GGUFInfo?, url: URL) -> Bool {
+        (info?.architecture ?? (try? GGUFReader.architecture(url: url))) == drafterArchitecture
+    }
+
     static func isListableGGUF(_ name: String) -> Bool {
         let lower = name.lowercased()
         // mmproj files are projectors and mtp-* files are speculative-decoding heads; neither is a chat model.
         guard lower.hasSuffix(".gguf"), !lower.contains("mmproj"), !lower.hasPrefix("mtp-") else { return false }
-        // Split models: only the first shard is listed.
+        return isFirstShard(lower)
+    }
+
+    /// False for the second and later parts of a split file. `lower` is the lowercased file name.
+    private static func isFirstShard(_ lower: String) -> Bool {
         if let range = lower.range(of: #"-(\d{5})-of-(\d{5})\.gguf$"#, options: .regularExpression) {
             let digits = lower[range].dropFirst().prefix(5)
             return Int(digits) == 1
@@ -509,6 +533,10 @@ public struct ModelCatalog: Sendable {
            cached?.fileURL == url, cachedInfo.lazyScanVersion == Self.lazyScanVersion {
             return cachedInfo
         }
+        return Self.readInfo(url)
+    }
+
+    private static func readInfo(_ url: URL) -> GGUFInfo? {
         guard var info = try? GGUFReader.read(url: url) else { return nil }
         if GGUFReader.lazyArchitectures.contains(info.architecture) {
             info.lazyBytes = (Self.shardURLs(of: url, existing: true) ?? [url]).reduce(0) {
@@ -517,12 +545,103 @@ public struct ModelCatalog: Sendable {
         } else {
             info.lazyBytes = 0
         }
-        info.lazyScanVersion = Self.lazyScanVersion
+        do {
+            info.hasMTP = try Self.builtInMTP(url, architecture: info.architecture)
+            info.lazyScanVersion = Self.lazyScanVersion
+        } catch {
+            // Not "no MTP": without a scan version the file is read again at the next scan.
+            info.hasMTP = nil
+            info.lazyScanVersion = nil
+        }
         return info
     }
 
-    /// Bump when the lazy-tensor scan changes; cached entries from an older one are re-read. 2: every shard is read. 3: also reads general.sampling.*.
-    static let lazyScanVersion = 3
+    /// Bump when the lazy-tensor scan or what else is read into `GGUFInfo` changes; cached entries from an older one are
+    /// re-read. 2: every shard is read. 3: also reads general.sampling.*. 4: also looks for a built-in MTP layer.
+    static let lazyScanVersion = 4
+
+    /// The architectures that carry MTP inside the model, and those that take it from a file beside the model. Explicit
+    /// because other families drive MTP differently in llama.cpp.
+    private static let builtInMTPArchitectures: Set<String> = ["qwen35", "qwen35moe"]
+    private static let besideMTPArchitecture = "qwen4exp"
+    private static let mtpTensorSuffix = "nextn.eh_proj.weight"
+
+    /// Whether the model at `url` carries an MTP layer; nil, without opening the file, for other architectures. Throws when
+    /// a file cannot be read and no other part has the layer.
+    private static func builtInMTP(_ url: URL, architecture: String) throws -> Bool? {
+        guard builtInMTPArchitectures.contains(architecture) else { return nil }
+        // Some files keep the key and drop the tensors, so both are checked.
+        guard let layers = try GGUFReader.integer("\(architecture).nextn_predict_layers", url: url), layers > 0 else {
+            return false
+        }
+        return try anyShardHasMTPTensor(url)
+    }
+
+    /// Whether a part of the model at `url` (the file itself when it is not split) holds the MTP tensor.
+    private static func anyShardHasMTPTensor(_ url: URL) throws -> Bool {
+        var failure: (any Error)?
+        for shard in shardURLs(of: url, existing: true) ?? [url] {
+            do {
+                if try GGUFReader.hasTensor(suffix: mtpTensorSuffix, url: shard) { return true }
+            } catch {
+                failure = error
+            }
+        }
+        if let failure { throw failure }
+        return false
+    }
+
+    private func attachMTP(_ entry: inout ModelEntry, siblingFolder: URL?, fm: FileManager) {
+        entry.mtp = Self.mtpSource(entry.info, model: entry.fileURL, siblingFolder: siblingFolder, fm: fm)
+    }
+
+    private static func mtpSource(_ info: GGUFInfo?, model: URL, siblingFolder: URL?, fm: FileManager) -> MTPSource? {
+        if info?.hasMTP == true { return .builtIn }
+        guard info?.architecture == besideMTPArchitecture, let folder = siblingFolder else { return nil }
+        return siblingMTP(of: model, in: folder, fm: fm)
+    }
+
+    /// What a scan would find about the GGUF model at `url` alone, for the bench: its metadata, its MTP layer and a
+    /// projector beside it. Nil when the file cannot be read.
+    public static func inspect(modelAt url: URL) -> ModelEntry? {
+        let fm = FileManager.default
+        guard let found = stat(url), var info = readInfo(url) else { return nil }
+        info.fileSize = shards(of: url, firstSize: found.size).totalSize
+        let folder = url.deletingLastPathComponent()
+        return ModelEntry(id: folderKey(url), displayName: url.lastPathComponent, source: .folder, fileURL: url, info: info,
+                          projectorURL: siblingProjector(in: folder, fm: fm),
+                          mtp: mtpSource(info, model: url, siblingFolder: folder, fm: fm))
+    }
+
+    /// The smallest `mtp-*.gguf` in `folder` that is named for `model` and really holds an MTP layer for it. Only files
+    /// with a matching name are opened, smallest first. A split one is named by its first part, needs every part and
+    /// counts them all.
+    private static func siblingMTP(of model: URL, in folder: URL, fm: FileManager) -> MTPSource? {
+        guard let names = try? fm.contentsOfDirectory(atPath: folder.path) else { return nil }
+        let base = mtpBaseName(model.lastPathComponent)
+        let candidates = names.compactMap { name -> (url: URL, size: Int64)? in
+            let lower = name.lowercased()
+            guard lower.hasPrefix("mtp-"), lower.hasSuffix(".gguf"), isFirstShard(lower), mtpBaseName(name) == base else {
+                return nil
+            }
+            let url = folder.appendingPathComponent(name)
+            guard let first = stat(url) else { return nil }
+            let shards = shards(of: url, firstSize: first.size)
+            return shards.missing == nil ? (url, shards.totalSize) : nil
+        }
+        let found = candidates.sorted { ($0.size, $0.url.lastPathComponent) < ($1.size, $1.url.lastPathComponent) }.first {
+            (try? GGUFReader.architecture(url: $0.url)) == besideMTPArchitecture
+                && (try? anyShardHasMTPTensor($0.url)) == true
+        }
+        return found.map { .file($0.url, bytes: UInt64($0.size)) }
+    }
+
+    /// The model a GGUF file name belongs to, for pairing an `mtp-` file with its model: lowercased, without `.gguf`, a
+    /// leading `mtp-`, the shard number and the quantization.
+    static func mtpBaseName(_ fileName: String) -> String {
+        let name = strippedStem(fileName).lowercased()
+        return name.hasPrefix("mtp-") ? String(name.dropFirst("mtp-".count)) : name
+    }
 
     /// For a first shard `<base>-00001-of-0000N.gguf`: all N shard URLs, `first` first (only those that exist when
     /// `existing`); nil for any other file. The one place the shard naming lives.
@@ -602,13 +721,15 @@ public struct ModelCatalog: Sendable {
             let namespace = parts[1], name = parts[2], tag = parts[3]
             let label = namespace == "library" ? "\(name):\(tag)" : "\(namespace)/\(name):\(tag)"
             let entryID = "ollama:\(label)"
-            var entry = ModelEntry(id: entryID, displayName: label, source: .ollama, fileURL: blob,
-                                   info: loadInfo(blob, stat: stat, cached: cache[entryID]),
+            let info = loadInfo(blob, stat: stat, cached: cache[entryID])
+            guard !Self.isDrafter(info, url: blob) else { return }
+            var entry = ModelEntry(id: entryID, displayName: label, source: .ollama, fileURL: blob, info: info,
                                    modifiedAt: stat.modified)
             let projectorBlob = projectorLayer.map {
                 resolved.appendingPathComponent("blobs/" + $0.digest.replacingOccurrences(of: ":", with: "-"))
             }
             attachProjector(&entry, siblingFolder: nil, ollamaLayer: projectorBlob, fm: fm)
+            attachMTP(&entry, siblingFolder: nil, fm: fm)
             result.entries.append(entry)
         })
         result.failed = result.failed || outcome.failed

@@ -19,8 +19,8 @@ import Testing
         }
     }
 
-    private func call(_ path: String) -> String {
-        let data = try! JSONSerialization.data(withJSONObject: ["name": "read_file", "arguments": ["path": path]])
+    private func call(_ path: String) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: ["name": "read_file", "arguments": ["path": path]])
         return "<tool_call>\n\(String(decoding: data, as: UTF8.self))\n</tool_call>"
     }
 
@@ -29,7 +29,7 @@ import Testing
             .appendingPathComponent("bismuth-hide-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         for i in 0..<reads { try ComposerImageTests.png(width: 40 + i, height: 30).write(to: folder.appendingPathComponent("p\(i).png")) }
-        let replies = (0..<reads).map { [call(folder.appendingPathComponent("p\($0).png").path)] } + [["Done."]]
+        let replies = try (0..<reads).map { [try call(folder.appendingPathComponent("p\($0).png").path)] } + [["Done."]]
         let f = try AppFixture(script: ["replies": replies, "delayMs": 1, "canSeeImages": true],
                                tools: ToolRegistry(tools: [ReadFileTool()]))
         do {

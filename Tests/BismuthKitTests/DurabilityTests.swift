@@ -6,7 +6,8 @@ import Testing
 /// Never lose a turn: saves on send and while streaming, quit and delete mid-reply, failures that show, settings that apply.
 @MainActor
 @Suite struct DurabilityTests {
-    private static let slow: [String: Any] = ["tokens": (0..<400).map { $0 % 2 == 0 ? "tok " : "tik " }, "delayMs": 5]
+    /// 40 s of reply: still running however late a loaded machine looks.
+    private static let slow: [String: Any] = ["tokens": (0..<400).map { $0 % 2 == 0 ? "tok " : "tik " }, "delayMs": 100]
 
     private func onDisk(_ f: AppFixture, _ id: UUID) async -> ChatRecord? { try? await f.chats.load(id) }
 
@@ -41,7 +42,7 @@ import Testing
             let session = try #require(f.app.current)
             session.send("go")
             var partial: String?
-            for _ in 0..<300 where partial == nil {
+            for _ in 0..<3_000 where partial == nil {
                 if let record = await onDisk(f, session.id) { partial = assistantText(record) }
                 try? await Task.sleep(for: .milliseconds(10))
             }
@@ -180,9 +181,13 @@ import Testing
             let session = try #require(f.app.current)
             await f.send("one")
             await f.app.select(model: medium)
+            // Hold the engine, so medium cannot have started to answer when the file is read.
+            let other = EngineTurnLine.Holder(id: UUID(), label: "Chat", isChat: true)
+            #expect(await f.app.turnLine.take(other))
             session.send("two")                       // user block saved at once, before medium has answered
             await f.app.flushSaves()
             #expect(try await f.chats.load(session.id).modelID == small.id)
+            f.app.turnLine.release(other.id)
             _ = await waitUntil { !session.isGenerating }
             await f.app.flushSaves()
             #expect(try await f.chats.load(session.id).modelID == medium.id)
@@ -274,7 +279,10 @@ import Testing
     }
 
     @Test func quitIsBoundedWhenTheHelperIgnoresCancel() async throws {
+        #expect(AppModel.replyStopLimit <= .seconds(3))
         var script = Self.slow
+        // A reply of over 100 s: a quit that waited for it can't come in under the 12 s below, however busy the Mac is.
+        script["delayMs"] = 25
         script["tokens"] = (0..<4000).map { $0 % 2 == 0 ? "tok " : "tik " }
         script["ignoreCancel"] = true
         try await withFixture(script: script) { f in
@@ -285,11 +293,14 @@ import Testing
             #expect(await waitUntil { session.log.blocks.contains { if case .assistantText = $0 { true } else { false } } })
             let started = ContinuousClock.now
             await f.app.shutdown()
-            #expect(ContinuousClock.now - started < .seconds(5))
+            // Only that the limit is used at all: its length is checked above, and a busy Mac adds seconds.
+            #expect(ContinuousClock.now - started < .seconds(12))
             #expect(!session.isGenerating)
             let record = try await f.chats.load(session.id)
             #expect(record.blocks.first == .user(id: "u1", text: "hang on"))
             #expect(assistantText(record)?.hasPrefix("tok") == true)
+            // At 4 characters each 25 ms, this is 12 s of the reply.
+            #expect((assistantText(record)?.count ?? .max) < 2000, "the reply was cut off, not waited for")
             #expect(await f.engine.state != .ready, "the helper process is gone")
         }
     }

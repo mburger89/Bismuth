@@ -73,8 +73,10 @@ enum HLGToneMap {
             sceneLight.withUnsafeBufferPointer { sceneBuffer in
             knots.withUnsafeBufferPointer { curveBuffer in
             srgbCode.withUnsafeBufferPointer { codeBuffer in
-                let p = Pointers(source: source, target: out.baseAddress!, scene: sceneBuffer.baseAddress!,
-                                 curve: curveBuffer.baseAddress!, code: codeBuffer.baseAddress!)
+                guard let target = out.baseAddress, let scene = sceneBuffer.baseAddress,
+                      let curve = curveBuffer.baseAddress, let code = codeBuffer.baseAddress
+                else { preconditionFailure("the picture and the tables are never empty") }
+                let p = Pointers(source: source, target: target, scene: scene, curve: curve, code: code)
                 DispatchQueue.concurrentPerform(iterations: bands) { band in
                     for y in (height * band / bands)..<(height * (band + 1) / bands) {
                         var inp = p.source + y * rowWords

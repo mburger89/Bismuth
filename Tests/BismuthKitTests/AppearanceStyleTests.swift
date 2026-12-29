@@ -46,7 +46,7 @@ import Testing
         let s = AppearanceStyle.defaults
         var off = s
         off.glass = false
-        for hex: UInt32 in [0xE4E6EB, 0x0E1015, 0xFAFAFB, 0x16181D] {
+        for hex: UInt32 in [0xD3D6DD, 0x191A21, 0xFFFFFF, 0x282A36] {
             let c = Rgba(hex: hex)
             // Window: tint 0.95, black shade 0.20 over it.
             let tint = 0.95, shade = 0.20
@@ -79,7 +79,7 @@ import Testing
     @Test func newFillsKeepTextReadable() {
         for dark in [false, true] {
             // Primary text is the theme's textPrimary: the scheme's theme, which the test environment cannot select.
-            let ink = [resolve(.mutedInk, dark: dark), (dark ? Theme.dark : Theme.light).textPrimary.toRgba()]
+            let ink = [resolve(.mutedInk, dark: dark), (dark ? Theme.bismuthDark : Theme.bismuthLight).textPrimary.toRgba()]
             for fill in [Color.islandFill, .cardFill, .controlFill] {
                 let f = resolve(fill, dark: dark)
                 for text in ink { #expect(contrast(text, f) >= 4.5, "dark \(dark) \(text) on \(f) = \(contrast(text, f))") }
@@ -101,12 +101,12 @@ import Testing
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let file = dir.appendingPathComponent("settings.json")
-        #expect(SettingsStore.savedGlass(in: file), "absent: on")
+        #expect(!SettingsStore.savedGlass(in: file), "absent: off")
         try Data(#"{"glass":false}"#.utf8).write(to: file)
         #expect(!SettingsStore.savedGlass(in: file))
         try Data(#"{"glass":true}"#.utf8).write(to: file)
         #expect(SettingsStore.savedGlass(in: file))
         try Data("not json".utf8).write(to: file)
-        #expect(SettingsStore.savedGlass(in: file), "unreadable: on")
+        #expect(!SettingsStore.savedGlass(in: file), "unreadable: off")
     }
 }

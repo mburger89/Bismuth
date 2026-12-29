@@ -112,7 +112,7 @@ import Testing
         #expect(!out.isError)
         #expect(out.text == "Frames from 0:00 to 0:12 of \"trip.mp4\", 0:12.")
         let clip = try #require(out.clipForModel)
-        #expect(clip.moments.count > 0 && clip.moments.count <= WatchVideoTool.maxMoments)
+        #expect(!clip.moments.isEmpty && clip.moments.count <= WatchVideoTool.maxMoments)
         #expect(clip.start == 0 && abs(clip.end - 12) < 0.5)
         #expect(clip.pixelWidth == 320 && clip.pixelHeight == 180)
         #expect(clip.sourcePath == nil)

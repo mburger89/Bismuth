@@ -46,6 +46,16 @@ extension ProcessSuites {
             return try JSONDecoder().decode(MCPSettings.self, from: Data(contentsOf: mcpFile(f)))
         }
 
+        /// Scrolls the editor until `id` is whole.
+        private func reveal(_ w: TestWindow, _ id: String) throws {
+            for _ in 0..<40 {
+                let e = try w.element(identifier: id)
+                if e.visibleFrame.size.height == e.frame.size.height { return }
+                try w.scroll(w.element(identifier: "settings.mcp.editor.scroll"), byDeltaX: 0, deltaY: -80)
+                w.tick()
+            }
+        }
+
         /// A server that never starts: it is switched off.
         private func quiet(_ name: String) -> MCPServerConfig {
             MCPServerConfig(name: name, transport: .stdio(MCPStdio(command: "/nonexistent/mcp")), enabled: false)
@@ -145,6 +155,7 @@ extension ProcessSuites {
                 let w = try await openMCPTab(f)
                 try w.click(w.element(identifier: "settings.mcp.add"))
                 try await w.runUntil { has(w, id: "settings.mcp.editor.unsandboxed") }
+                try reveal(w, "settings.mcp.editor.unsandboxed")
                 try w.click(w.element(identifier: "settings.mcp.editor.unsandboxed"))
                 try await w.runUntil { w.presentedAlert != nil }
                 let alert = try #require(w.presentedAlert)
@@ -158,6 +169,59 @@ extension ProcessSuites {
                 try await w.runUntil { w.presentedAlert != nil }
                 try w.respondToAlert(button: "Run without the sandbox")
                 try await w.runUntil { has(w, id: "settings.mcp.editor.unsandboxedBadge") }
+            }
+        }
+
+        /// The sandbox is for local programs only, and switching the kind there and back keeps its values.
+        @Test func aWebAddressHasNoSandbox() async throws {
+            try await withFixture(withModels: false) { f in
+                var server = quiet("docs")
+                server.sandbox = MCPSandbox(network: false, readable: ["/tmp/r"])
+                f.app.updateMCP { $0.servers = [server] }
+                await f.app.flushMCP()
+                let w = try await openMCPTab(f)
+                try w.click(w.element(identifier: "settings.mcp.row.docs.edit"))
+                try await w.runUntil { has(w, id: "settings.mcp.editor.network") }
+                try w.click(w.element(label: "Web address"))
+                try await w.runUntil { has(w, id: "settings.mcp.editor.url") }
+                for id in ["network", "readable.add", "writable.add", "unsandboxed", "readable.remove.0"] {
+                    #expect(!has(w, id: "settings.mcp.editor.\(id)"), "\(id)")
+                }
+                try w.click(w.element(label: "Local program"))
+                try await w.runUntil { has(w, id: "settings.mcp.editor.readable.remove.0") }
+                try type(w, "https://example.com/mcp", into: "settings.mcp.editor.command")
+                try w.click(w.element(identifier: "settings.mcp.editor.save"))
+                try await w.runUntil { !has(w, id: "settings.mcp.editor.save") }
+                let saved = try #require(f.app.mcpSettings.servers.first)
+                #expect(saved.sandbox.network == false && saved.sandbox.readable == ["/tmp/r"])
+            }
+        }
+
+        @Test func aWebServerIsNeverShownAsUnsandboxed() async throws {
+            try await withFixture(withModels: false) { f in
+                let web = MCPServerConfig(name: "docs", transport: .http(MCPHTTP(url: "https://example.com/mcp")), enabled: false,
+                                          sandbox: MCPSandbox(unsandboxed: true))
+                var local = quiet("files")
+                local.sandbox = MCPSandbox(unsandboxed: true)
+                f.app.updateMCP { $0.servers = [web, local] }
+                await f.app.flushMCP()
+                let w = try await openMCPTab(f)
+                try await w.runUntil { has(w, id: "settings.mcp.row.files.unsandboxed") }
+                #expect(!has(w, id: "settings.mcp.row.docs.unsandboxed"))
+            }
+        }
+
+        @Test func theFoundSheetOpensWithoutAFocusedTimeout() async throws {
+            try await withFixture(withModels: false) { f in
+                try await foundFixtures(f)
+                let w = try await openMCPTab(f)
+                try await w.runUntil { has(w, id: "settings.mcp.found.sketch.details") }
+                try await openDetails(w, "sketch")
+                for _ in 0..<10 { w.tick(); try await Task.sleep(for: .milliseconds(10)) }
+                #expect(try !w.element(identifier: "settings.mcp.editor.timeout").isFocused)
+                try w.click(w.element(identifier: "settings.mcp.editor.timeout"))
+                w.tick()
+                #expect(try w.element(identifier: "settings.mcp.editor.timeout").isFocused)
             }
         }
 
@@ -218,12 +282,9 @@ extension ProcessSuites {
                 try w.click(w.element(identifier: "settings.mcp.row.files.edit"))
                 try await w.runUntil { has(w, id: "settings.mcp.tool.echo.safe") }
                 #expect(has(w, id: "settings.mcp.tool.add.safe"))
-                // The tools sit below the fold of the sheet: scroll them into view.
-                for _ in 0..<12 where (try? w.element(identifier: "settings.mcp.tool.echo.safe").visibleFrame.size.height.value) ?? 0 < 1 {
-                    try w.scroll(w.element(identifier: "settings.mcp.editor.name"), byDeltaX: 0, deltaY: -200)
-                    w.tick()
-                }
+                try reveal(w, "settings.mcp.tool.echo.safe")
                 try w.click(w.element(identifier: "settings.mcp.tool.echo.safe"))
+                try reveal(w, "settings.mcp.tool.add.enabled")
                 try w.click(w.element(identifier: "settings.mcp.tool.add.enabled"))
                 try w.click(w.element(identifier: "settings.mcp.editor.save"))
                 try await w.runUntil { !has(w, id: "settings.mcp.editor.save") }

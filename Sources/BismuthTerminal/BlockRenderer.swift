@@ -82,14 +82,58 @@ public struct BlockRenderer: Sendable {
         let args = Self.oneLine(arguments)
         let waiting = style.apply(.yellow, to: "needs approval")
         let tag = origin?.unsandboxed == true ? style.apply(.red, to: "[Unsandboxed]") + " " : ""
+        let raw = [tool, arguments, origin?.server ?? "", origin?.tool ?? ""]
+        let warning = raw.contains(where: VisibleText.holdsRightToLeft)
+            ? wrapped("Contains right-to-left text; the order may look different.", first: "", rest: "  ")
+                .map { style.apply(.yellow, to: $0) }.joined(separator: "\n") + "\n"
+            : ""
         let line = "▸ \(name)  \(args)   \(tag)\(waiting)  [a]pprove once  [A]lways  [d]eny"
-        if displayWidth(line) <= width { return line }
-        let plain = ["▸", name] + args.split(separator: " ").map(String.init)
+        if displayWidth(line) <= width { return warning + dimmingMarks(line) }
+        let plain = ["▸", name] + Self.keepingSpaces(args)
         let words = plain.map { Wrap.Word(text: $0, attrs: []) }
             + (tag.isEmpty ? [] : [Wrap.Word(text: "[Unsandboxed]", attrs: .red)])
             + [Wrap.Word(text: "needs", attrs: .yellow), Wrap.Word(text: "approval", attrs: .yellow)]
             + ["[a]pprove", "once", "[A]lways", "[d]eny"].map { Wrap.Word(text: $0, attrs: []) }
-        return Wrap.fill(words, width: width, first: "", rest: "  ", style: style).joined(separator: "\n")
+        return warning + dimmingMarks(Wrap.fill(words, width: width, first: "", rest: "  ", style: style).joined(separator: "\n"))
+    }
+
+    /// The app's marks, dim: every `⟨` in a spelled command is one, since a typed one is spelled out. Applied after the
+    /// lines are filled, so that a mark broken across two is dim in both.
+    private func dimmingMarks(_ text: String) -> String {
+        guard style.color, text.unicodeScalars.contains("\u{27E8}") else { return text }
+        var out = "", part = "", inside = false
+        func flush() {
+            out += style.apply(.dim, to: part)
+            part = ""
+        }
+        for scalar in text.unicodeScalars {
+            if scalar == "\u{27E8}" { inside = true }
+            if inside, scalar != "\n", scalar != "\u{1B}" {
+                part.unicodeScalars.append(scalar)
+                if scalar == "\u{27E9}" { flush(); inside = false }
+            } else {
+                flush()
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        flush()
+        return out
+    }
+
+    /// The words of a command for `Wrap.fill`, which puts one space between two: each takes with it the spaces beyond
+    /// that one, so a run is never joined. `rm "My  File"` names another file with one space.
+    private static func keepingSpaces(_ text: String) -> [String] {
+        var out: [String] = [], extra = ""
+        for piece in text.split(separator: " ", omittingEmptySubsequences: false) {
+            if piece.isEmpty {
+                extra += " "
+            } else {
+                out.append(extra + piece)
+                extra = ""
+            }
+        }
+        if !extra.isEmpty, !out.isEmpty { out[out.count - 1] += extra }
+        return out
     }
 
     // MARK: - Pieces
@@ -135,7 +179,9 @@ public struct BlockRenderer: Sendable {
         let withStatus = left >= 2 + statusWidth
         if withStatus { left -= 2 + statusWidth }
         let argumentText = record.origin != nil ? (record.mcpArgumentSummary ?? "")
-            : record.mcpStepName != nil ? "" : Self.argumentText(record.call.arguments)
+            : record.mcpStepName != nil ? ""
+            // A search whose query isn't known yet shows none, rather than `query=`.
+            : record.call.arguments == ["query": .string("")] ? "" : Self.argumentText(record.call.arguments)
         let args = left > 3 ? Wrap.truncated(Self.oneLine(argumentText), to: left - 2) : ""
         var line = "▸ " + style.apply(.bold, to: shownName)
         if !tagText.isEmpty { line += " " + style.apply(.red, to: tagText) }
@@ -175,7 +221,7 @@ public struct BlockRenderer: Sendable {
     }
 
     private static func oneLine(_ text: String) -> String {
-        Wrap.escapedLine(text).split(separator: " ").joined(separator: " ")
+        Wrap.escapedLine(text)
     }
 
     /// Word-wrapped paragraphs; the first line of each text line starts with `first`, the rest with `rest`.

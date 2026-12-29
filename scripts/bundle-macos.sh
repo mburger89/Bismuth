@@ -137,6 +137,7 @@ done
 }
 cp -R "$BIN/swift-transformers_Hub.bundle" "$APP/Contents/Helpers/"
 cp Packaging/macOS/Info.plist "$APP/Contents/Info.plist"
+cp Packaging/macOS/THIRD-PARTY-NOTICES.txt "$APP/Contents/Resources/"
 # Without a key (dev / ad hoc builds) the key is removed rather than shipping the invalid placeholder.
 if [ -n "$SPARKLE_KEY" ]; then
     plutil -replace SUPublicEDKey -string "$SPARKLE_KEY" "$APP/Contents/Info.plist"

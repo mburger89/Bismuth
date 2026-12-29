@@ -1,5 +1,8 @@
 # Effort levels — design
 
+> **Changed 2026-12-22:** the Thinking toggle moved from the message box to the model's settings. Decide where the Effort menu
+> goes before starting this work.
+
 Approved by the user 2026-12-18: "real effort levels", levels read from the model's template with a built-in list as
 backup, an effort menu in place of the Thinking toggle for models that have levels, saved per model, shown at the end of
 the status line.

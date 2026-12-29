@@ -140,12 +140,14 @@ extension TerminalSession {
     }
 
     private func tool(_ block: RemoteBlock, id: String, record: ToolBlockRecord) {
+        // A header already printed may name less than the call does now: an agent's search learns its query late.
+        let renamed = toolRecords[id].map { $0.call.arguments != record.call.arguments } ?? false
         noteTool(id, record)
         switch record.status {
         case .awaitingApproval:
             return  // the approval line says it
         case .running, .waitingForBrowser:
-            guard toolPrinted[id] == nil else { return }
+            guard toolPrinted[id] == nil || renamed else { return }
             toolPrinted[id] = false
             printLines(Array(render(block).prefix(1)))
         default:
@@ -153,7 +155,7 @@ extension TerminalSession {
             let hadHeader = toolPrinted[id] != nil
             toolPrinted[id] = true
             var lines = render(block)
-            if hadHeader {
+            if hadHeader, !renamed {
                 // The header is already on screen with "running"; print how it ended and the result.
                 lines.removeFirst()
                 let (text, attrs) = BlockRenderer.statusText(record.status)
@@ -189,10 +191,17 @@ extension TerminalSession {
         }
     }
 
+    /// The notice only says what happened; this says that the reply waits, and what to type.
+    /// Not in a one-shot run: a script reads that, and the program is gone before anything could be typed.
+    static let pausedHint = "Waiting for you: /continue to go on, /stop to end, or type a message."
+
     // MARK: - Events
 
     func handle(_ event: RemoteEvent) {
-        if sentSomething, case .blockAppended(let new) = event, case .notice(_, .error, _) = new.block { sawErrorNotice = true }
+        if sentSomething, case .blockAppended(let new) = event, case .notice(_, .error, let text) = new.block {
+            sawErrorNotice = true
+            if text.hasPrefix(saveFailedNoticePrefix) { sawSaveNotice = true }
+        }
         switch event {
         case .blockAppended(let new) where { if case .user = new.block { true } else { false } }():
             break
@@ -244,14 +253,31 @@ extension TerminalSession {
             break  // `/task` shows the card when asked
         case .flagsChanged(let new):
             let wasGenerating = flags.generating
+            let oldName = flags.modelName ?? modelName
+            // A name that marked leaving must not outlive its chat as the fallback.
+            if ChatStatus.marksLeaving(modelName) { modelName = new.modelName }
+            let wasPaused = flags.pausedNoticeID != nil
             flags = new
+            if new.generating { awaitingReply = false }
+            if new.generating, !wasGenerating { (replyEnded, sawStop) = (false, false) }
+            if new.stopping { sawStop = true }
+            if wasGenerating, !new.generating { replyEnded = !sawStop }
             if !new.generating { holdPrompt = false }
+            var line: String?
             if wasGenerating, !new.generating {
                 holdPrompt = false
                 finishLine()
                 stopRequested = false
-                if let line = statusLine() { rawLines([line]) }
+                line = statusLine()
+                if let line { rawLines([line]) }
             }
+            // The Mac gave the open chat to an agent, or took it back: said before anything is typed into it. With no local
+            // model chosen it then sends no name.
+            if line == nil, new.modelName != oldName,
+               ChatStatus.marksLeaving(new.modelName) || ChatStatus.marksLeaving(oldName) {
+                printLines([style.apply(.dim, to: new.modelName.map(Wrap.sanitizedLine) ?? "Local chat")])
+            }
+            if !finishRunAtEnd, !wasPaused, new.pausedNoticeID != nil { printLines([style.apply(.dim, to: Self.pausedHint)]) }
         case .loadChanged(let line):
             if let line { printLines([style.apply(.dim, to: Wrap.sanitizedLine(line))]) }
         case .approvalNeeded(let blockID, let tool, let arguments):
@@ -277,11 +303,12 @@ extension TerminalSession {
 
     // MARK: - Status line
 
-    /// `model · Ctx ▇▇▇░░░░ 42% · 38 tok/s`, dim (the context part amber or red when it fills up); nil with no figures.
+    /// `model · Ctx ▇▇▇░░░░ 42% · 38 tok/s`, dim (the context part amber or red when it fills up); nil with no figures,
+    /// except in a chat that leaves the Mac, which has none and is named all the same.
     /// The model name gives way first on a narrow terminal.
     func statusLine() -> String? {
         let status = ChatStatus(flags: flags, fallbackModelName: modelName)
-        guard status.isMeasured else { return nil }
+        guard status.isMeasured || ChatStatus.marksLeaving(status.modelName) else { return nil }
         let separator = ChatStatus.separator
         var tail = ""
         if let context = status.contextText { tail += separator + context }
@@ -336,7 +363,14 @@ extension TerminalSession {
         setQueue(snapshot.queue ?? [])
 
         var head = Wrap.sanitizedLine(snapshot.title)
-        if let model = snapshot.modelName { head += " · " + Wrap.sanitizedLine(model) }
+        if let model = snapshot.modelName {
+            let name = " · " + Wrap.sanitizedLine(model)
+            // The title gives way, not the word that the chat leaves the Mac.
+            if ChatStatus.marksLeaving(model) {
+                head = Wrap.truncated(head, to: max(4, max(Wrap.minimumWidth, width()) - displayWidth(name)))
+            }
+            head += name
+        }
         if snapshot.sandboxOff == true { head += " · sandbox off" }
         var lines = [style.apply(.bold, to: Wrap.truncated(head, to: max(Wrap.minimumWidth, width())))]
         if let load = snapshot.loadLine { lines.append(style.apply(.dim, to: Wrap.sanitizedLine(load))) }
@@ -357,6 +391,7 @@ extension TerminalSession {
             lines.append(renderer.approvalLine(tool: awaiting.tool, arguments: awaiting.arguments, origin: awaiting.origin))
         }
         if !queuedItems.isEmpty { lines += queueLines() }
+        if !finishRunAtEnd, snapshot.flags.pausedNoticeID != nil { lines.append(style.apply(.dim, to: Self.pausedHint)) }
         rawLines(lines)
     }
 

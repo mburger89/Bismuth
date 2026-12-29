@@ -40,8 +40,8 @@ import Testing
         }
     }
 
-    private let islandSolid = Rgba(hex: 0xFAFAFB)
-    private let controlSolid = Rgba(hex: 0xE0E3EA)
+    private let islandSolid = Rgba(hex: 0xFFFFFF)
+    private let controlSolid = Rgba(hex: 0xE3E6EC)
 
     @Test func backdropsDrawSolidUnderReduceTransparencyAndGlassOff() throws {
         let on = AppearanceStyle.defaults
@@ -85,13 +85,16 @@ import Testing
         let a = AppearanceStyle.defaults
         var b = a
         b.cornerRadius = 12
-        #expect(IslandBackdrop(style: a, identifier: "x") == IslandBackdrop(style: a, identifier: "x"))
+        let island = IslandBackdrop(style: a, identifier: "x"), sameIsland = IslandBackdrop(style: a, identifier: "x")
+        #expect(island == sameIsland)
         #expect(IslandBackdrop(style: a, identifier: "x") != IslandBackdrop(style: b, identifier: "x"))
         #expect(IslandBackdrop(style: a, identifier: "x") != IslandBackdrop(style: a, identifier: "y"))
-        #expect(GlassBackdrop(style: a, cornerRadius: 10) == GlassBackdrop(style: a, cornerRadius: 10))
+        let glass = GlassBackdrop(style: a, cornerRadius: 10), sameGlass = GlassBackdrop(style: a, cornerRadius: 10)
+        #expect(glass == sameGlass)
         #expect(GlassBackdrop(style: a, cornerRadius: 10) != GlassBackdrop(style: b, cornerRadius: 10))
         #expect(GlassBackdrop(style: a, cornerRadius: 10) != GlassBackdrop(style: a, cornerRadius: 8))
-        #expect(WindowBackdropView(style: a) == WindowBackdropView(style: a))
+        let backdrop = WindowBackdropView(style: a), sameBackdrop = WindowBackdropView(style: a)
+        #expect(backdrop == sameBackdrop)
         #expect(WindowBackdropView(style: a) != WindowBackdropView(style: b))
     }
 
@@ -115,10 +118,10 @@ import Testing
 
     @Test func windowBackdropPaintsOpaqueUnderReduceTransparency() throws {
         let reduced = try window(reduceTransparency: true) { VStack(spacing: 0) { BackdropRoot(style: .defaults) }.frame(maxWidth: .infinity, maxHeight: .infinity) }
-        #expect(draws(reduced, Rgba(hex: 0xE4E6EB), minWidth: 300))
+        #expect(draws(reduced, Rgba(hex: 0xD3D6DD), minWidth: 300))
         var off = AppearanceStyle.defaults
         off.glass = false
         let solid = try window { VStack(spacing: 0) { BackdropRoot(style: off) }.frame(maxWidth: .infinity, maxHeight: .infinity) }
-        #expect(draws(solid, Rgba(hex: 0xE4E6EB), minWidth: 300))
+        #expect(draws(solid, Rgba(hex: 0xD3D6DD), minWidth: 300))
     }
 }

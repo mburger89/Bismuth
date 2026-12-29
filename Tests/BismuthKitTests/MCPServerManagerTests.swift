@@ -1,4 +1,4 @@
-import BismuthCore
+@testable import BismuthCore
 import Foundation
 import Testing
 @testable import BismuthKit
@@ -590,15 +590,27 @@ extension ProcessSuites {
 
         /// Quit with a server that ignores SIGTERM and stdin closing: the stop is bounded and leaves nothing behind.
         @Test func quitIsBoundedForAHangingServer() async throws {
+            #expect(MCPClient.stopGrace <= .milliseconds(1200))
             let env = try Env()
             let servers = try ["stuck-a", "stuck-b"].map { try Self.stdio($0, ["--ignore-term"]) }
             let manager = Self.manager(env, servers)
             for server in servers { _ = try await manager.call(Self.handle(server), arguments: ["text": .string("x")]) }
-            #expect(Self.fakeChildren().count == 2)
+            let children = Self.fakeChildren()
+            #expect(children.count == 2)
+            let exits = ExitTimes(children)
             let started = ContinuousClock.now
             await manager.stopAll()
-            let took = ContinuousClock.now - started
-            #expect(took <= .milliseconds(1500), "stopAll took \(took)")
+            // Judged by when the servers die, not by when a busy main actor hears of it. SIGKILL comes about a second
+            // after the SIGTERM these ignore. It can still be late when the main actor is held for over about 1.2 s right
+            // after `stopAll`.
+            let died = exits.wait()
+            #expect(died.count == 2)
+            if let last = died.last {
+                print("quitIsBoundedForAHangingServer last exit after \(last - started)")
+                #expect(last - started < .milliseconds(2200), "the last server died after \(last - started)")
+            }
+            // Stopped one after the other, the second would die a whole second after the first.
+            if died.count == 2 { #expect(died[1] - died[0] < .milliseconds(700), "one by one: \(died[1] - died[0])") }
             #expect(Self.fakeChildren().isEmpty)
             env.finish()
         }
@@ -645,5 +657,40 @@ extension ProcessSuites {
             #expect(Self.fakeChildren().isEmpty)
             await Self.tearDown(manager, env)
         }
+    }
+}
+
+/// When processes exit, seen from a thread of its own, so a busy main actor does not blur the times.
+private final class ExitTimes: @unchecked Sendable {
+    private let lock = NSLock()
+    private let done = DispatchSemaphore(value: 0)
+    private var times: [ContinuousClock.Instant] = []
+
+    init(_ pids: [pid_t]) {
+        let queue = kqueue()
+        var changes = pids.map {
+            kevent(ident: UInt($0), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_ONESHOT), fflags: NOTE_EXIT,
+                   data: 0, udata: nil)
+        }
+        _ = kevent(queue, &changes, Int32(changes.count), nil, 0, nil)
+        let thread = Thread { [self] in
+            var left = pids.count
+            var limit = timespec(tv_sec: 30, tv_nsec: 0)
+            var event = Darwin.kevent()
+            while left > 0, kevent(queue, nil, 0, &event, 1, &limit) == 1 {
+                lock.withLock { times.append(.now) }
+                left -= 1
+            }
+            close(queue)
+            done.signal()
+        }
+        thread.qualityOfService = .userInteractive
+        thread.start()
+    }
+
+    /// The exit times, oldest first.
+    func wait() -> [ContinuousClock.Instant] {
+        done.wait()
+        return lock.withLock { times }
     }
 }

@@ -44,7 +44,8 @@ extension TerminalSession {
             printLines([style.apply(.dim, to: "Will attach \(Self.absolute(path)) to your next message.")])
         case .chats:
             if let chats = try await chatList() {
-                printLines(ListRenderer.chats(chats, width: width(), style: style, now: Date()))
+                let paused = flags.pausedNoticeID != nil && pendingApproval == nil ? chatID : nil
+                printLines(ListRenderer.chats(chats, width: width(), style: style, now: Date(), paused: paused))
             }
         case .open(let target):
             if try await confirmSwitch(), try await openChat(target) { try await attach() }
@@ -86,6 +87,10 @@ extension TerminalSession {
         let reply = try await request(.send(text: text, imagePaths: pendingImages))
         sentSomething = true
         lastSendRefused = false
+        replyEnded = false
+        sawStop = false
+        if case .ok = reply { awaitingReply = true }
+        if case .queued = reply { awaitingReply = true }
         if case .ok = reply {
             pendingImages = []
             holdPrompt = true

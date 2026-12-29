@@ -102,11 +102,10 @@ public enum ModelFamily: String, Sendable, Equatable, CaseIterable, Codable {
 public func templateCanThink(_ template: String?, family: ModelFamily? = nil) -> Bool {
     if family == .deepseekR1 { return true }
     guard let template else { return true }
-    if template.contains("enable_thinking") || template.contains("reasoning_effort")
-        || template.contains("<|channel|>analysis") || template.contains("\"analysis\"") || template.contains("'analysis'") {
-        return true
-    }
+    // A literal search: `contains` walks the text one character at a time, and a template is many kilobytes.
+    let marks = ["enable_thinking", "reasoning_effort", "<|channel|>analysis", "\"analysis\"", "'analysis'"]
+    if marks.contains(where: { template.range(of: $0, options: .literal) != nil }) { return true }
     let marker = "add_generation_prompt"
-    let prompt = template.range(of: marker, options: .backwards).map { template[$0.upperBound...] } ?? Substring(template)
-    return prompt.contains("<think>")
+    let prompt = template.range(of: marker, options: [.backwards, .literal]).map { template[$0.upperBound...] } ?? Substring(template)
+    return prompt.range(of: "<think>", options: .literal) != nil
 }

@@ -135,7 +135,11 @@ import Testing
         host.log.appendUser("hi")
         host.log.beginReply(modelName: "m")
         host.log.applyPiece("First paragraph of text.\n\nSecond paragraph, longer, with `code` and **bold**.\n\n")
+        host.isGenerating = true
         let w = try window(host)
+        // The first frame drawn after a chat's opening builds is a dear one. Draw it here: it is no streamed word, and the
+        // window's two ticks don't draw it when the chat has nothing left to settle.
+        w.resize(to: Size(width: Pixels(800), height: Pixels(600)))
         var costs: [Int] = []
         for token in ["A", "nother", " streamed", " line", " of", " words"] {
             host.log.applyPiece(token)
@@ -143,11 +147,12 @@ import Testing
             costs.append(w.lastFrameWork.elementRequests)
         }
         print("ANSWERIMAGE streaming element requests per frame: \(costs)")
-        // Measured on master (no hook) and with it: [29, 29, 20, 20, 20, 20].
+        // Measured with bubbles: [40, 34, 25, 25, 25, 25]: the two warm-up frames carry the message box
+        // with its field and round button.
         #expect(costs.allSatisfy { $0 <= Self.firstFramesBudget }, "\(costs)")
         #expect(costs.dropFirst(2).allSatisfy { $0 <= Self.laterFrameBudget }, "\(costs)")
     }
 
-    static let firstFramesBudget = 29
-    static let laterFrameBudget = 20
+    static let firstFramesBudget = 40
+    static let laterFrameBudget = 25
 }

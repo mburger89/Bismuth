@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import BismuthCore
 
@@ -96,5 +97,41 @@ private func info(layers: Int = 32, kv: [Int] = [8], fileSize: Int64 = 4 * gib,
         let b = MemoryBudget(physicalBytes: 4 << 30, gpuWorkingSetBytes: 1 << 30, reservedForSystemBytes: 8 << 30)
         let e = MemoryEstimate(weightsBytes: 2 << 30, kvBytes: 0, computeBytes: 0, slackBytes: 0)
         #expect(FitEstimator.verdict(e, budget: b) == .tooBig)
+    }
+
+    /// Qwen3.8 27B's cache shape: 4 KV heads a layer, 256 + 256 elements a head.
+    private func qwen(kv: [Int] = [4]) -> GGUFInfo {
+        GGUFInfo(architecture: "qwen35", blockCount: 64, contextLength: 262_144, embeddingLength: 3584, headCount: 16,
+                 headCountKV: kv, keyLength: 256, valueLength: 256, fileSize: 17 * gib)
+    }
+
+    @Test func builtInMTPIsOneLayerOfCacheAndItsBuffers() {
+        let bytes = FitEstimator.mtpBytes(qwen(), source: .builtIn, contextLength: 8192, kvCache: .f16)
+        #expect(bytes == UInt64((256 << 20) + 8192 * 4 * 512 * 2))
+    }
+
+    @Test func mtpBesideTheModelAddsItsFile() {
+        let file = MTPSource.file(URL(fileURLWithPath: "/models/mtp-q.gguf"), bytes: 900 << 20)
+        let beside = FitEstimator.mtpBytes(qwen(), source: file, contextLength: 8192, kvCache: .q8_0)
+        let expected: UInt64 = (900 << 20) + (256 << 20) + 8192 * 4 * 512 * 34 / 32
+        #expect(beside == expected)
+    }
+
+    @Test func mtpGivesWayWhenTheProjectorTakesItsRoom() {
+        let source = MTPSource.builtIn
+        var estimate = FitEstimator.estimate(qwen(), contextLength: 8192, kvCache: .f16)
+        estimate.addProjector(fileBytes: 900 << 20)
+        let needed = estimate.totalBytes + FitEstimator.mtpBytes(qwen(), source: source, contextLength: 8192, kvCache: .f16)
+        func params(gpu: UInt64) -> MTPParams? {
+            FitEstimator.mtpParams(qwen(), source: source, beside: estimate, contextLength: 8192, kvCache: .f16,
+                                   budget: MemoryBudget(physicalBytes: 64 << 30, gpuWorkingSetBytes: gpu))
+        }
+        #expect(params(gpu: needed) == MTPParams())
+        #expect(params(gpu: needed - 1) == nil)
+    }
+
+    @Test func mtpLayerIsSizedLikeAnAttentionLayer() {
+        let mixed = FitEstimator.mtpBytes(qwen(kv: [0, 4, 0, 4]), source: .builtIn, contextLength: 8192, kvCache: .f16)
+        #expect(mixed == FitEstimator.mtpBytes(qwen(), source: .builtIn, contextLength: 8192, kvCache: .f16))
     }
 }

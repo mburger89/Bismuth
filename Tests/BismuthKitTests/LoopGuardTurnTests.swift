@@ -34,13 +34,60 @@ private final class ScriptedTool: BismuthTool, @unchecked Sendable {
     }
 }
 
-private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] = [:]) -> String {
-    let data = try! JSONSerialization.data(withJSONObject: ["name": name, "arguments": arguments])
+private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] = [:]) throws -> String {
+    let data = try JSONSerialization.data(withJSONObject: ["name": name, "arguments": arguments])
     return "<tool_call>\n\(String(decoding: data, as: UTF8.self))\n</tool_call>"
 }
 
 @MainActor
 @Suite struct LoopGuardTurnTests {
+    private static let page = "The model keeps opening the same page."
+    private static let repeating = "The model is repeating itself."
+
+    @Test func theSamePageOpenedAgainAndAgainIsNamed() async throws {
+        let open = ScriptedTool(name: "web_open", group: .web)
+        let r = try await rig(replies: same(4, try callText("web_open", ["url": "https://example.com/"])) + [["Done."]], tools: [open])
+        r.session.send("go")
+        #expect(await r.waitPaused())
+        #expect(r.notices.last == Self.page)
+        #expect(r.session.activity.asks == "Keeps opening one page. Go on?")
+        await r.finish()
+    }
+
+    @Test func anyOtherLoopIsOnlyRepeating() async throws {
+        let tool = ScriptedTool(name: "stub_tool")
+        let r = try await rig(replies: same(4, try callText()) + [["Done."]], tools: [tool])
+        r.session.send("go")
+        #expect(await r.waitPaused())
+        #expect(r.notices.last == Self.repeating)
+        #expect(r.session.activity.asks == "Keeps repeating itself. Go on?")
+        await r.finish()
+    }
+
+    /// Only a page that was opened may be said to have been: a followed link that opened counts, a failed one and a read don't.
+    @Test(arguments: [("web_follow", false, true), ("web_follow", true, false), ("web_read", false, false), ("web_open", true, true)])
+    func onlyAnOpenedPageIsCalledOpened(name: String, fails: Bool, opened: Bool) async throws {
+        let tool = ScriptedTool(name: name, group: .web)
+        tool.fails = fails
+        let r = try await rig(replies: same(4, try callText(name, ["url": "https://example.com/"])) + [["Done."]], tools: [tool])
+        r.session.send("go")
+        #expect(await r.waitPaused())
+        #expect(r.notices.last == (opened ? Self.page : Self.repeating))
+        #expect(r.session.activity.asks == (opened ? "Keeps opening one page. Go on?" : "Keeps repeating itself. Go on?"))
+        await r.finish()
+    }
+
+    /// Two pages in turns are not the same page.
+    @Test func twoPagesInTurnsAreOnlyRepeating() async throws {
+        let open = ScriptedTool(name: "web_open", group: .web)
+        let pair = try [[callText("web_open", ["url": "https://example.com/a"])], [callText("web_open", ["url": "https://example.com/b"])]]
+        let r = try await rig(replies: pair + pair + pair + pair + [["Done."]], tools: [open])
+        r.session.send("go")
+        #expect(await r.waitPaused())
+        #expect(r.notices.last == Self.repeating)
+        await r.finish()
+    }
+
     @MainActor private struct Rig {
         let f: AppFixture
         let session: ChatSession
@@ -101,8 +148,9 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
         }
     }
 
-    private func same(_ count: Int, _ call: String = callText(), then rest: [[String]] = [["Done."]]) -> [[String]] {
-        Array(repeating: [call], count: count) + rest
+    private func same(_ count: Int, _ call: String? = nil, then rest: [[String]] = [["Done."]]) throws -> [[String]] {
+        let call = try call ?? callText()
+        return Array(repeating: [call], count: count) + rest
     }
 
     @Test func secondSameResultGetsTheNote() async throws {
@@ -181,7 +229,7 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
         defer { try? FileManager.default.removeItem(at: folder) }
         let file = folder.appendingPathComponent("a.txt")
         try "hello".write(to: file, atomically: true, encoding: .utf8)
-        let call = callText("read_file", ["path": file.path])
+        let call = try callText("read_file", ["path": file.path])
         let r = try await rig(replies: same(3, call), tools: [ReadFileTool()], readable: folder)
         defer { await r.finish() }
         await r.f.send("go")
@@ -193,7 +241,7 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
     }
 
     @Test func failedReadsStillGetTheGuardNote() async throws {
-        let call = callText("read_file", ["path": "/nonexistent-loop-fix/none.txt"])
+        let call = try callText("read_file", ["path": "/nonexistent-loop-fix/none.txt"])
         let r = try await rig(replies: same(2, call), tools: [ReadFileTool()])
         defer { await r.finish() }
         await r.f.send("go")
@@ -205,7 +253,7 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
     @Test func twoToolCyclePauses() async throws {
         let a = ScriptedTool(name: "tool_a")
         let b = ScriptedTool(name: "tool_b")
-        let replies = [[callText("tool_a")], [callText("tool_b")], [callText("tool_a")], [callText("tool_b")],
+        let replies = try [[callText("tool_a")], [callText("tool_b")], [callText("tool_a")], [callText("tool_b")],
                        [callText("tool_a")], [callText("tool_b")], ["Done."]]
         let r = try await rig(replies: replies, tools: [a, b])
         defer { await r.finish() }
@@ -233,7 +281,7 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
     @Test func pauseSettlesTheRestOfTheStep() async throws {
         let tool = ScriptedTool(name: "stub_tool")
         let other = ScriptedTool(name: "other_tool")
-        let step = [String](repeating: callText(), count: 4) + [callText("other_tool")]
+        let step = try [String](repeating: callText(), count: 4) + [callText("other_tool")]
         let r = try await rig(replies: [[step.joined(separator: "\n")], ["Done."]], tools: [tool, other])
         defer { await r.finish() }
         r.session.send("go")
@@ -314,7 +362,7 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
     }
 
     @Test func steerWhosePicturesDontFitStaysPaused() async throws {
-        var script: [String: Any] = ["replies": same(4), "delayMs": 1, "canSeeImages": true]
+        var script: [String: Any] = ["replies": try same(4), "delayMs": 1, "canSeeImages": true]
         let tool = ScriptedTool(name: "stub_tool")
         let folder = URL(fileURLWithPath: "/private" + NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("bismuth-lgt-img-\(UUID().uuidString)", isDirectory: true)
@@ -364,7 +412,7 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
         // Nothing in between, so only the picture tells the runs apart.
         let shot = ScriptedTool(name: "screenshot", answers: [""])
         shot.pictures = (1...4).map { Data("picture-\($0)".utf8) }
-        let r = try await rig(replies: same(4, callText("screenshot")), tools: [shot])
+        let r = try await rig(replies: same(4, try callText("screenshot")), tools: [shot])
         defer { await r.finish() }
         await r.f.send("go")
         #expect(shot.runs == 4)
@@ -430,8 +478,8 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
         let edit = ScriptedTool(name: "edit", answers: ["edited"], readOnly: false, group: .files)
         var replies: [[String]] = []
         for round in 1...3 {
-            replies.append([callText("run_tests")])
-            if round < 3 { replies.append([callText("edit", ["n": round])]) }
+            try replies.append([callText("run_tests")])
+            if round < 3 { try replies.append([callText("edit", ["n": round])]) }
         }
         let r = try await rig(replies: replies + [["Done."]], tools: [tests, edit])
         defer { await r.finish() }
@@ -444,7 +492,7 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
 
     @Test func identicalShellFourTimesStillPauses() async throws {
         let tool = ScriptedTool(name: "run_tests", answers: ["fail X"], readOnly: false, group: .shell)
-        let r = try await rig(replies: same(4, callText("run_tests")), tools: [tool])
+        let r = try await rig(replies: same(4, try callText("run_tests")), tools: [tool])
         defer { await r.finish() }
         r.session.send("go")
         #expect(await r.waitPaused())
@@ -456,7 +504,7 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
     @Test func readOnlyRereadsInterleavedStillLoop() async throws {
         let reread = ScriptedTool(name: "list_directory", answers: ["a b"])
         let other = ScriptedTool(name: "other_read", answers: ["z"])
-        let replies = [[callText("list_directory")], [callText("other_read")], [callText("list_directory")],
+        let replies = try [[callText("list_directory")], [callText("other_read")], [callText("list_directory")],
                        [callText("other_read")], [callText("list_directory")], [callText("other_read")],
                        [callText("list_directory")], ["Done."]]
         let r = try await rig(replies: replies, tools: [reread, other])

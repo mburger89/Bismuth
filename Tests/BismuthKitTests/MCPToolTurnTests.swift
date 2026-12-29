@@ -181,14 +181,19 @@ extension ProcessSuites {
         }
 
         @Test func stoppedServerIsShownAsIs() async throws {
-            let r = try await rig(flags: ["--hang", "echo"], replies: [[callText("echo", ["text": "x"])], ["done"]])
+            let record = URL(fileURLWithPath: "/private" + NSTemporaryDirectory()).appendingPathComponent("bismuth-mcpt-\(UUID().uuidString).jsonl")
+            defer { try? FileManager.default.removeItem(at: record) }
+            let r = try await rig(flags: ["--hang", "echo", "--record", record.path],
+                                  replies: [[callText("echo", ["text": "x"])], ["done"]])
             defer { await r.finish() }
             r.session.send("go")
-            #expect(await waitUntil { r.records.first?.status == .running })
+            // "Running" comes before the call is sent: wait until the server has it, so the stop meets a call in
+            // flight. Real processes and two replies lie between these steps, so the limits are wide.
+            #expect(await waitUntil(timeout: .seconds(60)) { MCPServerManagerTests.recorded(record).contains("tools/call") })
             var settings = r.f.app.mcp.currentSettings
             settings.servers[0].enabled = false
             r.f.app.mcp.apply(settings, scopes: await r.f.permissions.settings.scopes)
-            #expect(await waitUntil { !r.session.isGenerating })
+            #expect(await waitUntil(timeout: .seconds(60)) { !r.session.isGenerating })
             #expect(r.records.first?.status == .failed)
             #expect(r.records.first?.result == "The fake server was turned off.")
         }

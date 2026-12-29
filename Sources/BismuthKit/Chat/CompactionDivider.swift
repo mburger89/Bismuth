@@ -2,9 +2,9 @@ import BismuthCore
 import Foundation
 import MetalUI
 
-/// The line a compaction leaves in the transcript, identified `compaction-<id>`: how many earlier steps the task card
-/// now holds, and a toggle (`show-summary-<id>`) for the summary text below it (`summary-<id>`). A skipped summary has
-/// no toggle: there is nothing to show. Open state lives in `ChatUIState.summariesShown`, read through `@Observable`.
+/// The line a compaction leaves in the transcript, identified `compaction-<id>`: "Shortened" and an icon
+/// (`show-summary-<id>`) that opens the summary in a bubble below (`summary-<id>`). A skipped summary has no icon: there
+/// is nothing to show. Open state lives in `ChatUIState.summariesShown`, read through `@Observable`.
 struct CompactionDivider: Component, @MainActor Equatable {
     let id: String
     let record: CompactionRecord
@@ -16,43 +16,51 @@ struct CompactionDivider: Component, @MainActor Equatable {
         l.id == r.id && l.record == r.record && l.steps == r.steps && l.ui === r.ui
     }
 
-    /// The divider's words, without the toggle.
+    /// What the line says in full, to VoiceOver; shown as it is when there is no summary to open.
     static func caption(steps: Int, skipped: Bool) -> String {
-        let kept = "\(steps) earlier \(steps == 1 ? "step" : "steps") kept on the task card"
-        return skipped ? "Compacted · summary skipped · \(kept)" : "Compacted · \(kept)"
+        let what = skipped ? "Shortened, without a summary." : "Shortened."
+        return steps == 0 ? what : "\(what) \(count(steps))"
+    }
+
+    private static func count(_ steps: Int) -> String {
+        "\(steps) earlier \(steps == 1 ? "step is" : "steps are") on the task card."
     }
 
     var content: some ElementGroup {
         let ui = ui, id = id
         let shown = ui.summariesShown.contains(id) && !record.summarySkipped
+        let caption = Self.caption(steps: steps, skipped: record.summarySkipped)
         VStack(alignment: .leading, spacing: Pixels(6)) {
-            HStack(spacing: Pixels(8)) {
-                Text(verbatim: Self.caption(steps: steps, skipped: record.summarySkipped)).font(size: 12).foregroundColor(.mutedInk)
+            HStack(spacing: Pixels(4)) {
+                Text(verbatim: record.summarySkipped ? caption : "Shortened").font(size: 11).foregroundColor(.mutedInk)
+                    .accessibilityLabel(caption)
                 if !record.summarySkipped {
-                    Text(verbatim: "·").font(size: 12).foregroundColor(.mutedInk).accessibilityHidden(true)
-                    Button {
+                    IconButton(.showSummary, help: shown ? "Hide the summary" : nil, id: "show-summary-\(id)") {
                         if ui.summariesShown.contains(id) { ui.summariesShown.remove(id) } else { ui.summariesShown.insert(id) }
-                    } label: {
-                        Text(verbatim: shown ? "Hide summary" : "Show summary").font(size: 12).foregroundColor(.mutedInk)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("show-summary-\(id)")
                 }
-                Spacer()
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("compaction-\(id)")
             if shown {
-                VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: Pixels(8)) {
+                    if steps > 0 {
+                        Text(verbatim: Self.count(steps)).font(size: 11).foregroundColor(.mutedInk)
+                            .accessibilityIdentifier("summary-steps-\(id)")
+                    }
                     MarkdownText(blockID: "summary-\(id)", text: record.summary, cache: ui.markdownCache).equatable()
                 }
                 .textSelection(.enabled)
+                .padding(inset(BubbleMetrics.paddingH, BubbleMetrics.paddingV))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(alignment: .center) { BubbleShape.shape(.reply, lastOfRun: true).fill(Color.bubbleFill) }
+                .frame(maxWidth: Pixels(BubbleMetrics.maxWidth), alignment: .leading)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("summary-\(id)")
+                .lineSpacing(TextSpacing.small)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(inset(10, 6))
     }
 }

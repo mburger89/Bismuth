@@ -22,6 +22,7 @@ public actor SettingsStore {
             // Keys from a newer build that this one does not know are kept; known keys take the current values.
             let current = try JSONDecoder().decode(RawJSON.self, from: JSONEncoder().encode(settings))
             if case .object(var merged) = raw, case .object(let fields) = current {
+                for key in ModelSettings.keysOmittedAtDefault { merged[key] = nil }
                 merged.merge(fields) { _, new in new }
                 try RawJSON.object(merged).encode(to: encoder)
             } else {
@@ -35,6 +36,10 @@ public actor SettingsStore {
         var models: [String: Entry] = [:]
         var glass: Bool?
         var hideToolPicturesInNewChats: Bool?
+        var keepReadChats: Bool?
+        var agentsOn: Bool?
+        var agentWebSearch: Bool?
+        var codexModels: [AgentModel]?
 
         init() {}
 
@@ -44,6 +49,10 @@ public actor SettingsStore {
             models = try c.decodeIfPresent([String: Entry].self, forKey: .models) ?? [:]
             glass = try? c.decodeIfPresent(Bool.self, forKey: .glass)
             hideToolPicturesInNewChats = try? c.decodeIfPresent(Bool.self, forKey: .hideToolPicturesInNewChats)
+            keepReadChats = try? c.decodeIfPresent(Bool.self, forKey: .keepReadChats)
+            agentsOn = try? c.decodeIfPresent(Bool.self, forKey: .agentsOn)
+            agentWebSearch = try? c.decodeIfPresent(Bool.self, forKey: .agentWebSearch)
+            codexModels = try? c.decodeIfPresent([AgentModel].self, forKey: .codexModels)
         }
     }
 
@@ -104,13 +113,13 @@ public actor SettingsStore {
         contents = next
     }
 
-    /// The Glass setting: a see-through window and blurred controls. On when never saved.
-    public var glass: Bool { contents.glass ?? true }
+    /// The Glass setting: a see-through window and blurred controls. Off when never saved.
+    public var glass: Bool { contents.glass ?? false }
 
-    /// The saved Glass setting read synchronously from `file` (on when absent or unreadable), so the first frame can use it.
+    /// The saved Glass setting read synchronously from `file` (off when absent or unreadable), so the first frame can use it.
     public static func savedGlass(in file: URL) -> Bool {
-        guard let data = try? Data(contentsOf: file), let decoded = try? JSONDecoder().decode(FileContents.self, from: data) else { return true }
-        return decoded.glass ?? true
+        guard let data = try? Data(contentsOf: file), let decoded = try? JSONDecoder().decode(FileContents.self, from: data) else { return false }
+        return decoded.glass ?? false
     }
 
     public func setGlass(_ on: Bool) throws {
@@ -126,6 +135,46 @@ public actor SettingsStore {
     public func setHideToolPicturesInNewChats(_ on: Bool) throws {
         var next = contents
         next.hideToolPicturesInNewChats = on
+        try write(next)
+        contents = next
+    }
+
+    /// Whether what a model has read of each chat is kept on disk. On when never saved.
+    public var keepReadChats: Bool { contents.keepReadChats ?? true }
+
+    public func setKeepReadChats(_ on: Bool) throws {
+        var next = contents
+        next.keepReadChats = on
+        try write(next)
+        contents = next
+    }
+
+    /// Whether chats with Claude and Codex are switched on. Off when never saved.
+    public var agentsOn: Bool { contents.agentsOn ?? false }
+
+    public func setAgentsOn(_ on: Bool) throws {
+        var next = contents
+        next.agentsOn = on
+        try write(next)
+        contents = next
+    }
+
+    /// Whether Claude and Codex may search the web. On when never saved.
+    public var agentWebSearch: Bool { contents.agentWebSearch ?? true }
+
+    public func setAgentWebSearch(_ on: Bool) throws {
+        var next = contents
+        next.agentWebSearch = on
+        try write(next)
+        contents = next
+    }
+
+    /// The models Codex last reported; empty until it has been started once.
+    public var codexModels: [AgentModel] { contents.codexModels ?? [] }
+
+    public func setCodexModels(_ models: [AgentModel]) throws {
+        var next = contents
+        next.codexModels = models
         try write(next)
         contents = next
     }

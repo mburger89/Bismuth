@@ -327,7 +327,7 @@ import Testing
         let inside = lm.appendingPathComponent("sub")
         try writeGGUF(inside.appendingPathComponent("c.gguf"))
         let scan2 = catalog.scan(added: [folder(inside), file(inside.appendingPathComponent("c.gguf"))])
-        #expect(scan2.entries.filter { $0.source == .folder }.isEmpty)
+        #expect(!scan2.entries.contains { $0.source == .folder })
         #expect(scan2.locations[inside.path] == .found(models: 1, leftOut: 0))
     }
 

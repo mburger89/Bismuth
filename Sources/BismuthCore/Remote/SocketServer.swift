@@ -49,6 +49,9 @@ public final class Connection: @unchecked Sendable {
         self.group = group
     }
 
+    /// Bytes accepted and not yet written, for tests.
+    var queuedBytes: Int { lock.withLock { buffered } }
+
     /// Lines that arrive before a handler is set are held and delivered, in order, once it is.
     public var onLine: (@Sendable (Data) -> Void)? {
         get { lock.withLock { lineHandler } }

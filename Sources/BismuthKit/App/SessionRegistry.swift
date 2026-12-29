@@ -10,6 +10,8 @@ public enum SessionHolder: Hashable, Sendable {
 enum ChatRowState: Equatable, Sendable {
     case idle
     case running
+    /// Running, but another chat or an API client has the engine; the name of it when known.
+    case waiting(for: String?)
     case awaitingApproval
 
     init(_ id: UUID, running: Set<UUID>, awaitingApproval: Set<UUID>) {

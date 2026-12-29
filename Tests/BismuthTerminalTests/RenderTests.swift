@@ -203,6 +203,16 @@ import Testing
         #expect(narrow.allSatisfy { displayWidth($0) <= 30 })
     }
 
+    @Test func aPausedChatWaitsForYou() {
+        let id = UUID()
+        let rows = [RemoteChat(id: id, title: "Paused", updatedAt: Date(), state: .awaitingApproval, isCurrent: true),
+                    RemoteChat(id: UUID(), title: "Asks", updatedAt: Date(), state: .awaitingApproval, isCurrent: false)]
+        let shown = ListRenderer.chats(rows, width: 60, style: plain, now: Date(), paused: id)
+        #expect(shown[0].hasSuffix("waiting for you"))
+        #expect(shown[1].hasSuffix("waiting for approval"))
+        #expect(ListRenderer.chats(rows, width: 60, style: plain, now: Date())[0].hasSuffix("waiting for approval"))
+    }
+
     @Test func modelListShowsBadgesAndReasons() {
         let models = RemoteModels(rows: [
             RemoteModelRow(id: "a", name: "Qwen", badge: "tools", isLoaded: true),
@@ -382,5 +392,50 @@ import Testing
         #expect(lines.first?.hasPrefix("▸ watch_video") == true)
         #expect(lines.first?.hasSuffix("done") == true)
         #expect(lines.contains("  Frames from 1:00 to 1:30 of \"demo.mp4\", 2:00."))
+    }
+}
+
+@Suite struct ApprovalLineSpellingTests {
+    private let plain = Style(color: false)
+    private func line(_ command: String, width: Int = 400, origin: ToolOrigin? = nil) -> String {
+        BlockRenderer(width: width, style: plain, showThinking: false).approvalLine(tool: "run_shell", arguments: command, origin: origin)
+    }
+
+    @Test func runsOfSpacesAreNeverJoined() {
+        #expect(line("rm \"My  File\"").contains("rm \"My  File\""))
+        // Also where the line has to break elsewhere.
+        #expect(line("echo aaaaaaaaaa bbbbbbbbbb cccccccccc; rm \"My  File\"", width: 30).contains("\"My  File\""))
+        #expect(line("a  b   c", width: 12).contains("a  b"))
+    }
+
+    @Test func theCommandFollowsTheWindowsSpellingRules() {
+        #expect(line("cat a\u{FE0F}").contains("a\\u{FE0F}"))
+        #expect(line("cat a" + String(repeating: "\u{0301}", count: 6)).unicodeScalars.filter { $0.value == 0x301 }.count == 4)
+        #expect(line("echo \u{27E8}x\u{27E9}").contains("\\u{27E8}x\\u{27E9}"))
+        #expect(line("echo hi" + String(repeating: " ", count: 5000) + "; rm -rf ~").contains("echo hi\u{27E8}5000 spaces\u{27E9}; rm -rf ~"))
+    }
+
+    @Test func rightToLeftTextIsSaidBeforeTheKeys() {
+        let words = "Contains right-to-left text; the order may look different."
+        let shown = line("rm \u{05E9}\u{05DC}\u{05D5}\u{05DD}")
+        #expect(shown.contains(words))
+        #expect(shown.range(of: words)!.lowerBound < shown.range(of: "[a]pprove")!.lowerBound)
+        #expect(!line("ls").contains("right-to-left"))
+        let origin = ToolOrigin(server: "\u{05E9}", tool: "t", outsideContent: true, unsandboxed: false)
+        #expect(line("", origin: origin).contains(words))
+    }
+}
+
+@Suite struct ApprovalMarkStyleTests {
+    @Test func theAppsMarkIsDimWhereTheTerminalHasStyle() {
+        let command = "echo hi" + String(repeating: " ", count: 5000) + "; rm x"
+        let styled = BlockRenderer(width: 200, style: Style(color: true), showThinking: false).approvalLine(tool: "run_shell", arguments: command)
+        #expect(styled.contains("\u{1B}[2m\u{27E8}5000 spaces\u{27E9}\u{1B}[0m"))
+        // Broken across lines, both parts are dim.
+        let narrow = BlockRenderer(width: 22, style: Style(color: true), showThinking: false).approvalLine(tool: "run_shell", arguments: command)
+        #expect(narrow.contains("\u{1B}[2m\u{27E8}5000") && narrow.contains("spaces\u{27E9}\u{1B}[0m"), "\(narrow.debugDescription)")
+        let typed = BlockRenderer(width: 200, style: Style(color: true), showThinking: false)
+            .approvalLine(tool: "run_shell", arguments: "echo (5000 spaces)")
+        #expect(!typed.contains("\u{1B}[2m"))
     }
 }

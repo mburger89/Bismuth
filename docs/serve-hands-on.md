@@ -10,12 +10,12 @@ Never let a test or a script do the two config steps below for you. You copy the
 
 1. Open Settings, then the "Serve" tab.
 2. Switch on "Serve models to other apps".
-   - Good: the status reads "Serving · idle" and the address under "Apps on this Mac can use Bismuth's models at" is `http://127.0.0.1:11535/v1`.
+   - Good: the status reads "Serving, idle" and the address under "Apps on this Mac can use Bismuth's models at" is `http://127.0.0.1:11535/v1`.
 3. In a terminal, run `curl http://127.0.0.1:11535/v1`.
    - Good: `{"ok":true,"name":"Bismuth"}`.
 4. Run `curl http://127.0.0.1:11535/v1/models`.
    - Good: a list of the models that fit your memory, by short name.
-5. If the port is taken, the status reads "Can't serve: port 11535 is in use. Choose another port." Change "Port" (1024 to 65535) and the status turns to "Serving · idle".
+5. If the port is taken, the status reads "Can't serve: port 11535 is in use. Choose another port." Change "Port" (1024 to 65535) and the status turns to "Serving, idle".
 6. Your model's context: if the model is set to less than 32K, a warning says "<model> is set to <N>K context. Coding agents need 32K or more." with a "Model settings…" button. Press it and raise "Context length" to 32768.
 
 ## 2. Codex
@@ -25,7 +25,7 @@ The Codex snippet starts with `model = ...` and `model_provider = "bismuth"`. Pu
 1. In the Serve tab, press "Copy" on the Codex line ("config.toml snippet").
 2. Save the text as `~/.codex/bismuth.config.toml` (a profile; your normal Codex is untouched). If you would rather make Bismuth your default, put it in `~/.codex/config.toml` instead and skip `--profile` below. Check with `codex --help` that your Codex has `--profile`.
 3. In an empty folder, run `codex --profile bismuth exec --sandbox workspace-write --skip-git-repo-check "create a file named hello.txt containing hi, then print it"`. Codex 0.172 has no `--full-auto`; `--sandbox workspace-write` is its sandboxed equivalent, and an older Codex takes `--full-auto` in its place. Do not use the "dangerously bypass" flag.
-   - Good: Codex makes `hello.txt` with `hi` in it and prints it. In Bismuth the status flips to "Serving · Codex is generating" while it works, and back to "Serving · idle" after. The activity list in the Serve tab shows two or more requests, each ending "done".
+   - Good: Codex makes `hello.txt` with `hi` in it and prints it. In Bismuth the status flips to "Serving, Codex is generating" while it works, and back to "Serving, idle" after. The activity list in the Serve tab shows two or more requests, each ending "done".
    - With "Require a key" on, set `BISMUTH_API_KEY` to the key shown in the tab first.
    - A small model may answer in words instead of calling a tool. Try again, or pick a larger model.
 
@@ -94,7 +94,7 @@ With serving on, closing the window is a real close (no hidden window):
 1. Start a long reply in a Bismuth chat and, while it runs, start a Codex or OpenCode request.
    - Good: the chat's composer reads "Waiting for Codex…" (or OpenCode) only for the chat that waits; whoever came first finishes first.
 2. While an agent generates, press "Stop" on the window's status line ("Serving · <client> is generating").
-   - Good: the agent sees its request end and the status returns to "Serving · idle".
+   - Good: the agent sees its request end and the status returns to "Serving, idle".
 3. Ask an agent for a model you did not pick.
    - Good: Bismuth loads it, the window shows "Loaded for <client>", and your own pick and last model are unchanged.
 4. While an agent generates, pick another model in the window's model picker.

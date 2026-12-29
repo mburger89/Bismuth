@@ -70,7 +70,7 @@ import Testing
         try await withFixture(withModels: false) { f in
             let w = try await openModelsTab(f)
             #expect(text(w, "models-added-empty") == "Nothing added yet.")
-            #expect(text(w, "models-footer") == ModelsSettingsView.footer)
+            #expect((try w.element(identifier: "models-added-empty")).hint == ModelsSettingsView.footer)
             #expect(has(w, "models-builtin"))
             #expect(has(w, "models-add"))
             #expect(!has(w, "models-location-0"))
@@ -130,6 +130,26 @@ import Testing
             try w.click(w.element(identifier: "model-add"))
             #expect(!f.app.pickerOpen)
             #expect(f.app.addingModels)
+        }
+    }
+
+    @Test func pickerHasAHeaderWithACloseButton() async throws {
+        for withModels in [true, false] {
+            try await withFixture(withModels: withModels) { f in
+                await f.app.refreshModels()
+                f.app.pickerOpen = true
+                let w = try TestWindow(size: Size(width: Pixels(500), height: Pixels(500))) { VStack { ModelPickerView(app: f.app) } }
+                w.tick()
+                w.tick()
+                #expect((try? w.element(label: "Models")) != nil)
+                let close = try w.element(identifier: "model-picker-close")
+                #expect(close.label == "Close models")
+                let list = try w.element(identifier: "model-picker-list").frame
+                #expect(list.maxX.value - close.frame.maxX.value <= 12, "at the right end")
+                #expect(close.frame.minY.value - list.minY.value <= 8, "at the top, above the scrolling rows")
+                try w.click(close)
+                #expect(!f.app.pickerOpen)
+            }
         }
     }
 

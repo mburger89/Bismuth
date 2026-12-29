@@ -6,20 +6,29 @@ public struct ModelSettings: Codable, Sendable, Equatable {
     public var systemPrompt: String
     public var thinking: Bool
     public var kvCache: KVCacheType
+    /// Faster replies with MTP, for a model that has it. Like `kvCache`, it isn't a `SettingField`. Saved only when off.
+    public var mtp: Bool
+    /// Even faster replies with a DFlash 2 drafter, for a model it fits. Off until the user turns it on; saved only when on.
+    public var dflash: Bool
     /// The fields the user set by hand; the others follow the recommended values. nil only for an entry written by an
     /// older build, whose flags are worked out on read (`legacyCustom`) and written at the next save.
     public var custom: Set<SettingField>?
 
-    private enum CodingKeys: String, CodingKey { case contextLength, sampling, systemPrompt, thinking, kvCache, custom }
+    private enum CodingKeys: String, CodingKey { case contextLength, sampling, systemPrompt, thinking, kvCache, mtp, dflash, custom }
+
+    /// Keys left out of the JSON at their default value: a saved entry must not carry an old value of one over.
+    static let keysOmittedAtDefault = [CodingKeys.mtp.rawValue, CodingKeys.dflash.rawValue]
 
     public init(contextLength: Int, sampling: Sampling, systemPrompt: String, thinking: Bool, kvCache: KVCacheType,
-                custom: Set<SettingField>? = []) {
+                mtp: Bool = true, dflash: Bool = false, custom: Set<SettingField>? = []) {
         self.custom = custom
         self.contextLength = contextLength
         self.sampling = sampling
         self.systemPrompt = systemPrompt
         self.thinking = thinking
         self.kvCache = kvCache
+        self.mtp = mtp
+        self.dflash = dflash
     }
 
     /// The context a new chat gets: 8192, or the trained length when that is smaller. 0 (or less) trained means unknown.
@@ -43,6 +52,8 @@ public struct ModelSettings: Codable, Sendable, Equatable {
         systemPrompt = try c.decode(String.self, forKey: .systemPrompt)
         thinking = try c.decode(Bool.self, forKey: .thinking)
         kvCache = try c.decode(KVCacheType.self, forKey: .kvCache)
+        mtp = (try? c.decodeIfPresent(Bool.self, forKey: .mtp)) ?? true
+        dflash = (try? c.decodeIfPresent(Bool.self, forKey: .dflash)) ?? false
         // Lenient: a field name from a newer build is dropped, and a malformed value reads as absent (nil).
         if let names = try? c.decodeIfPresent([String].self, forKey: .custom) {
             custom = Set(names.compactMap(SettingField.init(rawValue:)))
@@ -58,6 +69,8 @@ public struct ModelSettings: Codable, Sendable, Equatable {
         try c.encode(systemPrompt, forKey: .systemPrompt)
         try c.encode(thinking, forKey: .thinking)
         try c.encode(kvCache, forKey: .kvCache)
+        if !mtp { try c.encode(false, forKey: .mtp) }
+        if dflash { try c.encode(true, forKey: .dflash) }
         try c.encodeIfPresent(custom?.map(\.rawValue).sorted(), forKey: .custom)
     }
 

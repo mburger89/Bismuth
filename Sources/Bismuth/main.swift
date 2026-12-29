@@ -26,6 +26,8 @@ let model = AppModel(
 model.adoptSavedGlass(SettingsStore.savedGlass(in: BismuthPaths.settingsFile()))
 
 let app = try App()
+app.lightTheme = .bismuthLight
+app.darkTheme = .bismuthDark
 // `--headless` (the terminal client's launch): no window and no Dock icon until the user opens Bismuth normally.
 let headless = CommandLine.arguments.dropFirst().contains("--headless")
 
@@ -79,7 +81,7 @@ let updateController = UpdateController(driver: sparkleDriver, model: updateMode
         case .endNow: continuation.resume()
         }
     }
-})
+}, mayRestart: { await model.mayQuit() })
 sparkleDriver.controller = updateController
 sparkleDriver.feedURLOverride = UpdateFeedPolicy.override(info: Bundle.main.infoDictionary ?? [:], environment: environment)
 let updatesEnabled = updateController.start(bundleURL: Bundle.main.bundleURL, info: Bundle.main.infoDictionary ?? [:], environment: environment)
@@ -136,12 +138,20 @@ app.commands {
             let action = WindowClosePolicy.onClose(serving: model.isServing, phoneOn: model.isPhoneOn)
             switch action {
             case .closeWindowOnly:
+                // A question in a window that goes could never be answered.
+                model.answerQuit(false)
                 settingsWindow.close()
                 app.terminatesAfterLastWindowClosed = action.terminatesAfterLastWindowClosed
                 mainWindow = nil
                 windowClosedWhileServing = true
                 return .now
             case .shutDown:
+                if model.hasUnsavedChats, !gate.started {
+                    Task { @MainActor in
+                        if await model.mayQuit(), gate.close() == .startShutdown { runShutdown() }
+                    }
+                    return .cancel
+                }
                 switch gate.close() {
                 case .startShutdown: runShutdown(); return .cancel
                 case .wait: return .cancel
@@ -173,9 +183,35 @@ func diagnose(_ line: String) {
     FileHandle.standardError.write(Data((line + "\n").utf8))
 }
 
+// The quit question is in the main window, so that has to be up and in front: it may be closed, minimised or hidden. A file
+// panel or another sheet would keep the question from showing, so the first time it is closed (as Cancel).
+model.presentQuitQuestion = { closingOthers in
+    openMainWindow()
+    if closingOthers {
+        for window in NSApp.windows {
+            if let sheet = window.attachedSheet { window.endSheet(sheet, returnCode: .cancel) }
+        }
+    }
+    mainWindow?.makeKeyAndOrderFront()
+    app.activate()
+    return mainWindow != nil
+}
+
 // A quit (⌘Q, the Dock's Quit) stops the helper first whatever the windows are, open or none. Without this the walk over the
 // windows would ask the main window, which closes without stopping anything while serving.
 app.onTerminateRequest = {
+    // A chat that can't be saved: one more try, then the person is asked, in the window.
+    if model.hasUnsavedChats, !model.isShuttingDown, !gate.started {
+        Task { @MainActor in
+            guard await model.mayQuit() else { return app.replyToTerminateRequest(false) }
+            switch gate.quit() {
+            case .startShutdown: runShutdown()
+            case .wait: break
+            case .endNow: app.replyToTerminateRequest(true)
+            }
+        }
+        return .later
+    }
     switch gate.quit() {
     case .startShutdown: runShutdown(); return .later
     case .wait: return .later

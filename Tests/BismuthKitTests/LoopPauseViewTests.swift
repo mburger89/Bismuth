@@ -17,6 +17,9 @@ import Testing
         try await withPausedReply { _, session, window in
             let noticeID = try #require(session.pausedNoticeID)
             let notice = try window.element(identifier: "block-\(noticeID)")
+            // The question stands only here; what is stored says what happened.
+            #expect(notice.value == "The model is repeating itself. Let it go on?")
+            #expect(notices(session) == ["The model is repeating itself."])
             let cont = try window.element(identifier: "loop-continue")
             let stop = try window.element(identifier: "loop-stop")
             #expect(cont.frame.minY.value >= notice.frame.maxY.value)
@@ -58,7 +61,7 @@ import Testing
 
     /// Review Focus 3: Return while paused steers at once.
     @Test func enterWhilePausedSteers() async throws {
-        try await withPausedReply(rest: [[loopToolCall], ["Done."]]) { _, session, window in
+        try await withPausedReply(rest: [[try loopToolCall()], ["Done."]]) { _, session, window in
             try window.typeText("try again", into: window.element(identifier: "composer"))
             window.typeKey(.return)
             #expect(await waitUntil { !session.isGenerating })

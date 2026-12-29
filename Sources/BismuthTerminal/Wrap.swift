@@ -1,3 +1,4 @@
+import BismuthCore
 import Foundation
 
 /// Display columns of `text`: wide CJK and emoji count 2, combining marks and control characters 0, and ANSI escape
@@ -59,24 +60,6 @@ enum Wrap {
         return String(out)
     }
 
-    /// A control character spelled out so it can be read: `\e`, `\x07`, `\x9b`. In `strict` mode every format character
-    /// is spelled out too (`\u{200B}`); otherwise only the bidi overrides, embeddings and isolates, which can reorder
-    /// what is shown, are. Nil for a character that prints as itself.
-    private static func visibleForm(_ scalar: Unicode.Scalar, strict: Bool) -> String? {
-        switch scalar.value {
-        case 0x1B: return "\\e"
-        case 0x00..<0x20, 0x7F...0x9F: return "\\x" + hex(scalar.value, digits: 2)
-        case 0x202A...0x202E, 0x2066...0x2069: return "\\u{" + hex(scalar.value, digits: 4) + "}"
-        default:
-            return strict && scalar.properties.generalCategory == .format ? "\\u{" + hex(scalar.value, digits: 4) + "}" : nil
-        }
-    }
-
-    private static func hex(_ value: UInt32, digits: Int) -> String {
-        let text = String(value, radix: 16, uppercase: true)
-        return String(repeating: "0", count: max(0, digits - text.count)) + text
-    }
-
     /// Text that came from a model or a tool, made safe to print: every C0 and C1 control character (the escape
     /// included), DEL and the bidi overrides and isolates (U+202A-202E, U+2066-2069) are spelled out, such as `\e`,
     /// `\x07` or `\u{202E}`, never dropped and never acted on. Every other character, zero-width joiners and marks
@@ -89,29 +72,16 @@ enum Wrap {
             switch scalar.value {
             case 0x0A, 0x85, 0x2028, 0x2029: kept.unicodeScalars.append("\n")
             default:
-                if let shown = visibleForm(scalar, strict: false) { kept += shown } else { kept.unicodeScalars.append(scalar) }
+                if let shown = VisibleText.form(scalar, strict: false) { kept += shown } else { kept.unicodeScalars.append(scalar) }
             }
         }
         return kept
     }
 
-    /// Text for a place where the exact characters matter, such as the command a user is asked to approve: everything
-    /// is spelled out that is not plain, strictly. Line breaks and tabs (`\n`, `\r`, `\t`), every control and format
-    /// character, and the backslash itself (`\\`), so a literal `\n` in a command cannot pass for a newline.
+    /// Text for a place where the exact characters matter, such as the command a user is asked to approve: one line,
+    /// spelled and marked as the window shows it, the backslash doubled where it could pass for a spelling.
     static func escapedLine(_ text: String) -> String {
-        var spelled = ""
-        for scalar in text.unicodeScalars {
-            switch scalar.value {
-            case 0x5C: spelled += "\\\\"
-            case 0x0A: spelled += "\\n"
-            case 0x0D: spelled += "\\r"
-            case 0x09: spelled += "\\t"
-            case 0x2028, 0x2029: spelled += "\\u{" + hex(scalar.value, digits: 4) + "}"
-            default:
-                if let shown = visibleForm(scalar, strict: true) { spelled += shown } else { spelled.unicodeScalars.append(scalar) }
-            }
-        }
-        return spelled
+        VisibleText.marked(text, oneLine: true, doublingBackslashes: true)
     }
 
     /// `sanitized` for a field that must stay on one line: every line break and tab becomes a space.

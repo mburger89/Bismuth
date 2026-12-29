@@ -25,17 +25,14 @@ import Testing
         #expect(ChatStatus.level(percent: 85) == .red)
     }
 
-    @Test func fullLine() {
+    @Test func figuresAndUnknownParts() {
         let s = ChatStatus(modelName: "Qwen3.6 35B-A3B", contextPercent: 42, tokensPerSecond: 38)
-        #expect(s.line(modelText: "Qwen3.6 35B-A3B") == "Qwen3.6 35B-A3B · Ctx ▇▇▇░░░░ 42% · 38 tok/s")
+        #expect(s.contextText == "Ctx ▇▇▇░░░░ 42%")
+        #expect(s.speedText == "38 tok/s")
         #expect(s.contextLevel == .normal)
         #expect(s.isMeasured)
-    }
-
-    @Test func lineSkipsUnknownParts() {
-        #expect(ChatStatus(tokensPerSecond: 38).line(modelText: "M") == "M · 38 tok/s")
         let none = ChatStatus()
-        #expect(none.line(modelText: "M") == "M")
+        #expect(none.contextText == nil)
         #expect(!none.isMeasured)
         #expect(none.contextLevel == nil)
     }

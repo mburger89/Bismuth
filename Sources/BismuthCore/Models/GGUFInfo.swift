@@ -18,6 +18,8 @@ public struct GGUFInfo: Sendable, Equatable, Codable {
     public var lazyBytes: Int64?
     /// Which lazy-tensor scan produced `lazyBytes`; an entry from an older scan is re-read.
     public var lazyScanVersion: Int?
+    /// The file carries its own MTP layer; nil for architectures that never do.
+    public var hasMTP: Bool?
     /// The file's own recommended sampling (`general.sampling.*`, or `generation_config.json` for MLX); nil when it has none.
     public var sampling: FileSampling?
 

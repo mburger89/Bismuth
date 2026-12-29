@@ -1,3 +1,5 @@
+import Foundation
+
 public enum EngineMethod {
     public static let hello = "engine.hello"
     public static let load = "model.load"
@@ -7,6 +9,44 @@ public enum EngineMethod {
     public static let status = "engine.status"
     /// Notification, not a request.
     public static let token = "chat.token"
+    /// Saved chats. `ChatNote`: the turn is over, so the chat is saved in 20 s if nothing else starts.
+    public static let turnEnded = "chat.turnEnded"
+    /// `ChatNote`: drop the chat's saves, and refuse later ones.
+    public static let forget = "chat.forget"
+    /// Saves what is due now; answers when it is on disk.
+    public static let flush = "chats.flush"
+    /// `SavingParams`: stop or go on saving with the loaded model. Off drops what waits.
+    public static let saving = "chats.saving"
+}
+
+public struct ChatNote: Codable, Sendable, Equatable {
+    public var chatID: UUID
+
+    public init(chatID: UUID) {
+        self.chatID = chatID
+    }
+}
+
+public struct SavingParams: Codable, Sendable, Equatable {
+    public var on: Bool
+    /// With `on`: where to keep them, for a model that was loaded without a folder.
+    public var savedChats: SavedChatsParams?
+
+    public init(on: Bool, savedChats: SavedChatsParams? = nil) {
+        self.on = on
+        self.savedChats = savedChats
+    }
+}
+
+/// Where the engine keeps read chats, and how much room they may take.
+public struct SavedChatsParams: Codable, Sendable, Equatable {
+    public var folder: String
+    public var limitBytes: Int64
+
+    public init(folder: String, limitBytes: Int64) {
+        self.folder = folder
+        self.limitBytes = limitBytes
+    }
 }
 
 /// JSON-RPC error codes the engine uses beyond the standard ones.
@@ -30,6 +70,26 @@ public struct HelloResult: Codable, Sendable {
     }
 }
 
+/// Asks the engine to start the model's MTP layer.
+public struct MTPParams: Codable, Sendable, Equatable {
+    /// The `mtp-*.gguf` beside the model; nil when the layer is in the model file.
+    public var path: String?
+
+    public init(path: String? = nil) {
+        self.path = path
+    }
+}
+
+/// Asks the engine to start a DFlash 2 drafter beside the model.
+public struct DFlashParams: Codable, Sendable, Equatable {
+    /// The drafter's GGUF file.
+    public var path: String
+
+    public init(path: String) {
+        self.path = path
+    }
+}
+
 public struct LoadParams: Codable, Sendable, Equatable {
     public var path: String
     public var contextLength: Int
@@ -38,8 +98,18 @@ public struct LoadParams: Codable, Sendable, Equatable {
     public var gpuLayers: Int
     /// The multimodal projector that lets the model see images; nil loads the model text-only.
     public var projectorPath: String?
+    /// Nil loads without MTP. Absent on the wire means nil.
+    public var mtp: MTPParams?
+    /// Nil loads without DFlash 2. Absent on the wire means nil. One drafter runs: DFlash 2 if it can, else what `mtp` asks for.
+    public var dflash: DFlashParams?
+    /// Nil keeps no chats on disk. Absent on the wire means nil.
+    public var savedChats: SavedChatsParams?
 
-    public init(path: String, contextLength: Int, kvCache: KVCacheType, gpuLayers: Int, projectorPath: String? = nil) {
+    public init(path: String, contextLength: Int, kvCache: KVCacheType, gpuLayers: Int, projectorPath: String? = nil,
+                mtp: MTPParams? = nil, dflash: DFlashParams? = nil, savedChats: SavedChatsParams? = nil) {
+        self.savedChats = savedChats
+        self.dflash = dflash
+        self.mtp = mtp
         self.projectorPath = projectorPath
         self.path = path
         self.contextLength = contextLength
@@ -66,11 +136,20 @@ public struct LoadResult: Codable, Sendable {
     public var imageMaxTokens: Int?
     /// True when the engine merges the two frames of a video moment into one chunk (Qwen vision models). Absent on the wire means nil.
     public var mergesVideoFrames: Bool?
+    /// Whether the engine started MTP. Absent on the wire means nil.
+    public var mtpActive: Bool?
+    /// Whether the engine started DFlash 2; nil when it was not asked for, or by an engine that knows nothing of it.
+    public var dflashActive: Bool?
+    /// Why DFlash 2 was asked for and did not start.
+    public var dflashFailure: String?
 
     public init(loadMilliseconds: Double, contextLength: Int, chatTemplateFallback: Bool,
                 toolFormat: ToolFormat = .generic, canSeeImages: Bool = false, opensThinking: Bool = false,
                 imageMinTokens: Int? = nil, imageTokenPixels: Int? = nil, imageMaxTokens: Int? = nil,
-                mergesVideoFrames: Bool? = nil) {
+                mergesVideoFrames: Bool? = nil, mtpActive: Bool? = nil, dflashActive: Bool? = nil, dflashFailure: String? = nil) {
+        self.dflashActive = dflashActive
+        self.dflashFailure = dflashFailure
+        self.mtpActive = mtpActive
         self.imageMaxTokens = imageMaxTokens
         self.mergesVideoFrames = mergesVideoFrames
         self.imageMinTokens = imageMinTokens
@@ -84,7 +163,7 @@ public struct LoadResult: Codable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case loadMilliseconds, contextLength, chatTemplateFallback, toolFormat, canSeeImages, opensThinking, imageMinTokens, imageTokenPixels, imageMaxTokens, mergesVideoFrames
+        case loadMilliseconds, contextLength, chatTemplateFallback, toolFormat, canSeeImages, opensThinking, imageMinTokens, imageTokenPixels, imageMaxTokens, mergesVideoFrames, mtpActive, dflashActive, dflashFailure
     }
 
     public init(from decoder: Decoder) throws {
@@ -99,6 +178,9 @@ public struct LoadResult: Codable, Sendable {
         imageTokenPixels = try c.decodeIfPresent(Int.self, forKey: .imageTokenPixels)
         imageMaxTokens = try c.decodeIfPresent(Int.self, forKey: .imageMaxTokens)
         mergesVideoFrames = try c.decodeIfPresent(Bool.self, forKey: .mergesVideoFrames)
+        mtpActive = try c.decodeIfPresent(Bool.self, forKey: .mtpActive)
+        dflashActive = try c.decodeIfPresent(Bool.self, forKey: .dflashActive)
+        dflashFailure = try c.decodeIfPresent(String.self, forKey: .dflashFailure)
     }
 }
 
@@ -215,10 +297,13 @@ public struct GenerateParams: Codable, Sendable {
     /// tokens, and a model with no checkpoints (or the MLX engine) returns at once without touching its cache. Absent on the
     /// wire means nil, off.
     public var prefillOnly: Bool?
+    /// The chat this reply or read-ahead is for. Nil saves nothing, and only a start may be used. Absent on the wire means nil.
+    public var chatID: UUID?
 
     public init(requestID: String, messages: [WireMessage], sampling: Sampling, thinking: Bool,
                 tools: [ToolSpec]? = nil, toolGrammar: Bool? = nil, taskCard: String? = nil,
-                grammarToolNames: [String]? = nil, preserveThinking: Bool? = nil, prefillOnly: Bool? = nil) {
+                grammarToolNames: [String]? = nil, preserveThinking: Bool? = nil, prefillOnly: Bool? = nil, chatID: UUID? = nil) {
+        self.chatID = chatID
         self.prefillOnly = prefillOnly
         self.preserveThinking = preserveThinking
         self.grammarToolNames = grammarToolNames
@@ -260,10 +345,19 @@ public struct GenerateResult: Codable, Sendable, Equatable {
     /// KV cells each video moment took, in prompt order over `messages.flatMap { $0.clips ?? [] }.flatMap { $0 }`; nil for a
     /// request without videos or an engine that does not report it.
     public var momentTokens: [Int]?
+    /// Tokens MTP guessed, and how many of them were kept; nil from an engine or a reply without MTP.
+    public var draftedTokens: Int?
+    public var acceptedTokens: Int?
+    /// Prompt tokens read from disk instead of by the model. Absent on the wire means nil.
+    public var restoredTokens: Int?
 
     public init(stopReason: StopReason, promptTokens: Int, generatedTokens: Int, timeToFirstTokenMs: Double,
                 tokensPerSecond: Double, promptTokensPerSecond: Double, cachedPromptTokens: Int? = nil,
-                imageTokens: [Int]? = nil, momentTokens: [Int]? = nil) {
+                imageTokens: [Int]? = nil, momentTokens: [Int]? = nil, draftedTokens: Int? = nil,
+                acceptedTokens: Int? = nil, restoredTokens: Int? = nil) {
+        self.restoredTokens = restoredTokens
+        self.draftedTokens = draftedTokens
+        self.acceptedTokens = acceptedTokens
         self.momentTokens = momentTokens
         self.imageTokens = imageTokens
         self.stopReason = stopReason

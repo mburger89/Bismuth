@@ -28,8 +28,8 @@ final class StubTool: BismuthTool, @unchecked Sendable {
     }
 }
 
-private func callText(_ name: String, _ arguments: [String: Any] = [:]) -> String {
-    let data = try! JSONSerialization.data(withJSONObject: ["name": name, "arguments": arguments])
+private func callText(_ name: String, _ arguments: [String: Any] = [:]) throws -> String {
+    let data = try JSONSerialization.data(withJSONObject: ["name": name, "arguments": arguments])
     return "<tool_call>\n\(String(decoding: data, as: UTF8.self))\n</tool_call>"
 }
 
@@ -41,7 +41,7 @@ private func tempFolder() -> URL {
     return url
 }
 
-private func readFileCall(_ path: String) -> String { callText("read_file", ["path": path]) }
+private func readFileCall(_ path: String) throws -> String { try callText("read_file", ["path": path]) }
 
 @MainActor
 @Suite struct ToolTurnTests {
@@ -322,7 +322,7 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
         let r = try await rig(replies: [[callText("web_open", ["url": url])], ["done"]], tools: [open], level: level,
                               rules: rules)
         r.f.app.current?.send("go")
-        _ = await waitUntil(timeout: .seconds(3)) { r.records.first.map { $0.status != .running } ?? false }
+        _ = await waitUntil(timeout: .seconds(60)) { r.records.first.map { $0.status != .running } ?? false }
         let reason = r.records.first?.askReason
         if r.records.first?.status == .awaitingApproval { r.session.deny(r.toolIDs[0]) }
         _ = await waitUntil { !r.session.isGenerating }
@@ -386,7 +386,7 @@ private func readFileCall(_ path: String) -> String { callText("read_file", ["pa
 
     @Test func callInsideThinkingNeverRuns() async throws {
         let stub = StubTool(name: "read_file", group: .files, readOnly: true)
-        let reply = "<think>I could \(callText("read_file"))</think>Done."
+        let reply = try "<think>I could \(callText("read_file"))</think>Done."
         let r = try await rig(replies: [[reply]], tools: [stub], level: .fullAccess)
         defer { await r.finish() }
         await r.f.send("go")

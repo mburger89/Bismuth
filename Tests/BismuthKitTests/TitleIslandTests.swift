@@ -27,6 +27,13 @@ extension ProcessSuites {
                 && inner.minY.value >= outer.minY.value - 0.5 && inner.maxY.value <= outer.maxY.value + 0.5
         }
 
+        @Test func withNoModelThePickerSaysToChooseOne() async throws {
+            try await withFixture(withModels: false) { f in
+                let w = try window(f.app)
+                #expect(try w.element(identifier: "model-picker").label?.hasPrefix("Choose a model") == true)
+            }
+        }
+
         @Test func titleIslandHoldsTheTopBar() async throws {
             try await withFixture { f in
                 await f.app.refreshModels()
@@ -54,10 +61,12 @@ extension ProcessSuites {
                 f.app.serveHost = host
                 defer { host.stop(); f.app.serveHost = nil }
                 f.app.updatePermissions { $0.level = .fullAccess; $0.scopes.sandbox = false }
-                let w = try window(f.app, 700, 450)
+                let w = try window(f.app, 640, 450)
                 let c = try #require(ServeTestClient(port: port))
                 c.send(ServeTestClient.http("POST", "/v1/responses", port: port, body: #"{"model":"\#(longName)","stream":true,"input":"hi"}"#))
                 _ = try #require(await c.read(until: "response.output_text.delta"))
+                // After the client's reply has begun: a chat's reply ahead of it would hold it up.
+                f.app.current?.send(String(repeating: "a long title ", count: 8))
                 try await w.runUntil { has(w, "serve.stop") && has(w, "full-access-badge") && has(w, "sandbox.off") }
                 let title = try frame(w, "island.title")
                 let safety = try ["full-access-badge", "sandbox.off", "serve.stop"].map { id -> Bounds<Pixels> in
@@ -92,10 +101,90 @@ extension ProcessSuites {
                 let error = try w.element(identifier: "load-error")
                 #expect(error.hint == message, "hover help carries the whole message")
                 #expect(error.value == message)
-                // Two lines of 11 pt, inside the 38 pt island.
-                let box = error.frame
-                #expect(box.maxY.value - box.minY.value > 13, "wraps to a second line instead of cutting the reason")
-                #expect(inside(box, try frame(w, "island.title")))
+                // The reason is drawn to its end, inside the 38 pt island.
+                #expect(inside(error.frame, try frame(w, "island.title")))
+                w.recordsDrawnText = true
+                w.window.setNeedsRedraw()
+                w.tick()
+                let drawn = try w.drawnText(in: w.element(identifier: "load-error")).joined(separator: " ")
+                #expect(!drawn.contains("\u{2026}") && drawn.hasSuffix(String(message.suffix(8))), "drawn: \(drawn)")
+            }
+        }
+
+        /// Drags the divider as far as it goes, then makes the window `width` wide, where the split view keeps the list as
+        /// wide as the chat allows.
+        private func wideList(_ w: TestWindow, then width: Float) throws {
+            let list = try frame(w, "island.sidebar")
+            let y = Pixels((list.minY.value + list.maxY.value) / 2)
+            w.drag(from: Point(x: Pixels(list.maxX.value + 3), y: y), to: Point(x: Pixels(700), y: y))
+            for _ in 0..<3 { w.tick() }
+            w.resize(to: Size(width: Pixels(width), height: Pixels(450)))
+            for _ in 0..<4 { w.tick() }
+        }
+
+        /// Loading, serving, Full access and Sandbox off at once, beside a wide chat list.
+        @Test(arguments: [Float(700), 800])
+        func manyStatesAtOnceStayWhole(_ width: Float) async throws {
+            try await withFixture(script: ["tokens": (0..<200).map { $0 % 2 == 0 ? "x" : "y" }, "delayMs": 20], withModels: false) { f in
+                let name = "Qwen3.8 27B Instruct"
+                try GGUFWriter.write(to: f.modelsDirectory.appendingPathComponent("qwen.gguf"), name: name)
+                await f.app.refreshModels()
+                await f.app.select(model: try f.model(name))
+                let host = ServeHost(app: f.app, port: 0, requiredKey: nil)
+                let port = try await host.start()
+                f.app.serveHost = host
+                defer { host.stop(); f.app.serveHost = nil }
+                f.app.updatePermissions { $0.level = .fullAccess; $0.scopes.sandbox = false }
+                let w = try window(f.app, 1100, 450)
+                try wideList(w, then: width)
+                #expect(f.app.sidebarWidth > 255, "the list is wide: \(f.app.sidebarWidth)")
+                let c = try #require(ServeTestClient(port: port))
+                c.send(ServeTestClient.http("POST", "/v1/responses", port: port,
+                                            body: #"{"model":"current","stream":true,"input":"hi"}"#))
+                _ = try #require(await c.read(until: "response.output_text.delta"))
+                f.app.loadState = .loading(name)
+                try await w.runUntil { has(w, "serve.stop") && has(w, "load-state") && has(w, "full-access-badge") }
+                for _ in 0..<4 { w.tick() }
+                let title = try frame(w, "island.title")
+                for id in ["model-picker", "load-state", "serve.window.status", "serve.stop", "full-access-badge", "sandbox.off",
+                           "permission-level", "model-settings"] {
+                    let box = try frame(w, id)
+                    #expect(inside(box, title), "\(id) inside the title island")
+                    #expect(box.maxX.value - box.minX.value > 8, "\(id) has width")
+                }
+                w.recordsDrawnText = true
+                w.window.setNeedsRedraw()
+                w.tick()
+                @MainActor func drawn(_ id: String) throws -> String { try w.drawnText(in: w.element(identifier: id)).joined() }
+                let picked = try drawn("model-picker")
+                #expect(picked.hasPrefix("Qwen3.8 27B"), "the model\u{2019}s name is readable: \(picked)")
+                #expect(try drawn("serve.stop") == "Stop")
+                let status = try drawn("serve.window.status")
+                #expect(status == "Serving", "no stump: \(status)")
+                let element = try w.element(identifier: "serve.window.status")
+                #expect((element.value ?? element.label) == "Serving \u{B7} Codex is generating", "VoiceOver hears it all")
+                for id in ["full-access-badge", "sandbox.off"] {
+                    #expect(try !drawn(id).contains("\u{2026}"), "\(id) is whole")
+                }
+            }
+        }
+
+        /// A width change on one side of the limit writes no state, so the island is built no more than the window asks.
+        @Test func resizingWithinOneSideOfTheLimitWritesNothing() async throws {
+            try await withFixture { f in
+                await f.app.refreshModels()
+                await f.app.select(model: try f.model(AppFixture.small))
+                let w = try window(f.app, 1100, 750)
+                for _ in 0..<4 { w.tick() }
+                @MainActor func builds(_ widths: [Float]) -> Int {
+                    let before = TitleIsland.buildCount
+                    for width in widths {
+                        w.resize(to: Size(width: Pixels(width), height: Pixels(750)))
+                        for _ in 0..<4 { w.tick() }
+                    }
+                    return TitleIsland.buildCount - before
+                }
+                #expect(builds([1120, 1140, 1160, 1180, 1200]) == 0)
             }
         }
 
@@ -130,19 +219,37 @@ extension ProcessSuites {
                 let picker = try frame(w, "model-picker")
                 let full: Float = 82   // default style: (6 + 14) + 60 + 8 - 6
                 #expect(style.titleLightsSpacer(rightEdge: 0) == 82)
-                // Spacer then 10 pt of spacing, from the island's left edge.
-                #expect(abs(picker.minX.value - (title.minX.value + full + 10)) < 1.5, "picker at \(picker.minX.value)")
-                // Normal lights inset (the reserve): the picker starts after the lights.
+                // The buttons sit after the lights' spacer, from the island's left edge.
+                let search = try frame(w, "search-button")
+                #expect(search.minX.value >= title.minX.value + full - 0.5, "search at \(search.minX.value)")
+                #expect(picker.minX.value > search.maxX.value)
+                // Normal lights inset (the reserve): the search button starts after the lights.
                 let normal = HeadlessPlatformWindow.Options(hiddenTitleBarInsets: Edges(top: Pixels(32), right: Pixels(0), bottom: Pixels(0), left: Pixels(reserve)))
                 let w2 = try window(f.app, options: normal)
                 w2.window.windowStyle = .hiddenTitleBar
                 for _ in 0..<4 { w2.tick() }
-                let picker2 = try frame(w2, "model-picker")
-                #expect(picker2.minX.value >= 80 - 0.5)
-                // A wider cluster pushes it further.
-                w2.platformWindow.titleBarInsets = Edges(top: Pixels(32), right: Pixels(0), bottom: Pixels(0), left: Pixels(reserve + 20))
+                let search2 = try frame(w2, "search-button")
+                #expect(search2.minX.value >= 80 - 0.5)
+                // A cluster wider than the sidebar leaves room for pushes the buttons past it.
+                w2.platformWindow.titleBarInsets = Edges(top: Pixels(32), right: Pixels(0), bottom: Pixels(0), left: Pixels(reserve + 260))
                 w2.window.setNeedsRedraw(); w2.tick()
-                #expect(try frame(w2, "model-picker").minX.value >= picker2.minX.value + 19.5)
+                let pushed = try frame(w2, "search-button")
+                #expect(pushed.minX.value >= reserve + 260 - 0.5, "search at \(pushed.minX.value)")
+                #expect(try frame(w2, "chat-title").minX.value >= frame(w2, "new-chat").maxX.value)
+            }
+        }
+
+        /// The title starts where the chat does, and the buttons end where the list does.
+        @Test func theTitleFollowsTheDivider() async throws {
+            try await withFixture(withModels: false) { f in
+                let w = try window(f.app)
+                for _ in 0..<3 { w.tick() }
+                let sidebar = try frame(w, "island.sidebar")
+                #expect(abs(f.app.sidebarWidth - (sidebar.maxX.value - sidebar.minX.value)) < 0.5)
+                #expect(abs(try frame(w, "new-chat").maxX.value - sidebar.maxX.value) < 1.5)
+                let title = try frame(w, "chat-title")
+                #expect(try abs(title.minX.value - frame(w, "island.chat").minX.value - 18) < 2.5, "title at \(title.minX.value)")
+                #expect(try w.element(identifier: "chat-title").value == "New chat")
             }
         }
 

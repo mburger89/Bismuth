@@ -15,6 +15,11 @@ final class LlamaModel: @unchecked Sendable {
     /// True for mixture-of-experts models (GGUF key `<architecture>.expert_count` above zero).
     let hasExperts: Bool
 
+    /// True when the model's memory is a sliding window: its chats are not saved.
+    let hasSlidingWindow: Bool
+    /// True when the model may work differently at another context length (long and short rope factors).
+    let scalesWithContext: Bool
+
     /// The text of the vocab's BOS token, nil when it has none.
     let bosText: String?
     /// The text of the vocab's BOS token for chat templates, empty when it has none. Unlike `bosText` it ignores `add_bos`.
@@ -48,13 +53,15 @@ final class LlamaModel: @unchecked Sendable {
         return LlamaEngineError(description: cause.isEmpty ? message : "\(message): \(cause)")
     }
 
-    init(path: String, gpuLayers: Int) throws {
+    /// `loadMTP` also loads the model's MTP layers (or, for an `mtp-*.gguf`, the layers that are all it has).
+    init(path: String, gpuLayers: Int, loadMTP: Bool = false) throws {
         _ = LlamaRuntime.shared
         _ = LlamaRuntime.takeLastError()
         var params = llama_model_default_params()
         params.n_gpu_layers = Int32(clamping: gpuLayers)
         params.load_mode = LLAMA_LOAD_MODE_MMAP
         params.lazy_mode = LLAMA_LAZY_MODE_AUTO   // stated, not assumed: huge marked tensors (Qwen4 n-gram table) stay on disk
+        params.load_mtp = loadMTP
         guard let model = llama_model_load_from_file(path, params) else {
             throw Self.failure("could not load model file")
         }
@@ -64,9 +71,11 @@ final class LlamaModel: @unchecked Sendable {
         bosText = Self.bosPiece(vocab)
         bosToken = Self.piece(vocab, llama_vocab_bos(vocab)) ?? ""
         eosToken = Self.piece(vocab, llama_vocab_eos(vocab)) ?? ""
-        hasExperts = Self.metadataString(model, "general.architecture")
-            .flatMap { Self.metadataString(model, "\($0).expert_count") }
-            .flatMap { Int($0) }.map { $0 > 0 } ?? false
+        let architecture = Self.metadataString(model, "general.architecture") ?? ""
+        hasExperts = Self.metadataString(model, "\(architecture).expert_count").flatMap { Int($0) }.map { $0 > 0 } ?? false
+        hasSlidingWindow = llama_model_n_swa(model) > 0
+        // Every model with two sets of factors names the length it was first trained for.
+        scalesWithContext = Self.metadataString(model, "\(architecture).rope.scaling.original_context_length") != nil
         chatTemplate = llama_model_chat_template(model, nil).map { String(cString: $0) }
         let vocab = self.vocab
         markerTokens = Self.markerTokenSet(markers: Self.streamMarkers, tokenize: { text in

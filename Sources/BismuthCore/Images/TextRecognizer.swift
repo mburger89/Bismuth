@@ -7,15 +7,16 @@ import Vision
 /// Reads the text in an image with the Vision framework. This is what a text-only model gets instead of the
 /// image, and what a model that can see gets alongside it, so code and error text are kept exactly as drawn.
 public enum TextRecognizer {
-    /// The recognised lines joined top to bottom with `\n`. Never throws: a failure counts as no text.
-    public static func recognize(_ url: URL) async -> String {
+    /// The recognised lines joined top to bottom with `\n`, empty when there is no text; nil when the picture
+    /// couldn't be read.
+    public static func recognize(_ url: URL) async -> String? {
         // At most two recognitions at once: each holds an upscaled bitmap of up to ~110 MB.
-        guard await gate.acquire() else { return "" }
+        guard await gate.acquire() else { return nil }
         // Vision's `perform` blocks until the request is done; keep it off the caller's actor.
-        let text = await Task.detached(priority: .userInitiated) {
+        let text = await Task.detached(priority: .userInitiated) { () -> String? in
             let handler = upscaledImage(at: url).map { VNImageRequestHandler(cgImage: $0.image, orientation: $0.orientation, options: [:]) }
                 ?? VNImageRequestHandler(url: url, options: [:])
-            guard let observations = perform(handler) else { return "" }
+            guard let observations = perform(handler) else { return nil }
             return join(observations)
         }.value
         await gate.release()
@@ -142,7 +143,7 @@ public enum TextRecognizer {
         } catch {
             return nil
         }
-        return request.results
+        return request.results ?? []
     }
 
     /// Reading order: rows top to bottom, fragments within a row left to right, joined by one space. Two

@@ -1,3 +1,6 @@
+import Foundation
+import Metal
+
 public struct MemoryBudget: Sendable, Equatable {
     public var physicalBytes: UInt64
     public var gpuWorkingSetBytes: UInt64
@@ -7,6 +10,15 @@ public struct MemoryBudget: Sendable, Equatable {
         self.physicalBytes = physicalBytes
         self.gpuWorkingSetBytes = gpuWorkingSetBytes
         self.reservedForSystemBytes = reservedForSystemBytes
+    }
+}
+
+extension MemoryBudget {
+    /// This Mac's memory limits, read from the system. The GPU working-set figure follows `iogpu.wired_limit_mb`.
+    public static func current() -> MemoryBudget {
+        let physical = ProcessInfo.processInfo.physicalMemory
+        let gpu = MTLCreateSystemDefaultDevice().map { UInt64($0.recommendedMaxWorkingSetSize) } ?? physical / 2
+        return MemoryBudget(physicalBytes: physical, gpuWorkingSetBytes: gpu)
     }
 }
 
@@ -24,6 +36,11 @@ public struct MemoryEstimate: Sendable, Equatable {
     }
 
     public var totalBytes: UInt64 { weightsBytes + kvBytes + computeBytes + slackBytes }
+
+    /// Counts the vision projector, when the model has one (0 adds nothing).
+    public mutating func addProjector(fileBytes: UInt64) {
+        if fileBytes > 0 { computeBytes += FitEstimator.projectorBytes(fileBytes: fileBytes) }
+    }
 }
 
 public enum FitVerdict: Sendable, Equatable {
@@ -42,18 +59,51 @@ public enum FitEstimator {
     /// What a loaded projector adds: its file (the weights, loaded when the first picture comes) and its compute buffer.
     public static func projectorBytes(fileBytes: UInt64) -> UInt64 { fileBytes + projectorComputeBytes }
 
-    public static func estimate(_ info: GGUFInfo, contextLength: Int, kvCache: KVCacheType) -> MemoryEstimate {
+    /// What MTP adds: its file (none when the layer is in the model file), one more layer of KV cache and 256 MiB of buffers.
+    public static func mtpBytes(_ info: GGUFInfo, source: MTPSource, contextLength: Int, kvCache: KVCacheType) -> UInt64 {
+        var fileBytes: UInt64 = 0
+        if case .file(_, let bytes) = source { fileBytes = bytes }
+        // The layer is sized like the model's largest attention layer.
+        let layer = cacheBytes(info, kvHeads: info.headCountKV.max() ?? 0, contextLength: contextLength, kvCache: kvCache)
+        return fileBytes + layer + 256 * mebibyte
+    }
+
+    /// What DFlash 2 adds: its file, five layers of KV cache at f16 (the drafter's own cache, sized like MTP's layer) and
+    /// 512 MiB of buffers. For Qwen3.8 27B that is 1.8 GB at 8K and 2.3 GB at 32K; 1.7 and 2.3 GB were measured.
+    public static func dflashBytes(_ info: GGUFInfo, fileBytes: UInt64, contextLength: Int) -> UInt64 {
+        let layer = cacheBytes(info, kvHeads: info.headCountKV.max() ?? 0, contextLength: contextLength, kvCache: .f16)
+        // `cacheBytes` clamps to a quarter of the range, so five of them must be added with care.
+        let (cache, overflow) = layer.multipliedReportingOverflow(by: 5)
+        return fileBytes + (overflow ? maxComponent : min(cache, maxComponent)) + 512 * mebibyte
+    }
+
+    /// What `model.load` asks for: MTP when it fits beside `estimate`, everything already chosen without it; else nil. MTP
+    /// gives way to context, never the other way round.
+    public static func mtpParams(_ info: GGUFInfo, source: MTPSource, beside estimate: MemoryEstimate, contextLength: Int,
+                                 kvCache: KVCacheType, budget: MemoryBudget) -> MTPParams? {
+        var estimate = estimate
+        estimate.computeBytes += mtpBytes(info, source: source, contextLength: contextLength, kvCache: kvCache)
+        guard verdict(estimate, budget: budget) == .fits else { return nil }
+        if case .file(let url, _) = source { return MTPParams(path: url.path) }
+        return MTPParams()
+    }
+
+    private static func cacheBytes(_ info: GGUFInfo, kvHeads: Int, contextLength: Int, kvCache: KVCacheType) -> UInt64 {
         let headDim = info.headCount > 0 ? info.embeddingLength / info.headCount : 0
         let perHeadElements = (info.keyLength ?? headDim) + (info.valueLength ?? headDim)
+        let elements = Double(max(contextLength, 0)) * Double(max(kvHeads, 0)) * Double(perHeadElements)
+        let kv = (elements * kvCache.bytesPerElement).rounded(.up)
+        // Clamp so an absurd context length cannot trap the Double to UInt64 conversion, nor overflow the total.
+        return kv.isFinite && kv < Double(maxComponent) ? UInt64(kv) : maxComponent
+    }
+
+    public static func estimate(_ info: GGUFInfo, contextLength: Int, kvCache: KVCacheType) -> MemoryEstimate {
         // A scalar head_count_kv is stored as `[n]` and applies to every layer.
         let kvHeadsPerLayer: [Int] = info.headCountKV.count == 1 && info.blockCount > 1
             ? Array(repeating: info.headCountKV[0], count: info.blockCount)
             : info.headCountKV
         let totalKVHeads = kvHeadsPerLayer.filter { $0 > 0 }.reduce(0, +)
-        let elements = Double(max(contextLength, 0)) * Double(totalKVHeads) * Double(perHeadElements)
-        let kv = (elements * kvCache.bytesPerElement).rounded(.up)
-        // Clamp so an absurd context length cannot trap the Double to UInt64 conversion, nor overflow the total.
-        let kvBytes = kv.isFinite && kv < Double(maxComponent) ? UInt64(kv) : maxComponent
+        let kvBytes = cacheBytes(info, kvHeads: totalKVHeads, contextLength: contextLength, kvCache: kvCache)
         let compute = 512 * mebibyte + (info.expertCount != nil ? 256 * mebibyte : 0)
         return MemoryEstimate(weightsBytes: UInt64(max(info.fileSize - (info.lazyBytes ?? 0), 0)), kvBytes: kvBytes,
                               computeBytes: compute, slackBytes: 512 * mebibyte)

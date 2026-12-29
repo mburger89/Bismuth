@@ -2,6 +2,7 @@
 @testable import BismuthKit
 @testable import BismuthTerminal
 import Foundation
+import os
 import Testing
 
 private func callText(_ name: String, _ arguments: [String: Any] = [:]) -> String {
@@ -54,17 +55,28 @@ private final class Terminal {
         return output.text.contains(text)
     }
 
-    /// Ends input and waits for the session to leave; its exit code.
+    /// Ends input and waits for the session to leave; its exit code, or nil when it had not left in time and was ended.
     func finish() async -> Int32? {
         input.end()
         guard let task else { return nil }
-        return await withTaskGroup(of: Int32?.self) { group in
+        // Set before the Ctrl-Cs: a session they end still counts as one that did not leave in time.
+        let timedOut = OSAllocatedUnfairLock(initialState: false)
+        let code = await withTaskGroup(of: Int32?.self) { group in
             group.addTask { await task.value }
-            group.addTask { try? await Task.sleep(for: .seconds(10)); return nil }
+            // Long: in a full run the main actor alone can hold a session for over 10 s. Twice Ctrl-C leaves even a
+            // session that waits for an answer, so this bounds a hang.
+            group.addTask { [session] in
+                do { try await Task.sleep(for: .seconds(60)) } catch { return nil }
+                timedOut.withLock { $0 = true }
+                session.interrupt()
+                session.interrupt()
+                return nil
+            }
             let first = await group.next() ?? nil
             group.cancelAll()
             return first
         }
+        return timedOut.withLock { $0 } ? nil : code
     }
 
     /// The mirror's block ids and, for assistant text, the text.
@@ -101,7 +113,8 @@ private func summary(_ blocks: [ChatBlock]) -> [String] {
             // Let the last events land, then compare what the terminal holds with the app's log.
             #expect(await waitUntil { terminal.mirrorSummary == summary(session.log.blocks) })
             #expect(terminal.mirrorSummary == summary(session.log.blocks))
-            #expect(await terminal.finish() == 0)
+            let code = await terminal.finish()
+            #expect(code == 0)
         }
     }
 
@@ -136,7 +149,8 @@ private func summary(_ blocks: [ChatBlock]) -> [String] {
             #expect(await waitUntil { !session.isGenerating })
             let compactions = session.log.blocks.filter { if case .compaction = $0 { true } else { false } }
             #expect(compactions.count == 1)
-            #expect(await terminal.finish() == 0)
+            let code = await terminal.finish()
+            #expect(code == 0)
         }
     }
 
@@ -158,8 +172,10 @@ private func summary(_ blocks: [ChatBlock]) -> [String] {
             #expect(await waitUntil { first.mirrorSummary == second.mirrorSummary && first.mirrorSummary == summary(session.log.blocks) })
             #expect(first.mirrorSummary == summary(session.log.blocks))
             #expect(second.mirrorSummary == summary(session.log.blocks))
-            #expect(await first.finish() == 0)
-            #expect(await second.finish() == 0)
+            let firstCode = await first.finish()
+            #expect(firstCode == 0)
+            let secondCode = await second.finish()
+            #expect(secondCode == 0)
         }
     }
 
@@ -170,9 +186,111 @@ private func summary(_ blocks: [ChatBlock]) -> [String] {
                 let terminal = try Terminal(path: path, command: .new("hello"))
                 terminal.input.end()
                 terminal.start()
-                #expect(await terminal.finish() == 1)
+                let code = await terminal.finish()
+                #expect(code == 1)
                 #expect(terminal.output.text.contains("Choose a model first."))
             }
+        }
+    }
+
+    /// The chat's folder made read-only, so that saving fails.
+    private func lock(_ folder: URL, _ locked: Bool) {
+        try? FileManager.default.setAttributes([.posixPermissions: locked ? 0o500 : 0o700], ofItemAtPath: folder.path)
+    }
+
+    /// Words that all differ (the loop guard pauses a reply that repeats itself), spread over 4 s.
+    private static let words = (1...200).map { "w\($0)" }
+    private static let slowReply: [String: Any] = ["tokens": words.map { $0 + " " }, "delayMs": 20]
+
+    /// The one-shot whose chat cannot be saved, from the start or part way: the whole reply, one line on stderr, exit 1.
+    @Test(arguments: [false, true]) func e2eOneShotOfAChatThatCannotBeSaved(savedAtFirst: Bool) async throws {
+        try await withServer(script: Self.slowReply) { f, _, path in
+            let folder = f.root.appendingPathComponent("chats", isDirectory: true)
+            if !savedAtFirst { lock(folder, true) }
+            defer { lock(folder, false) }
+            let terminal = try Terminal(path: path, command: .new("hello"))
+            terminal.input.end()
+            terminal.start()
+            if savedAtFirst {
+                let deadline = ContinuousClock.now + .seconds(60)
+                while await f.chats.list().isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+                lock(folder, true)
+            }
+            let code = await terminal.finish()
+            #expect(code == 1)
+            // Without the white space: the terminal wraps a long line where it has to, inside a word too.
+            let printed = terminal.output.text.filter { !$0.isWhitespace }
+            #expect(printed.contains(Self.words.joined()), "\(terminal.output.text)")
+            #expect(terminal.output.errors == "This chat couldn't be saved.\n")
+        }
+    }
+
+    enum Cut: CaseIterable { case connectionLost, chatSwitched, appQuits }
+
+    /// A reply that did not end is not a success: the one-shot says so and exits 1.
+    @Test(arguments: Cut.allCases) func e2eOneShotOfAReplyThatIsCutOff(cut: Cut) async throws {
+        try await withServer(script: Self.slowReply) { f, server, path in
+            let terminal = try Terminal(path: path, command: .new("hello"))
+            terminal.input.end()
+            terminal.start()
+            #expect(await terminal.waitFor("w3 ", timeout: .seconds(60)))
+            switch cut {
+            case .connectionLost: server.stop()
+            case .chatSwitched: f.app.newChat()
+            case .appQuits:
+                // As the app's own quit does it: the replies are stopped first, then the server goes.
+                await f.app.shutdown()
+                server.stop()
+            }
+            let code = await terminal.finish()
+            #expect(code == 1)
+            #expect(terminal.output.errors == "The reply was cut off.\n", "\(terminal.output.text)")
+        }
+    }
+
+    /// Only the reply's last save fails, and only after a while: the one-shot waits to hear of it.
+    @Test func e2eOneShotWaitsForTheLastSave() async throws {
+        try await withServer(script: Self.slowReply) { f, _, path in
+            f.app.autosaveInterval = .seconds(600)
+            let last = Self.words[Self.words.count - 1]
+            f.app.beforeSave = { record in
+                let ended = record.blocks.contains {
+                    if case .assistant(_, let text, _) = $0 { text.contains(last) } else { false }
+                }
+                guard ended else { return }
+                // Far longer than a one-shot that does not wait takes to leave.
+                try await Task.sleep(for: .seconds(3))
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            let terminal = try Terminal(path: path, command: .new("hello"))
+            terminal.input.end()
+            terminal.start()
+            let code = await terminal.finish()
+            #expect(code == 1)
+            #expect(terminal.output.errors == "This chat couldn't be saved.\n", "\(terminal.output.text)")
+        }
+    }
+
+    /// The first save fails and the last one works, while the answer waits for it: the chat was saved, and nothing says
+    /// otherwise. The failure's notice still makes the run end with 1.
+    @Test func e2eOneShotReadsTheListAgainAfterASaveItWaitedFor() async throws {
+        try await withServer(script: Self.slowReply) { f, _, path in
+            f.app.autosaveInterval = .seconds(600)
+            let last = Self.words[Self.words.count - 1]
+            f.app.beforeSave = { record in
+                let ended = record.blocks.contains {
+                    if case .assistant(_, let text, _) = $0 { text.contains(last) } else { false }
+                }
+                guard ended else { throw CocoaError(.fileWriteNoPermission) }
+                try await Task.sleep(for: .seconds(1))
+            }
+            let terminal = try Terminal(path: path, command: .new("hello"))
+            terminal.input.end()
+            terminal.start()
+            let code = await terminal.finish()
+            #expect(code == 0)
+            #expect(terminal.output.errors == "", "\(terminal.output.text)")
+            #expect(!terminal.output.text.contains(saveFailedNoticePrefix), "\(terminal.output.text)")
         }
     }
 
@@ -182,7 +300,8 @@ private func summary(_ blocks: [ChatBlock]) -> [String] {
             let terminal = try Terminal(path: path, command: .new("hello"))
             terminal.input.end()
             terminal.start()
-            #expect(await terminal.finish() == 0)
+            let code = await terminal.finish()
+            #expect(code == 0)
             #expect(terminal.output.text.contains("Hello world"))
         }
     }
@@ -206,7 +325,8 @@ private func summary(_ blocks: [ChatBlock]) -> [String] {
             #expect(session.id == other.id && session.id != firstID)
             #expect(await waitUntil { !session.isGenerating })
             #expect(session.log.blocks.contains { if case .user(_, let t, _) = $0 { t == "hello again" } else { false } })
-            #expect(await terminal.finish() == 0)
+            let code = await terminal.finish()
+            #expect(code == 0)
         }
     }
 
@@ -225,7 +345,8 @@ private func summary(_ blocks: [ChatBlock]) -> [String] {
             terminal.input.type("/steer")
             #expect(await terminal.waitFor("steering…"))
             session.stop()
-            #expect(await terminal.finish() == 0)
+            let code = await terminal.finish()
+            #expect(code == 0)
         }
     }
 
@@ -246,6 +367,8 @@ private func summary(_ blocks: [ChatBlock]) -> [String] {
             #expect(await waitUntil {
                 (terminal.output.text.components(separatedBy: "The model is repeating itself.").last ?? "").contains("> ")
             })
+            terminal.input.type("/chats")
+            #expect(await terminal.waitFor("waiting for you"))
             terminal.input.type("/continue")
             #expect(await terminal.waitFor("Finished."))
             #expect(await waitUntil { !session.isGenerating })
@@ -254,7 +377,8 @@ private func summary(_ blocks: [ChatBlock]) -> [String] {
             let before = terminal.output.text.components(separatedBy: "Nothing to continue.").count
             terminal.input.type("/continue")
             #expect(await waitUntil { terminal.output.text.components(separatedBy: "Nothing to continue.").count == before + 1 })
-            #expect(await terminal.finish() == 0)
+            let code = await terminal.finish()
+            #expect(code == 0)
         }
     }
 }

@@ -200,6 +200,29 @@ enum TestClip {
         return keys
     }
 
+    /// Paints a white column whose place says which frame it is: 8 pixels a frame, 320 wide.
+    static func fillColumn(_ buffer: CVPixelBuffer, frame: Int) {
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        let base = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        for y in 0..<CVPixelBufferGetHeight(buffer) {
+            for x in 0..<CVPixelBufferGetWidth(buffer) { memset(base + y * stride + x * 4, x / 8 == frame ? 255 : 20, 4) }
+        }
+    }
+
+    /// The frame number a `fillColumn` JPEG shows.
+    static func column(_ jpeg: Data) -> Int? {
+        guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let ctx = CGContext(data: nil, width: 40, height: 1, bitsPerComponent: 8, bytesPerRow: 40,
+                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        else { return nil }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: 40, height: 1))
+        let p = ctx.data!.assumingMemoryBound(to: UInt8.self)
+        return (0..<40).max { p[$0] < p[$1] }
+    }
+
     /// A short sound-only file, named `.m4a`.
     static func writeSound(to url: URL) throws {
         let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
@@ -231,19 +254,22 @@ enum TestClip {
         guard let c = probe(jpeg)?.rgb else { return nil }
         let palette = [red, green, blue, yellow]
         let distances = palette.map { abs(c.0 - Int($0.0)) + abs(c.1 - Int($0.1)) + abs(c.2 - Int($0.2)) }
-        guard let best = distances.min(), best < 90 else { return nil }
+        // The encoder shifts the colours: green always comes back about 82 away. The nearest two palette colours are
+        // 230 apart.
+        guard let best = distances.min(), best < 115 else { return nil }
         return distances.firstIndex(of: best)
     }
 }
 
 @Suite struct VideoFramesTests {
     private func withClip(_ scenes: [TestClip.Scene], width: Int = 320, height: Int = 180, fps: Double = 10,
-                          rotate: Bool = false,
+                          rotate: Bool = false, keyEvery: Int? = nil,
                           _ body: (URL) async throws -> Void) async throws {
         let dir = try TestClip.tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent("clip.mp4")
-        try await TestClip.write(scenes, width: width, height: height, fps: fps, rotate: rotate, to: url)
+        try await TestClip.write(scenes, width: width, height: height, fps: fps, rotate: rotate,
+                                 keyFrameFrames: keyEvery, to: url)
         try await body(url)
     }
 
@@ -300,13 +326,67 @@ enum TestClip {
         }
     }
 
-    @Test func aRangeOnlyGivesThatPart() async throws {
-        try await withClip(TestClip.fourScenes) { url in
+    /// With a keyframe every second the scan is sure to be handed the frame at 6.0 for its sample at 5.875.
+    @Test(arguments: [nil, 10] as [Int?]) func aRangeOnlyGivesThatPart(keyEvery: Int?) async throws {
+        try await withClip(TestClip.fourScenes, keyEvery: keyEvery) { url in
             let (_, moments) = try await VideoFrames.pull(url, range: 3...6, moments: 6)
             #expect(!moments.isEmpty)
             #expect(moments.allSatisfy { $0.seconds >= 3 && $0.seconds <= 6 })
-            for m in moments { #expect(m.frames.allSatisfy { TestClip.sceneIndex($0) == 1 }) }
+            for m in moments {
+                #expect(m.frames.allSatisfy { TestClip.sceneIndex($0) == 1 },
+                        "at \(m.seconds): \(m.frames.map { TestClip.probe($0)?.rgb as Any })")
+            }
         }
+    }
+
+    /// The generator takes any frame within its tolerance, a keyframe first: here each asks for one past an end.
+    @Test(arguments: [(nil, 0.5...1.0, 2), (10, 0.9...1.0, 1), (10, 0.5...2.0, 4)] as
+        [(Int?, ClosedRange<Double>, Int)])
+    func noFrameComesFromOutsideTheRange(keyEvery: Int?, range: ClosedRange<Double>, count: Int) async throws {
+        let dir = try TestClip.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("column.mp4")
+        try await TestClip.writeFrames(40, width: 320, height: 180, fps: 10, keyFrameFrames: keyEvery, to: url) { i, buffer in
+            TestClip.fillColumn(buffer, frame: i)
+        }
+        let (_, moments) = try await VideoFrames.pull(url, range: range, moments: count)
+        let shown = moments.flatMap(\.frames).compactMap(TestClip.column)
+        #expect(!shown.isEmpty)
+        // From the frame on screen at the start to the last one that begins before the end.
+        let first = Int(range.lowerBound * 10 + 0.001), past = Int((range.upperBound * 10).rounded(.up))
+        #expect(shown.allSatisfy { $0 >= first && $0 < past }, "frames \(shown)")
+    }
+
+    /// Scenes of a second, and ones no longer than the generator's tolerance, with a keyframe at each cut.
+    @Test(arguments: [1.0, 0.1]) func everyFrameIsOfItsMomentsScene(length: Double) async throws {
+        let dir = try TestClip.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("cuts.mp4")
+        let colours = [TestClip.red, TestClip.blue]
+        let scenes = (0..<(length < 1 ? 12 : 2)).map { TestClip.Scene(rgb: colours[$0 % 2], seconds: length) }
+        try await TestClip.write(scenes, keyFrameFrames: max(1, Int((length * 10).rounded())), to: url)
+        for start in stride(from: 0.0, to: length, by: length / 10) {
+            for count in [2, 4, 8] {
+                let (_, moments) = try await VideoFrames.pull(url, range: start...(length * Double(scenes.count)),
+                                                              moments: count)
+                for m in moments {
+                    let want = Int((m.seconds + 0.001) / length) % 2 == 0 ? 0 : 2
+                    #expect(m.frames.allSatisfy { TestClip.sceneIndex($0) == want },
+                            "from \(start), \(count) moments, at \(m.seconds)")
+                }
+            }
+        }
+    }
+
+    @Test func aTimeNearAnEdgeIsMovedInside() {
+        // Room on both sides: moved in by the tolerance.
+        let near = VideoFrames.fit(5.906, lo: 3, hi: 5.9)
+        #expect(!near.exact && abs(near.seconds - 5.8) < 1e-9)
+        #expect(abs(VideoFrames.fit(3.01, lo: 3, hi: 5.9).seconds - 3.1) < 1e-9)
+        #expect(VideoFrames.fit(4, lo: 3, hi: 5.9).seconds == 4)
+        // Less room than twice the tolerance: that very frame.
+        let narrow = VideoFrames.fit(6.2, lo: 6, hi: 6.1)
+        #expect(narrow.exact && narrow.seconds == 6.1)
     }
 
     @Test func aRangePastTheEndIsBad() async throws {

@@ -28,7 +28,10 @@ public final class PairingCodes {
     /// A fresh random code from the pairing alphabet.
     public nonisolated static func newCode() -> String {
         var generator = SystemRandomNumberGenerator()
-        return String((0..<length).map { _ in alphabet.randomElement(using: &generator)! })
+        return String((0..<length).map { _ in
+            guard let letter = alphabet.randomElement(using: &generator) else { preconditionFailure("the alphabet is never empty") }
+            return letter
+        })
     }
 
     private static func expiry(_ clock: some Clock<Duration>) -> () -> Bool {

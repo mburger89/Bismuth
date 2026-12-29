@@ -155,6 +155,23 @@ import Testing
         }
     }
 
+    /// Names that differ only at the end: the help has all of one, and the words beside it keep their room.
+    @Test func aLongNameKeepsItsHelpAndTheFitWords() async throws {
+        try await withFixture(mlxModels: true, mlxEngine: true) { f in
+            let stem = "Qwen3-VL-30B-A3B-Instruct-abliterated-unsloth-dynamic-MLX-"
+            try MLXFolderWriter.write(to: f.modelsDirectory.appendingPathComponent(stem + "4bit"))
+            await f.app.refreshModels()
+            let model = try f.model(stem + "4bit")
+            let w = try TestWindow(size: Size(width: Pixels(440), height: Pixels(600))) { VStack { ModelPickerView(app: f.app) } }
+            w.tick(); w.tick()
+            let row = try w.element(identifier: "model-row-\(model.id)")
+            #expect(row.hint == stem + "4bit")
+            let tag = try w.element(identifier: "model-format-\(model.id)")
+            #expect(tag.frame.maxX.value <= row.frame.maxX.value)
+            #expect(tag.frame.size.height.value < 20, "on one line")
+        }
+    }
+
     @Test func settingsHideKVCacheForMLX() async throws {
         try await withFixture(mlxModels: true, mlxEngine: true) { f in
             await f.app.refreshModels()

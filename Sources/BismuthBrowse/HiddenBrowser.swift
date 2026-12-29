@@ -375,9 +375,9 @@ public final class HiddenBrowser: NSObject, BrowserSurface {
     /// Scales to `width` pixels wide and encodes JPEG at quality 0.6.
     nonisolated private static func encodeJPEG(_ image: CGImage, width: Int) -> Data? {
         let height = max(1, Int((Double(image.height) * Double(width) / Double(image.width)).rounded()))
-        guard let context = CGContext(
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB), let context = CGContext(
             data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            space: space,
             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
         ) else { return nil }
         context.interpolationQuality = .high
@@ -420,21 +420,21 @@ extension HiddenBrowser: WKNavigationDelegate {
         return .allow
     }
 
-    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation?) {
         if navigation === currentNavigation { committed = true; monitor?.noteActivity() }
     }
 
-    public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation?) {
         guard navigation === currentNavigation else { return }
         monitor?.noteActivity()
         waitForQuiet()
     }
 
-    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation?, withError error: Error) {
         failed(navigation, error)
     }
 
-    public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+    public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation?, withError error: Error) {
         failed(navigation, error)
     }
 

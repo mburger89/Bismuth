@@ -52,8 +52,11 @@ public enum VideoFrames {
     private static let tinySide = 64
     private static let maxSamples = 256
     private static let samplesPerSecond = 4.0
-    /// How far the generator may move a chosen frame to a cheaper one.
+    /// How far the generator may move a chosen frame to a cheaper one. It does so both ways, so a time closer
+    /// than this to an edge is moved inward first (`fit`).
     private static let chosenTolerance = 0.1
+    /// One step of the timescale `cmTime` rounds to.
+    private static let tick = 1.0 / 600
     /// A pair whose frames differ this much (mean absolute RGB over an 8x8 grid) is across a cut.
     private static let pairCutDifference = MomentPicker.cutFloor
     private static let minPairGap = 0.1
@@ -94,6 +97,22 @@ public enum VideoFrames {
             if t - first >= minPairGap, t != out.last { out.append(t) }
         }
         return out
+    }
+
+    /// A frame to ask for. `exact` when the room around it is too narrow for the generator's tolerance.
+    struct Ask: Hashable {
+        var time: CMTimeValue
+        var exact: Bool
+        var seconds: Double
+    }
+
+    /// Where to ask for the moment wanted at `time` so that the frame that comes back was on screen within
+    /// `lo...hi`.
+    static func fit(_ time: Double, lo: Double, hi: Double) -> Ask {
+        let room = hi - lo >= 2 * chosenTolerance
+        let margin = room ? chosenTolerance : 0
+        let seconds = max(lo + margin, min(time, hi - margin))
+        return Ask(time: cmTime(seconds).value, exact: !room, seconds: seconds)
     }
 
     // MARK: opening
@@ -180,45 +199,66 @@ public enum VideoFrames {
 
         let cuts = try await findCuts(opened.asset, start: start, end: end, denseScanLimit: denseScanLimit)
         try Task.checkCancellation()
-        let chosen = MomentPicker.moments(start: start, end: end, cuts: cuts, count: count)
+        let chosen = MomentPicker.moments(start: start, end: end, cuts: cuts.map(\.first), count: count)
 
         // Every frame is asked for in sorted batches: the decoder then runs through the video once instead of
         // starting again from a keyframe for each frame.
         struct Plan {
-            var first: Double
+            var first: Ask
             var startsScene: Bool
-            var seconds: [Double]
+            var seconds: [Ask]
         }
-        let plans: [Plan] = chosen.map { moment in
-            let first = min(moment.seconds, lastTime)
-            var limit = min(end, lastTime)
-            if let cut = cuts.first(where: { $0 > first }) { limit = min(limit, cut - 0.05) }
-            return Plan(first: first, startsScene: moment.startsScene, seconds: secondTimes(first: first, limit: limit))
+        var plans: [Plan] = []
+        for moment in chosen {
+            // The scene the moment is in: from the first frame seen of it to the last one known to be it.
+            var lo = min(start + tick, lastTime)
+            if let cut = cuts.last(where: { $0.first > start && $0.first <= moment.seconds }) { lo = cut.first + tick }
+            var hi = min(end - 2 * tick, lastTime)
+            if let cut = cuts.first(where: { $0.first > moment.seconds && $0.first < end }) {
+                hi = min(hi, cut.last + tick)
+            }
+            hi = max(hi, lo)
+            let first = fit(moment.seconds, lo: lo, hi: hi)
+            // Two moments moved onto one time give one picture.
+            if let last = plans.last, first.seconds - last.first.seconds < tick { continue }
+            let seconds = secondTimes(first: first.seconds, limit: hi).map { fit($0, lo: first.seconds, hi: hi) }
+            plans.append(Plan(first: first, startsScene: moment.startsScene, seconds: seconds))
         }
-        let generator = Generator(opened.asset, side: longestSide, tolerance: chosenTolerance, toneMapHLG: opened.isHLG)
-        var frames = try await generator.frames(at: plans.flatMap { [$0.first] + $0.seconds.prefix(1) })
-        func key(_ t: Double) -> CMTimeValue { cmTime(t).value }
+        func generator(tolerance: Double) -> Generator {
+            Generator(opened.asset, side: longestSide, tolerance: tolerance, toneMapHLG: opened.isHLG)
+        }
+        let near = generator(tolerance: chosenTolerance), exact = generator(tolerance: 0)
+        func pullFrames(_ asks: [Ask]) async throws -> [Ask: Frame] {
+            var out: [Ask: Frame] = [:]
+            for (generator, isExact) in [(near, false), (exact, true)] {
+                let wanted = asks.filter { $0.exact == isExact }
+                let got = try await generator.frames(at: wanted.map(\.seconds))
+                for ask in wanted { out[ask] = got[ask.time] }
+            }
+            return out
+        }
+        var frames = try await pullFrames(plans.flatMap { [$0.first] + $0.seconds.prefix(1) })
         // Moments whose first try was rejected get one more, at the shorter gap.
-        var retries: [Double] = []
+        var retries: [Ask] = []
         for plan in plans {
-            guard let a = frames[key(plan.first)], a.jpeg != nil, a.grid != nil, plan.seconds.count > 1 else { continue }
-            if !matches(a, frames[key(plan.seconds[0])]) { retries.append(plan.seconds[1]) }
+            guard let a = frames[plan.first], a.jpeg != nil, a.grid != nil, plan.seconds.count > 1 else { continue }
+            if !matches(a, frames[plan.seconds[0]]) { retries.append(plan.seconds[1]) }
         }
         if !retries.isEmpty {
-            frames.merge(try await generator.frames(at: retries), uniquingKeysWith: { old, _ in old })
+            frames.merge(try await pullFrames(retries), uniquingKeysWith: { old, _ in old })
         }
         var pulled: [PulledMoment] = []
         for plan in plans {
-            guard let a = frames[key(plan.first)], let jpegA = a.jpeg else { continue }
+            guard let a = frames[plan.first], let jpegA = a.jpeg else { continue }
             var out = [jpegA]
             if a.grid != nil {
                 for second in plan.seconds {
-                    guard let b = frames[key(second)], matches(a, b) else { continue }
+                    guard let b = frames[second], matches(a, b) else { continue }
                     if let jpegB = b.jpeg { out.append(jpegB) }
                     break
                 }
             }
-            pulled.append(PulledMoment(seconds: plan.first, startsScene: plan.startsScene, frames: out))
+            pulled.append(PulledMoment(seconds: plan.first.seconds, startsScene: plan.startsScene, frames: out))
         }
         try Task.checkCancellation()
         guard !pulled.isEmpty else { throw VideoError.unreadable }
@@ -240,26 +280,40 @@ public enum VideoFrames {
 
     // MARK: scene cuts
 
+    /// A new scene: `first` is the earliest frame seen of it, `last` the latest frame known to be of the one before.
+    private struct Cut {
+        var first: Double
+        var last: Double
+    }
+
     /// Looks at up to 256 evenly spaced tiny frames and returns where scenes begin. Up to `denseScanLimit` seconds
     /// each sample may be any frame within half a step, so a clip with few keyframes still shows its changes
     /// (taking the cheapest frame would return the one keyframe for every sample). Longer spans take the cheapest
     /// frame, which keeps a long video fast.
     private static func findCuts(_ asset: AVURLAsset, start: Double, end: Double, denseScanLimit: Double) async throws
-        -> [Double] {
+        -> [Cut] {
         let span = end - start
         let n = sampleCount(span: span)
         guard n >= 2 else { return [] }
         let step = span / Double(n)
         let times = (0..<n).map { start + (Double($0) + 0.5) * step }
-        let generator = Generator(asset, side: tinySide, tolerance: span <= denseScanLimit ? step / 2 : .infinity)
-        let grids = try await generator.grids(at: times)
+        // Just under half a step, so no sample can be a frame from past the end.
+        let dense = span <= denseScanLimit
+        let generator = Generator(asset, side: tinySide, tolerance: dense ? step / 2 - 2 * tick : .infinity)
+        let (grids, actual) = try await generator.grids(at: times)
         var differences: [Double] = []
         for i in 0..<(n - 1) {
             if let a = grids[i], let b = grids[i + 1] { differences.append(meanDifference(a, b)) } else {
                 differences.append(.nan)
             }
         }
-        return MomentPicker.cuts(times: times, differences: differences)
+        // A cut is placed at the frame that showed it, not at the time asked for.
+        let seen = times.indices.map { actual[$0] ?? times[$0] }
+        return MomentPicker.cuts(times: seen, differences: differences).map { first in
+            // A cheap scan's samples can lie far apart, so there the old scene is taken to last up to the new one.
+            let before = seen.firstIndex(of: first).map { seen[max(0, $0 - 1)] } ?? first
+            return Cut(first: first, last: dense ? before : first - 2 * tick)
+        }
     }
 
     /// Mean absolute difference of two 8x8 grids, 0...1.
@@ -318,24 +372,26 @@ public enum VideoFrames {
             makeSDR = { make(hdr: false) }
         }
 
-        /// 8x8 grids by sample index; a frame that failed to decode is missing.
-        func grids(at times: [Double]) async throws -> [Int: [UInt8]] {
+        /// 8x8 grids and actual frame times by sample index; a frame that failed to decode is missing.
+        func grids(at times: [Double]) async throws -> (grids: [Int: [UInt8]], actual: [Int: Double]) {
             let requested = times.map(VideoFrames.cmTime)
             var index: [CMTimeValue: Int] = [:]
             for (i, t) in requested.enumerated() { index[t.value] = i }
             var out: [Int: [UInt8]] = [:]
+            var actual: [Int: Double] = [:]
             try await withTaskCancellationHandler {
                 for await result in generator.images(for: requested) {
                     try Task.checkCancellation()
-                    if case let .success(requestedTime, image, _) = result, let i = index[requestedTime.value] {
+                    if case let .success(requestedTime, image, actualTime) = result, let i = index[requestedTime.value] {
                         out[i] = VideoFrames.grid(of: image)
+                        actual[i] = actualTime.seconds
                     }
                 }
             } onCancel: {
                 generator.cancelAllCGImageGeneration()
             }
             try Task.checkCancellation()
-            return out
+            return (out, actual)
         }
 
         /// Pulls the frames at `times` (each time once, in time order, in one request) and encodes each as it

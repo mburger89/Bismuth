@@ -12,7 +12,6 @@ import UniformTypeIdentifiers
 private final class StripHost: ChatHost {
     var log = ChatLog()
     var isGenerating = false
-    var thinking = false
     let ui = ChatUIState()
     var hides: [(id: String, hidden: Bool)] = []
     func setPictureHidden(_ blockID: String, hidden: Bool) {
@@ -203,11 +202,19 @@ private final class StripHost: ChatHost {
         window.typeKey(.leftArrow)
         window.tick()
         #expect(try window.element(identifier: "clip-title-\(key)").value == "demo.mp4 \u{00B7} 0:00", "stops at the first frame")
+        #expect(try window.element(identifier: "clip-previous").hint == "Previous")
+        #expect(try window.element(identifier: "clip-next").hint == "Next")
         try window.click(window.element(identifier: "clip-next"))
         window.tick()
         #expect(try window.element(identifier: "clip-title-\(key)").value == "demo.mp4 \u{00B7} 0:02")
         try window.click(window.element(identifier: "clip-sheet-close"))
         try await window.runUntil { !present(window, "clip-title-\(key)") }
+        // Escape closes it too.
+        try window.click(window.element(identifier: "clip-frame-\(key)-1"))
+        try await window.runUntil { present(window, "clip-title-\(key)") }
+        window.typeKey(.escape)
+        try await window.runUntil { !present(window, "clip-title-\(key)") }
+        #expect(f.host.ui.clipSheet == nil)
     }
 
     @Test func openingAChatWithManyFramesDecodesOnlyWhatIsInView() async throws {
@@ -218,7 +225,7 @@ private final class StripHost: ChatHost {
             _ = f.host.log.appendUser("m\(n)", images: [v])
         }
         let window = try window(f.host)
-        try await window.runUntil { f.host.ui.clips.bitmaps.count > 0 }
+        try await window.runUntil { !f.host.ui.clips.bitmaps.isEmpty }
         for _ in 0..<20 { window.tick(); try await Task.sleep(for: .milliseconds(10)) }
         let started = f.host.ui.clips.decodesStarted
         #expect(started > 0)
@@ -271,7 +278,7 @@ private final class StripHost: ChatHost {
         let strip = try window.element(identifier: "clip-strip-\(key)")
         let before = strip.frame.origin
         let firstBefore = try window.element(identifier: "clip-frame-\(key)-0").frame.origin.x.value
-        try window.scroll(strip, byDeltaX: 0, deltaY: 300)
+        try window.scroll(strip, byDeltaX: 0, deltaY: 200)
         for _ in 0..<10 { window.tick() }
         let after = try window.element(identifier: "clip-strip-\(key)").frame.origin
         print("STRIPWHEEL vertical: strip y \(before.y.value) -> \(after.y.value)")
@@ -318,7 +325,9 @@ private final class StripHost: ChatHost {
             }
         }
         func aStrip() throws -> TestElement {
-            try #require(try window.elements(where: { $0.identifier?.hasPrefix("clip-strip-") == true }).first)
+            // One that is in view: a realised strip beyond the edge can't be scrolled over.
+            try #require(try window.elements(where: { $0.identifier?.hasPrefix("clip-strip-") == true })
+                .first { $0.visibleFrame.size.height.value > 0 })
         }
         try await settle()
         // One big, fast scroll up, then a few small ones.
@@ -598,6 +607,49 @@ private final class StripHost: ChatHost {
     }
 
     // MARK: - A watch_video step
+
+    /// A clip step's frames are as many as the drawing's eight, all in view in its bubble.
+    @Test func eightFramesOfAStepFitWithoutScrolling() async throws {
+        let f = fixture()
+        defer { f.cleanup() }
+        let clip = try #require(try video(f, moments: 8).clip)
+        let id = f.host.log.appendToolCall(call(["path": .string("demo.mp4")]))
+        f.host.log.updateTool(id) { $0.status = .done; $0.clip = clip }
+        for open in [false, true] {
+            f.host.ui.overrides[id] = !open
+            let window = try window(f.host)
+            try await window.runUntil { present(window, "clip-frame-c-c1-7") }
+            let strip = try window.element(identifier: "clip-strip-c-c1").frame
+            let last = try window.element(identifier: "clip-frame-c-c1-7").frame
+            #expect(last.maxX.value <= strip.maxX.value + 0.5, "open: \(open)")
+            #expect(strip.size.width.value <= 504, "open: \(open)")
+        }
+    }
+
+    /// A video has 16 moments as a rule; a send may carry fewer. The bubble stays a bubble, and nothing empty follows the frames.
+    @Test(arguments: [16, 8, 4])
+    func manyFramesStayInTheBubble(sent: Int) async throws {
+        let f = fixture()
+        defer { f.cleanup() }
+        let clip = try #require(try video(f, moments: 16).clip)
+        let paths = clip.moments.map { f.store.url(chatID: f.chat, file: $0.files[0]).path }
+        f.host.ui.clips.resolver = { _ in (0..<sent).map { WireMoment(seconds: clip.moments[$0].seconds, paths: [paths[$0]]) } }
+        let id = f.host.log.appendToolCall(call(["path": .string("demo.mp4")]))
+        f.host.log.updateTool(id) { $0.status = .done; $0.clip = clip }
+        for open in [false, true] {
+            f.host.ui.overrides[id] = !open
+            let window = try window(f.host)
+            try await window.runUntil { f.host.ui.clips.strips[.call("c1")]?.sent == true && present(window, "clip-frame-c-c1-0") }
+            window.tick()
+            window.tick()
+            let strip = try window.element(identifier: "clip-strip-c-c1").frame
+            #expect(strip.size.width.value <= BlockStyle.bubbleWidth - 16, "open: \(open)")
+            if sent <= 8 {
+                let last = try window.element(identifier: "clip-frame-c-c1-\(sent - 1)").frame
+                #expect(abs(strip.maxX.value - last.maxX.value) < 1.5, "no empty end, open: \(open)")
+            }
+        }
+    }
 
     @Test func aWatchStepShowsItsFramesTitleAndHides() async throws {
         let r = try await WatchVideoTurnTests.rig { [["path": $0.appendingPathComponent("a.mp4").path, "start": 1, "end": 5]] }

@@ -34,8 +34,8 @@ import Testing
         }
     }
 
-    private func call(_ path: String) -> String {
-        let data = try! JSONSerialization.data(withJSONObject: ["name": "read_file", "arguments": ["path": path]])
+    private func call(_ path: String) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: ["name": "read_file", "arguments": ["path": path]])
         return "<tool_call>\n\(String(decoding: data, as: UTF8.self))\n</tool_call>"
     }
 
@@ -45,7 +45,7 @@ import Testing
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         for (name, data) in images { try data.write(to: folder.appendingPathComponent(name)) }
         let record = folder.appendingPathComponent("params.jsonl")
-        let replies = paths.map { [call(folder.appendingPathComponent($0).path)] } + [["Done."]]
+        let replies = try paths.map { [try call(folder.appendingPathComponent($0).path)] } + [["Done."]]
         var script: [String: Any] = ["replies": replies, "delayMs": 1, "canSeeImages": canSee, "recordParamsTo": record.path]
         if let minimumTokens { script["loadImageMinTokens"] = minimumTokens }
         let f = try AppFixture(script: script,

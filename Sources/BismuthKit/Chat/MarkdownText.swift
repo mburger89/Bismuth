@@ -47,7 +47,7 @@ public final class MarkdownCache {
 @MainActor
 let bismuthMarkdownTheme: MarkdownTheme = {
     var theme = MarkdownTheme()
-    theme.bodyFont = .system(size: 13)
+    theme.bodyFont = .system(size: 14)
     theme.headingFonts = [Font.system(size: 20).bold(), Font.system(size: 17).bold(), Font.system(size: 15).bold(),
                           Font.system(size: 14).bold(), Font.system(size: 13).bold(), Font.system(size: 13).bold()]
     theme.codeFont = .system(size: 12, design: .monospaced)
@@ -100,8 +100,24 @@ struct MarkdownTopBlock: Component, @MainActor Equatable {
     var content: some ElementGroup {
         MarkdownBlockView(block).codeHighlighter(bismuthCodeHighlighter)
             .markdownImageProvider(imageProvider)
-            .markdownTheme(Self.theme(blockID: blockID, blockNumber: block.id))
+            .markdownTheme(theme)
             .equatable()
+            .lineSpacing(lineSpacing)
+    }
+
+    /// A table's rows stay as they are: none of two lines is drawn. A fence inside a list or a quote takes the words'.
+    private var lineSpacing: Double {
+        switch block.kind {
+        case .codeBlock: TextSpacing.code
+        case .table: 0
+        default: TextSpacing.prose
+        }
+    }
+
+    private var theme: MarkdownTheme {
+        var theme = Self.theme(blockID: blockID, blockNumber: block.id)
+        if case .table = block.kind { theme.bodyFont = .system(size: 13) }
+        return theme
     }
 
     /// MetalUI numbers Copy buttons from 0 within each `MarkdownBlockView`, so the prefix carries the reply's block id

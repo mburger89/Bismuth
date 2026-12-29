@@ -276,8 +276,12 @@ public enum ImagePolicy {
         }
     }
 
-    /// What a text-only model gets for an image: the text read from it, or a note that there was none.
-    public static func textOnlyContent(name: String, recognized: String, budgetChars: Int) -> String {
+    static func unreadableLine(name: String) -> String { "[Text in image \"\(name)\" couldn't be read.]" }
+
+    /// What a text-only model gets for an image: the text read from it, or a note that there was none or that
+    /// it couldn't be read (`recognized` is nil).
+    public static func textOnlyContent(name: String, recognized: String?, budgetChars: Int) -> String {
+        guard let recognized else { return unreadableLine(name: name) }
         let read = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
         if read.isEmpty { return "[No text found in image \"\(name)\".]" }
         return "[Text read from image \"\(name)\":]\n" + String(read.prefix(budgetChars))
@@ -300,6 +304,8 @@ public enum ImagePolicy {
                 } else {
                     parts.append(textOnlyContent(name: a.name, recognized: read, budgetChars: budget))
                 }
+            } else if a.textUnreadable == true {
+                parts.append(unreadableLine(name: a.name))
             } else if a.recognizedText == nil {
                 // Recognition had not finished when the message was sent.
                 parts.append("[Text in image \"\(a.name)\" wasn't read in time.]")
@@ -318,7 +324,11 @@ public enum ImagePolicy {
                 if let read { parts.append("[Earlier image \"\(a.name)\", text read from it:]\n" + String(read.prefix(budget))) }
             } else {
                 parts.append(ClipPolicy.blindLine(name: a.name, clip: clip))
-                if a.recognizedText == nil { parts.append("[Text in image \"\(a.name)\" wasn't read in time.]") }
+                if a.textUnreadable == true {
+                    parts.append(unreadableLine(name: a.name))
+                } else if a.recognizedText == nil {
+                    parts.append("[Text in image \"\(a.name)\" wasn't read in time.]")
+                }
                 if let read { parts.append(textOnlyContent(name: a.name, recognized: read, budgetChars: budget)) }
             }
         }

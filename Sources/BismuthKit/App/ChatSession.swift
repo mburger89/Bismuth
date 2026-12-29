@@ -1,3 +1,4 @@
+import BismuthAgents
 import BismuthBrowse
 import BismuthCore
 import Foundation
@@ -12,9 +13,37 @@ public final class ChatSession: ChatHost {
     public internal(set) var log: ChatLog {
         didSet {
             refreshCardFacts()
+            refreshTitle()
+            if isGenerating { refreshActivity() }
             if log.journaling { onLogChange?() }
         }
     }
+    /// The chat's title and what it is at; see `ChatSession+Activity.swift`.
+    var title = ChatRecord.title(from: []) {
+        didSet { shownTitle = VisibleText.label(title) }
+    }
+    /// `title` as the title bar, the list, the terminal and a phone show it.
+    private(set) var shownTitle = ChatRecord.title(from: [])
+    var activity = ChatActivity()
+    /// How often the title was worked out (streaming must not do it).
+    @ObservationIgnored var titleComputations = 0
+    /// The block the title was made from.
+    @ObservationIgnored var titleSource: ChatBlock?
+    /// The agent this chat belongs to; nil for a local chat. Saved with the chat. Changed through `setAgent`.
+    public internal(set) var agent: ChatAgent?
+    /// The connection to the agent, made on first use (`openConversation`), and the web search choice it was made with.
+    @ObservationIgnored private(set) var conversation: (any AgentConversation)?
+    @ObservationIgnored private var conversationWebSearch = true
+    /// Something was sent over `conversation`; the one the running reply reads; a steer on its way, and its queued message.
+    @ObservationIgnored var conversationUsed = false
+    @ObservationIgnored var agentReplyConversation: (any AgentConversation)?
+    @ObservationIgnored var agentSteering: Task<Void, Never>?
+    @ObservationIgnored var agentSteerID: String?
+    /// Steered messages the program has taken and not yet started on: still in the queue, placed in the chat then.
+    @ObservationIgnored var agentHeldSteers: [String] = []
+    /// The turns the program has started for the running reply, and whether something sent has had none.
+    @ObservationIgnored var agentTurns = 0
+    @ObservationIgnored var agentUntaken = false
     /// Called after each change to the log while a terminal is attached (the log's journal is on); nil otherwise.
     @ObservationIgnored var onLogChange: (() -> Void)?
     /// The generate step the running reply is on (1 for the first); 0 when no reply runs. The terminal's chat list shows it.
@@ -32,6 +61,8 @@ public final class ChatSession: ChatHost {
     /// How the last run ended (nil before any run), and the tokens the last generate wrote.
     @ObservationIgnored var lastOutcome: ReplyOutcome?
     @ObservationIgnored var lastGeneratedTokens = 0
+    /// A reply has gone to the model and the helper has not yet heard that the turn is over.
+    @ObservationIgnored var turnOpen = false
     /// Servers a `find_tools` call has started listing and that haven't finished.
     @ObservationIgnored var findRefreshing: Set<UUID> = []
     @ObservationIgnored private var factsRevision = -1
@@ -41,11 +72,11 @@ public final class ChatSession: ChatHost {
     /// The newest read of each file (by resolved path) that returned the whole file. Any later read of it, whatever its range,
     /// is a repeat while the file is unchanged.
     @ObservationIgnored var wholeFileReads: [String: (blockID: String, stamp: RepeatRead.Stamp)] = [:]
-    public private(set) var isGenerating = false
+    public private(set) var isGenerating = false { didSet { refreshActivity() } }
     /// The messages waiting behind the running reply; sent as one message when it ends.
-    public private(set) var queue = MessageQueue()
+    public internal(set) var queue = MessageQueue()
     /// True from Stop until the reply has settled (a load or a cancel can take a moment).
-    public private(set) var isStopping = false
+    public private(set) var isStopping = false { didSet { refreshActivity() } }
     /// Who started the reply that is running (or ran last): the window, or a phone connection.
     public internal(set) var startedBy: SessionHolder = .window
     /// The model that produced the latest reply in this chat; saved as the record's model.
@@ -58,7 +89,7 @@ public final class ChatSession: ChatHost {
     @ObservationIgnored private var markedFirstToken = false
     public let ui = ChatUIState()
     /// The chat's task card and the snapshots that roll it back. Saved with the chat.
-    public internal(set) var cardState = TaskCardState()
+    public internal(set) var cardState = TaskCardState() { didSet { refreshActivity() } }
     /// The state from before the last `clearTask`, kept for the session.
     private var clearedState: TaskCardState?
     /// The state right after that clear; the undo stands only while the card is still exactly this.
@@ -84,7 +115,10 @@ public final class ChatSession: ChatHost {
     @ObservationIgnored var paramsDelay: Duration?
     /// Tool calls waiting for the user, by block id.
     @ObservationIgnored var approvals: [String: CheckedContinuation<ToolApproval, Never>] = [:] {
-        didSet { if approvals.isEmpty != oldValue.isEmpty { app?.approvalsChanged(id, waiting: !approvals.isEmpty) } }
+        didSet {
+            refreshActivity()
+            if approvals.isEmpty != oldValue.isEmpty { app?.approvalsChanged(id, waiting: !approvals.isEmpty) }
+        }
     }
     /// Why the current or last run was stopped; nil while it ran to its end. The first Stop wins.
     public enum StopOrigin: Sendable { case user, modelSwitch, shutdown }
@@ -98,7 +132,9 @@ public final class ChatSession: ChatHost {
     /// How the run that just ended is pushed; held until the queue has had its turn (no push when it starts the next reply).
     @ObservationIgnored private var pendingPush: ReplyOutcome?
     /// The notice block of the loop pause the reply is held in; nil while it runs. Changes only when a pause starts or ends.
-    public internal(set) var pausedNoticeID: String?
+    public internal(set) var pausedNoticeID: String? { didSet { refreshActivity() } }
+    /// Why it is paused: one page opened again and again. Set before `pausedNoticeID`.
+    @ObservationIgnored var pausedSamePage = false
     /// The wait of a paused reply; Continue, a steer and every stop resume it.
     @ObservationIgnored var loopPause: CheckedContinuation<LoopPauseChoice, Never>?
     /// An answer that came while the pause was between two waits; the next wait takes it.
@@ -135,6 +171,46 @@ public final class ChatSession: ChatHost {
         return holder.label
     }
 
+    /// What the running reply waits for while it has nothing to show; nil when something else says what goes on. Set only where
+    /// that changes, never per token.
+    private(set) var workingWait: WorkingState? {
+        didSet {
+            if workingWait?.wait != oldValue?.wait { onWorkingChange?(workingWait?.wait) }
+        }
+    }
+    /// Test hook: every change of what is waited for.
+    @ObservationIgnored var onWorkingChange: ((WorkingState.Wait?) -> Void)?
+    public var working: WorkingState? {
+        guard var state = workingWait else { return nil }
+        // A model picked a moment ago holds the engine while it loads: that is the load, not another chat.
+        if state.wait == .otherChat, let name = app?.pickLoadingName { state.wait = .loading(name) }
+        return state
+    }
+
+    /// Says what the reply waits for. The same wait again keeps its start, so its seconds go on.
+    func showWorking(_ wait: WorkingState.Wait) {
+        guard isGenerating, !stopRequested, workingWait?.wait != wait else { return }
+        workingWait = WorkingState(wait: wait, since: Date())
+    }
+
+    func hideWorking() {
+        if workingWait != nil { workingWait = nil }
+    }
+
+    /// Whether taking the engine means waiting for someone else. A read-ahead gives way at once and does not count.
+    private func engineHeld(_ app: AppModel) -> Bool {
+        let line = app.turnLine
+        return !line.waiting.isEmpty || (line.current != nil && line.current?.id != turnID && !line.backgroundHeld)
+    }
+
+    /// `wait`, unless `model` has to load first.
+    private func waitFor(_ model: ModelEntry, app: AppModel, then wait: WorkingState.Wait) -> WorkingState.Wait {
+        app.loadedModelID != model.id || app.isLoadingOrQueued ? .loading(model.shownName) : wait
+    }
+
+    /// Before the engine is taken back in the middle of a reply.
+    func showWaitForEngine(_ app: AppModel) { showWorking(engineHeld(app) ? .otherChat : .working) }
+
     /// Waits for the engine turn. False when Stop withdrew the run first.
     func takeEngineTurn(_ app: AppModel, atFront: Bool = false) async -> Bool {
         guard !stopRequested else { holdsTurn = false; return false }
@@ -149,7 +225,7 @@ public final class ChatSession: ChatHost {
         app.turnLine.release(turnID)
     }
     /// True while a compaction runs (its summary is being written); the status line reads "Compacting…".
-    public internal(set) var isCompacting = false
+    public internal(set) var isCompacting = false { didSet { refreshActivity() } }
     /// How far the running compaction is, 0 to 1, in steps of at least 0.01; nil when none runs.
     public internal(set) var compactionProgress: Double?
     /// How full the model's window was at the last generate, in whole percent; nil until one reports it and after a compaction.
@@ -157,6 +233,8 @@ public final class ChatSession: ChatHost {
     /// The prompt tokens the last chat generate reported (when above 0), for the task card's context line. Cleared with
     /// `contextPercent`.
     @ObservationIgnored var contextUsed: Int?
+    /// The tokens and window behind `contextPercent`, for the ring's details.
+    public internal(set) var contextFigure: ContextFigure?
     /// How full the window is against the compaction point (not the status meter's figure): what the marks measure.
     var contextMarkPercent: Int? {
         contextUsed.flatMap { PromptEstimate.usedPercent(promptTokens: $0, contextLength: app?.imageContextLength ?? 0) }
@@ -167,17 +245,55 @@ public final class ChatSession: ChatHost {
     public internal(set) var replySpeed: Int?
     /// The running reply's speed so far, over its generates.
     @ObservationIgnored var replyMeter = ReplyMeter()
-    /// The status line: the chosen model's name (the title bar's), the window's fill and the reply speed.
+    /// The chosen model's name (the title bar's), the window's fill and the reply speed.
     public var status: ChatStatus {
-        ChatStatus(modelName: app?.currentModel?.displayName, contextPercent: contextPercent, tokensPerSecond: replySpeed)
+        if let agent { return Self.agentStatusLine(agent) }
+        return ChatStatus(modelName: app?.currentModel?.displayName, contextPercent: contextPercent, tokensPerSecond: replySpeed)
     }
 
-    /// The status line's model item does what the title bar's button does on open.
-    public func openModelPicker() {
-        guard let app else { return }
-        app.pickerOpen = true
-        Task { await app.refreshModels() }
+    /// The ring of an agent chat: the account's limits, whichever chat was told of them.
+    private func limitRing(_ kind: AgentKind) -> RingValues? {
+        guard let app, app.agentsOn else { return nil }
+        let now = app.limitClock()
+        return LimitFigures.ringValues(kind, limits: app.agentLimits[kind] ?? [], reached: app.limitReached(of: id, now: now),
+                                       reported: kind == .claude ? app.agentLimitsReported[kind] ?? [:] : [:],
+                                       checked: kind == .claude ? app.agentLimitsChecked[kind] : nil,
+                                       day: app.listDay, now: now)
     }
+
+    /// The failure notice of a reached limit, in today's words for it. None in a local chat.
+    public var limitNotice: LimitNotice? {
+        guard agent != nil, let app, let reached = app.agentLimitsReached[id], let notice = reached.notice else { return nil }
+        // Read so that a new day, or a reset that has passed, writes it again.
+        _ = app.listDay
+        let line = LimitFigures.line(reached.limit, now: app.limitClock())
+        return LimitNotice(noticeID: notice, title: line.title, detail: reached.over ? nil : line.detail)
+    }
+
+    public func refreshTimes() { app?.refreshListTimes() }
+
+    /// The context ring of a local chat: how full the window is, the last reply's speed and what the loaded model takes
+    /// in memory. None without a percentage or a speed.
+    public var ring: RingValues? {
+        if let agent { return limitRing(agent.kind) }
+        guard contextPercent != nil || replySpeed != nil else { return nil }
+        var rows: [RingRow] = []
+        if let figure = contextFigure {
+            rows.append(RingRow(id: "context-tokens", label: "Context",
+                                value: "\(figure.used.formatted()) of \(figure.length.formatted()) tokens"))
+        }
+        if let replySpeed {
+            rows.append(RingRow(id: "status-speed", label: "Last reply", value: "\(replySpeed) tokens a second"))
+        }
+        if let app, let loaded = app.loadedModelID, let model = app.models.first(where: { $0.id == loaded }),
+           let estimate = app.loadedEstimate {
+            // An estimate, so it says "about".
+            rows.append(RingRow(id: "context-memory", label: "Memory",
+                                value: "\(model.shownName), about \(ModelSettingsView.gigabytes(estimate.totalBytes))"))
+        }
+        return RingValues(percent: contextPercent, level: ChatStatus.level(percent: contextPercent ?? 0), rows: rows)
+    }
+
     /// The finer value behind `compactionProgress`; not observed, so a token never re-renders anything.
     @ObservationIgnored var rawCompactionProgress = 0.0
     /// What the engine reported for the last finished generate, and how many messages that prompt held.
@@ -220,24 +336,30 @@ public final class ChatSession: ChatHost {
         ui.images.configure(store: app.attachmentStore, chatID: id)
         configureClips(app)
         configureAnswerImages(app)
+        watchComposer()
     }
 
     init(record: ChatRecord, app: AppModel) {
         id = record.id
         createdAt = record.createdAt
+        // Before the log: a change to it makes the card's facts, which an agent chat has none of.
+        agent = record.agent
         log = ChatLog(blocks: record.blocks.map(\.chatBlock))
         log.settleInterruptedTools()
         log.restoreSteered(Set(record.steeredUserIDs ?? []))
+        log.restoreTimes(record.times ?? [:], thinkingSeconds: record.thinkingSeconds ?? [:])
         lastReplyModelID = record.modelID
         permissionLevel = record.permissionLevel
         cardState = record.taskCard ?? TaskCardState()
         toolPicturesStartHidden = record.hidesToolPictures ?? false
         self.app = app
+        refreshTitle()
         refreshCardFacts()
         ui.snapshots.configure(store: app.snapshotStore, chatID: id)
         ui.images.configure(store: app.attachmentStore, chatID: id)
         configureClips(app)
         configureAnswerImages(app)
+        watchComposer()
     }
 
     /// Tells the transcript's video strips where the frames live and how to ask which of them the next send carries.
@@ -267,8 +389,66 @@ public final class ChatSession: ChatHost {
         }
     }
 
+    // MARK: - Agent
+
+    /// Nothing said yet and nothing on its way, so the chat can still change sides.
+    var isUnused: Bool {
+        !isGenerating && queue.isEmpty && !log.blocks.contains { if case .user = $0 { true } else { false } }
+    }
+
+    /// Changes whose chat this is, or its agent's model. The old conversation ends, with any reply it is writing.
+    func setAgent(_ next: ChatAgent?) {
+        guard next != agent else { return }
+        if isGenerating, agent != nil { stop(origin: .modelSwitch) }
+        // A send still waiting for a picture was meant for the side it was pressed on.
+        if next?.kind != agent?.kind { ui.composer.cancelSend() }
+        agent = next
+        app?.setReached(nil, of: id)
+        closeConversation()
+        ui.composer.imageNotice = ui.composer.attachments.isEmpty ? nil : imageNotice()
+        app?.persist(self)
+    }
+
+    /// Takes the unsent text and pictures of `old`, which is left with an empty composer. The pictures' files move to this
+    /// chat's folder.
+    func takeDraft(from old: ChatSession) {
+        let draft = old.ui.composer
+        draft.cancelSend()
+        old.ui.composer = ui.composer
+        ui.composer = draft
+        draft.host = self
+        watchComposer()
+        old.watchComposer()
+        draft.moveFiles(from: old.id)
+        draft.imageNotice = draft.attachments.isEmpty ? nil : imageNotice()
+    }
+
+    /// The chat's connection to its agent, made on first use. Nil for a local chat, with the switch off, and once the chat
+    /// or the app is going.
+    func openConversation() -> (any AgentConversation)? {
+        guard let agent, let app, app.agentsOn, !app.isShuttingDown, !discarding else { return nil }
+        if conversationWebSearch != app.agentWebSearch { closeConversation() }
+        if let conversation { return conversation }
+        conversationWebSearch = app.agentWebSearch
+        conversation = app.makeConversation(agent, agent.session != nil)
+        return conversation
+    }
+
+    /// Ends the conversation; the next use makes a new one. The task returns once its program is gone.
+    @discardableResult
+    func closeConversation() -> Task<Void, Never>? {
+        guard let old = conversation else { return nil }
+        conversation = nil
+        conversationUsed = false
+        return app?.closeAgent(old, of: id)
+    }
+
     // MARK: - ChatHost
 
+    public var day: Int { app?.listDay ?? 0 }
+
+    /// Whether the model thinks before answering: `/thinking` from a terminal or a phone. The window's switch is in the
+    /// model's settings.
     public var thinking: Bool {
         get { app?.currentSettings?.thinking ?? fallbackThinking }
         set {
@@ -306,6 +486,7 @@ public final class ChatSession: ChatHost {
     public func send(_ text: String, images: [ImageAttachment], by holder: SessionHolder) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isGenerating, !trimmed.isEmpty || !images.isEmpty else { return nil }
+        if let line = agentRefusal(for: images) { return line }
         if !imagesFit(images) { return Self.imagesTooBig(for: images) }
         startedBy = holder
         log.appendUser(trimmed, images: images)
@@ -316,7 +497,8 @@ public final class ChatSession: ChatHost {
 
     /// The check `send` makes: whether `images` fit the model's context.
     private func imagesFit(_ images: [ImageAttachment]) -> Bool {
-        guard !images.isEmpty, let app else { return true }
+        // What fits an agent is not for the local model's context to say.
+        guard !images.isEmpty, agent == nil, let app else { return true }
         let length = app.imageContextLength
         // Before a model is loaded the load result isn't known; the model's own files say whether it can see.
         return length <= 0 || ImagePolicy.fits(images: images, contextLength: length, canSee: app.currentModelCanSee ?? app.loadedCanSeeImages,
@@ -341,6 +523,7 @@ public final class ChatSession: ChatHost {
         guard !discarding else { return .refused(Self.nothingToSend) }
         if isGenerating {
             guard !empty else { return .refused(Self.nothingToSend) }
+            if let line = agentRefusal(for: images) { return .refused(line) }
             let id = queue.add(text: trimmed, images: images, holder: holder, id: nextQueueID())
             // A paused reply is waiting for the user: a message typed now steers it at once.
             if pausedNoticeID != nil { _ = steerQueued(id, by: holder) }
@@ -384,6 +567,8 @@ public final class ChatSession: ChatHost {
                 let waiting = approvals
                 approvals = [:]
                 for continuation in waiting.values { continuation.resume(returning: .steered) }
+            } else if agent != nil {
+                steerAgent(id)
             } else if streamingGenerate { requestSteerCut() }
             return .steering
         }
@@ -410,9 +595,12 @@ public final class ChatSession: ChatHost {
         Task { await engine.cancel(requestID: requestID) }
     }
 
+    /// Whether an agent's program has this queued message, or is being told it: it can't be taken back.
+    private func isOnItsWay(_ id: String) -> Bool { id == agentSteerID || agentHeldSteers.contains(id) }
+
     /// Removes a queued message and discards its image files. Does nothing when it is missing or taken.
     public func deleteQueued(_ id: String) {
-        guard let removed = queue.remove(id) else { return }
+        guard !isOnItsWay(id), let removed = queue.remove(id) else { return }
         discard(removed.images)
         queueChanged()
     }
@@ -420,6 +608,7 @@ public final class ChatSession: ChatHost {
     /// The window's take removes the message at once, its images moving to the caller. A connection's take marks it taken
     /// (hand-off) until `confirmTaken` or `releaseTaken`.
     public func takeQueued(_ id: String, by holder: SessionHolder, label: String) -> QueuedMessage? {
+        guard !isOnItsWay(id) else { return nil }
         let taken: QueuedMessage?
         if holder == .window {
             taken = queue.remove(id)
@@ -457,7 +646,7 @@ public final class ChatSession: ChatHost {
     }
 
     /// Tells the app the queue changed, so a session nobody holds can go once its queue is empty.
-    private func queueChanged() { app?.queueChanged(self) }
+    func queueChanged() { app?.queueChanged(self) }
 
     private func nextBatch() -> [QueuedMessage] {
         queue.nextBatch(maxImages: ComposerModel.imagesPerMessage, fits: { [self] in imagesFit($0) })
@@ -468,8 +657,10 @@ public final class ChatSession: ChatHost {
     private func start(_ batch: [QueuedMessage], adding extra: [QueuedMessage], startedBy holder: SessionHolder) -> String? {
         let (text, images) = MessageQueue.join(batch + extra)
         let tooMany = images.count > ComposerModel.imagesPerMessage
-        if tooMany || !imagesFit(images) {
+        let refusal = agentRefusal(for: images)
+        if refusal != nil || tooMany || !imagesFit(images) {
             queue.restoreToFront(batch)
+            if let refusal { return refusal }
             return tooMany ? ImageIntakeError.tooMany.userMessage : Self.imagesTooBig(for: images)
         }
         startedBy = holder
@@ -489,8 +680,12 @@ public final class ChatSession: ChatHost {
     private func drainQueue(afterSwitch: Bool = false) {
         queue.returnSteersToFront()
         var started = false
+        // An agent's reply ends at a change of its model, which leaves nothing to load: its queue goes on.
         let stopAllows = afterSwitch || lastStopOrigin == nil || lastStopOrigin == .user
-        if !queue.isEmpty, !isGenerating, stopAllows, !discarding, app?.isShuttingDown != true {
+            || (agent != nil && lastStopOrigin == .modelSwitch)
+        // With the switch off nothing would be sent, so it waits.
+        let isOff = agent != nil && app?.agentsOn != true
+        if !queue.isEmpty, !isGenerating, stopAllows, !isOff, !discarding, app?.isShuttingDown != true {
             let batch = nextBatch()
             if let first = batch.first { started = start(batch, adding: [], startedBy: first.holder) == nil }
         }
@@ -499,7 +694,7 @@ public final class ChatSession: ChatHost {
         if !started { queueChanged() }
     }
 
-    public func imageNotice() -> String? { app?.imageNotice() }
+    public func imageNotice() -> String? { agent == nil ? app?.imageNotice() : nil }
 
     static let imagesTooBig = "These images don't fit in this model's context. Remove some, or use a model with a longer context."
     static let imagesOrVideosTooBig = "These images or videos don't fit in this model's context. Remove some, or use a model with a longer context."
@@ -516,12 +711,14 @@ public final class ChatSession: ChatHost {
         if !stopRequested { lastStopOrigin = origin }
         stopRequested = true
         isStopping = true
+        hideWorking()
         queuedCompaction = nil
         let waiting = approvals
         approvals = [:]
         for continuation in waiting.values { continuation.resume(returning: .stopped) }
         resumeLoopPause(.stopped)
         toolTask?.cancel()
+        if let conversation = agentReplyConversation { Task { await conversation.stop() } }
         // A chat still waiting for its turn leaves the line; one holding the engine keeps it until its generate ends.
         if !holdsTurn { app?.turnLine.withdraw(turnID) }
         if let requestID, let engine = app?.engine {
@@ -544,13 +741,24 @@ public final class ChatSession: ChatHost {
     public func rerunLast(by holder: SessionHolder) {
         guard !isGenerating, let last = lastUserBlockID else { return }
         startedBy = holder
-        let removed = blocks(after: last)
-        log.truncate(after: last)
+        cut(after: last)
+        app?.persist(self)
+        startReply()
+    }
+
+    /// Takes what came after `blockID` out of the chat for a retry or an edit, with its files and card steps. A chat that
+    /// can't be answered keeps it all, as nothing would take its place. An agent chat's session holds what is taken out, so
+    /// it is forgotten either way.
+    private func cut(after blockID: String) {
+        if agent != nil {
+            forgetAgentSession()
+            guard agentCanAnswer else { return }
+        }
+        let removed = blocks(after: blockID)
+        log.truncate(after: blockID)
         releaseFiles(of: removed)
         promptBaseline = nil
         rollBackCard()
-        app?.persist(self)
-        startReply()
     }
 
     /// The blocks after `blockID`: what a retry or an edit takes out of the chat.
@@ -581,11 +789,7 @@ public final class ChatSession: ChatHost {
         guard !isGenerating, !trimmed.isEmpty else { return }
         startedBy = holder
         log.replaceUserText(userBlockID, with: trimmed)
-        let removed = blocks(after: userBlockID)
-        log.truncate(after: userBlockID)
-        releaseFiles(of: removed)
-        promptBaseline = nil
-        rollBackCard()
+        cut(after: userBlockID)
         app?.persist(self)
         startReply()
     }
@@ -595,7 +799,8 @@ public final class ChatSession: ChatHost {
     private func refreshCardFacts() {
         guard log.toolRevision != factsRevision else { return }
         factsRevision = log.toolRevision
-        chatFacts = TaskFacts.facts(from: log.blocks, covering: nil)
+        // An agent's tool rows are not the task card's to record.
+        chatFacts = agent == nil ? TaskFacts.facts(from: log.blocks, covering: nil) : []
         let rows = CardFactRows.rows(facts: chatFacts)
         if rows != cardFacts { cardFacts = rows }
     }
@@ -623,13 +828,15 @@ public final class ChatSession: ChatHost {
         card.decisions = card.decisions.map { owned($0, before.decisions.contains($0) ? $0 : nil) ?? $0 }
         card.updatedAt = Date()
         card.updatedBy = .user
-        cardState.record(card, after: log.blocks.last?.id)
+        cardState.record(card, after: log.blocks.last { !Self.isSaveNotice($0) }?.id)
         app?.persist(self)
     }
 
     public func clearTask() {
+        // Nothing half typed for the old task may turn up in the next one.
+        ui.clearCardDrafts()
         guard !cardState.current.isEmpty else { return }
-        clearedState = cardState.clear(after: log.blocks.last?.id)
+        clearedState = cardState.clear(after: log.blocks.last { !Self.isSaveNotice($0) }?.id)
         stateAfterClear = cardState
         app?.persist(self)
     }
@@ -682,23 +889,47 @@ public final class ChatSession: ChatHost {
         await replyTask?.value
     }
 
+    /// Something typed or attached that was not sent or kept: it is nowhere but here.
+    var holdsUnsentInput: Bool {
+        ui.composer.hasContent || ui.editingID != nil || !ui.cardDraftKeys.isEmpty
+            // A task card is saved with the chat's messages; before the first one it is only here.
+            || (!cardState.current.isEmpty && !log.blocks.contains { if case .user = $0 { true } else { false } })
+    }
+
+    /// A chat that nobody has open goes once its box is empty, also when that happens by itself (a picture that could
+    /// not be read).
+    private func watchComposer() {
+        ui.composer.filesChanged = { [weak self] in
+            guard let self else { return }
+            app?.queueChanged(self)
+        }
+    }
+
+    static func isSaveNotice(_ block: ChatBlock) -> Bool {
+        if case .notice(_, .error, let text) = block { text.hasPrefix(saveFailedNoticePrefix) } else { false }
+    }
+
     func saveSucceeded() {
+        if saveNoticeShown { log.removeErrorNotices(startingWith: saveFailedNoticePrefix) }
         saveFailure = nil
         saveNoticeShown = false
         saveNoticePending = false
     }
 
-    /// A save failed: the chat stays open, and the chat says so (once per streak of failures; held until a running reply ends).
-    func saveFailed(reason: String) {
+    /// A save failed: the chat stays open, and the chat says so, once per streak of failures. The notice is held while a
+    /// reply runs or a newer save waits, so that a save that then works leaves none.
+    func saveFailed(reason: String, newerWaits: Bool = false) {
         saveFailure = reason
-        guard !saveNoticeShown else { return }
+        guard !saveNoticeShown || saveNoticePending else { return }
         saveNoticeShown = true
-        if isGenerating { saveNoticePending = true } else { appendSaveNotice() }
+        saveNoticePending = isGenerating || newerWaits
+        if !saveNoticePending { appendSaveNotice() }
     }
 
     private func appendSaveNotice() {
         guard let reason = saveFailure else { return }
-        log.appendNotice(.error, "Couldn't save this chat: \(reason). It's still open \u{2014} try again or check disk space.")
+        let why = reason.hasSuffix(".") ? String(reason.dropLast()) : reason
+        log.appendNotice(.error, "\(saveFailedNoticePrefix)\(why). It's still open \u{2014} try again or check disk space.")
     }
 
     func noteTemplateFallback() {
@@ -811,7 +1042,7 @@ public final class ChatSession: ChatHost {
                               sampling: s.sampling, thinking: s.thinking,
                               tools: tools.isEmpty ? nil : tools, toolGrammar: tools.isEmpty ? nil : true,
                               taskCard: liveCardText(contextLength: contextLength),
-                              grammarToolNames: lookupGrammarNames(tools), preserveThinking: preserve ? true : nil)
+                              grammarToolNames: lookupGrammarNames(tools), preserveThinking: preserve ? true : nil, chatID: id)
     }
 
     /// The live card as the next step sends it.
@@ -1023,7 +1254,15 @@ public final class ChatSession: ChatHost {
         app?.persist(self)
     }
 
-    private func startReply() { startRun { await $0.runReply() } }
+    private func startReply() {
+        startRun { await $0.runReply() }
+        // Said at once: the first frame after Send has it, before the reply's task has run.
+        if agent != nil {
+            if app?.agentsOn == true { showWorking(.reading) }
+        } else if let app, let model = resolvedModel(app), app.unavailableReason(model) == nil {
+            showWorking(engineHeld(app) ? .otherChat : waitFor(model, app: app, then: .reading))
+        }
+    }
 
     /// Starts a run (a reply, or a compaction on its own): the chat is generating until `body` returns.
     func startRun(pushes: Bool = true, _ body: @escaping @MainActor (ChatSession) async -> Void) {
@@ -1045,8 +1284,12 @@ public final class ChatSession: ChatHost {
             guard let self else { return }
             await body(self)
             drainQueue()
-            // The run is over and nothing queued started: the user is thinking now.
-            if !isGenerating, let app { app.considerReadAhead(self) }
+            // The run is over and nothing queued started: the user is thinking now. With a read of the next prompt, the
+            // turn is over once that ends.
+            if !isGenerating, let app, !app.considerReadAhead(self), turnOpen {
+                turnOpen = false
+                await app.endTurn(chatID: id)
+            }
         }
     }
 
@@ -1055,11 +1298,19 @@ public final class ChatSession: ChatHost {
         lastStopOrigin == .modelSwitch ? AppModel.modelChangedNotice : "Stopped."
     }
 
+    /// The frame marker for a reply's first words.
+    func markFirstToken() {
+        guard !markedFirstToken else { return }
+        markedFirstToken = true
+        FrameMarkers.shared.mark(FrameMarker.replyStart)
+    }
+
     func finishReply() {
         if markedFirstToken { FrameMarkers.shared.mark(FrameMarker.replyEnd) }
         markedFirstToken = false
         isGenerating = false
         isStopping = false
+        hideWorking()
         runModel = nil
         currentOffer = nil
         toolSteps = 0
@@ -1078,15 +1329,12 @@ public final class ChatSession: ChatHost {
         if case .notice(_, .error, _)? = log.blocks.last { endedWithError = true }
         let outcome = ReplyOutcome.map(stopOrigin: lastStopOrigin, hitLimit: endedOnLimit, endedWithError: endedWithError)
         lastOutcome = outcome
-        if saveNoticePending {
-            saveNoticePending = false
-            appendSaveNotice()
-        }
         if let app {
-            app.replyEnded(id)
             // The push waits for the queue: no "finished" push when the queue starts the next reply.
             pendingPush = pushesOnEnd ? outcome : nil
+            // Saved first: the chat stays live until that is done.
             app.persist(self)
+            app.replyEnded(id)
         }
     }
 
@@ -1106,6 +1354,10 @@ public final class ChatSession: ChatHost {
     private func runReply() async {
         defer { finishReply() }
         guard let app else { return }
+        // An agent chat never reaches a local model: every way of asking for a reply ends here.
+        if let agent { return await runAgentReply(agent) }
+        // Another chat may have taken the engine since Send.
+        if engineHeld(app) { showWorking(.otherChat) }
         _ = await takeEngineTurn(app)
         // Web text already in the history keeps the chat tainted across messages (ruling R19).
         var turn = ToolTurn()
@@ -1140,6 +1392,8 @@ public final class ChatSession: ChatHost {
             log.failReply(reason)
             return false
         }
+        let stepWait: WorkingState.Wait = turn.steps == 1 ? .reading : .working
+        showWorking(waitFor(chosen, app: app, then: stepWait))
         if let failure = await app.ensureLoaded(chosen, notify: self) {
             log.failReply(failure)
             return false
@@ -1150,6 +1404,7 @@ public final class ChatSession: ChatHost {
             log.appendNotice(.info, stoppedNotice)
             return false
         }
+        showWorking(stepWait)
         // The first step of a run decides how the MCP tools are offered; the run keeps that choice and those specs, less
         // any tool switched off since.
         if currentOffer == nil {
@@ -1197,6 +1452,8 @@ public final class ChatSession: ChatHost {
             toolSteps = turn.steps
             return true
         }
+        // A compaction may have hidden it.
+        showWorking(stepWait)
         let blocksSent = log.blocks.count
         let compactionSent = newestCompactionID
         log.beginReply(modelName: model.displayName, parser: parser,
@@ -1210,6 +1467,7 @@ public final class ChatSession: ChatHost {
         repeatCutRequested = false
         streamingGenerate = true
         beforeGenerate?()
+        turnOpen = true
         do {
             var sawEvent = false
             for try await batch in await app.engine.generateBatches(params) {
@@ -1223,8 +1481,12 @@ public final class ChatSession: ChatHost {
                     if queue.hasSteering { requestSteerCut() }
                     switch event {
                     case .text(let piece):
-                        if !markedFirstToken { markedFirstToken = true; FrameMarkers.shared.mark(FrameMarker.replyStart) }
+                        markFirstToken()
                         log.applyPiece(piece)
+                        // A call being written shows nothing until it is whole, which for a large file takes a while. Otherwise the
+                        // row is gone with the first thing to see: a new block of text, thinking or a tool call.
+                        if log.isWritingCall { showWorking(.working) }
+                        else if workingWait != nil, log.blocks.count > blocksSent { hideWorking() }
                         if log.repeatCut { requestRepeatCut() }
                     case .finished(let finished): result = finished
                     }
@@ -1263,6 +1525,7 @@ public final class ChatSession: ChatHost {
         }
         requestID = nil
         streamingGenerate = false
+        hideWorking()
         let cut = steerCutRequested
         let repeatCut = repeatCutRequested || log.repeatCut
         steerCutRequested = false

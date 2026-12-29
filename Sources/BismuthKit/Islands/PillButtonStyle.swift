@@ -13,6 +13,7 @@ struct PillButtonStyle: ButtonStyle {
         let h = Pixels(Float(style.buttonPaddingHorizontal)), v = Pixels(Float(style.buttonPaddingVertical))
         configuration.label
             .padding(Edges(top: v, right: h, bottom: v, left: h))
+            .contentShape(.focusEffect, shape)
             .background(alignment: .center) { shape.fill(Color.controlFill.opacity(alpha)) }
             .overlay { shape.stroke(Color.glassRim) }
     }

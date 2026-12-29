@@ -22,7 +22,12 @@ import UniformTypeIdentifiers
         if let path = ProcessInfo.processInfo.environment["BISMUTH_TEST_PROJECTOR"], !path.isEmpty {
             return URL(fileURLWithPath: path)
         }
-        let folder = qwenModel.deletingLastPathComponent()
+        return projector(beside: qwenModel)
+    }
+
+    /// The first `mmproj*.gguf` in the model's folder.
+    static func projector(beside model: URL) -> URL? {
+        let folder = model.deletingLastPathComponent()
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
         return names.sorted().first { $0.hasPrefix("mmproj") && $0.hasSuffix(".gguf") }
             .map { folder.appendingPathComponent($0) }

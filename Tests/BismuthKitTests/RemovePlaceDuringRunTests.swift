@@ -6,8 +6,8 @@ import Testing
 /// Removing the place of the model a run uses must not end the run (the spec: a running reply is not stopped).
 @MainActor
 @Suite struct RemovePlaceDuringRunTests {
-    private func callText(_ name: String) -> String {
-        let data = try! JSONSerialization.data(withJSONObject: ["name": name, "arguments": [String: Any]()])
+    private func callText(_ name: String) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: ["name": name, "arguments": [String: Any]()])
         return "<tool_call>\n\(String(decoding: data, as: UTF8.self))\n</tool_call>"
     }
 

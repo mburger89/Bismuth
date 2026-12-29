@@ -158,7 +158,7 @@ private func storedFiles(_ f: AppFixture, _ session: ChatSession) -> [String] {
     }
 
     @Test func phoneOverTCPAcceptsATenMegabyteUploadLine() async throws {
-        try await withPhoneServer { f, server, path, pairing, _ in
+        try await withPhoneServer { f, server, _, pairing, _ in
             let listener = TCPListener(addresses: ["127.0.0.1"], port: 0, allowLoopbackForTests: true)
             try server.attachListener(listener)
             let port = listener.boundPort

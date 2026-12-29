@@ -135,6 +135,7 @@ struct MCPServerDraft: Equatable {
         enabled = entry.enabled
         name = entry.name
         foundID = entry.id
+        if case .http = server.transport { kind = .web }
         outsideContent = entry.outsideContent
         network = entry.sandbox.network
         readable = entry.sandbox.readable
@@ -188,6 +189,16 @@ struct MCPServerEditor: Component {
     static let httpWarning = "Use an https:// address; macOS blocks plain http to other hosts."
     static let sandboxOffEverywhere = "The sandbox is off for everything (Settings \u{2192} Permissions)."
     static let unsandboxedQuestion = "This server will run with your full access. Run it without the sandbox?"
+    static let outsideHelp = "Results from this server are treated like web pages: they can carry instructions the model "
+        + "should not obey."
+    /// A name, or a short sentence from outside the app, with anything that could hide, reorder or break a line
+    /// spelled out.
+    /// For showing only: rules, settings and identifiers keep the server's own text.
+    static func shown(_ text: String) -> String { VisibleText.spelledLine(text, doublingBackslashes: true) }
+
+    /// The fixed-width family for commands, arguments and addresses.
+    static let mono = "Menlo"
+    static let noToolsHelp = "They appear once the server has started."
 
     let app: AppModel
     @State private var draft: MCPServerDraft
@@ -197,7 +208,11 @@ struct MCPServerEditor: Component {
     /// Set while "Make a copy" runs, and after it when a note must be read before the sheet closes.
     @State private var copying = false
     @State private var copyNote: String?
+    /// A found server's sheet has one field, the timeout, which a sheet gives the focus as it opens.
+    @FocusState private var timeoutFocused: Bool
+    @State private var timeoutSeated = false
     @Environment(\.dismiss) var dismiss
+    @Environment(\.windowSize) var windowSize
 
     init(app: AppModel, draft: MCPServerDraft) {
         self.app = app
@@ -234,38 +249,55 @@ struct MCPServerEditor: Component {
                     if draft.foundID != nil {
                         foundHeader
                     } else {
-                    Text(verbatim: draft.isNew ? "Add MCP server" : "Edit MCP server").font(size: 15)
-                    Picker("Kind", selection: kind) {
-                        Text(verbatim: "Local program").tag(MCPServerDraft.Kind.local)
-                        Text(verbatim: "Web address").tag(MCPServerDraft.Kind.web)
+                        Text(verbatim: draft.isNew ? "Add MCP server" : "Edit MCP server").font(size: 15)
+                        SettingsCard {
+                            SettingsRow(title: "Kind") {
+                                Picker("Kind", selection: kind) {
+                                    Text(verbatim: "Local program").tag(MCPServerDraft.Kind.local)
+                                    Text(verbatim: "Web address").tag(MCPServerDraft.Kind.web)
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .accessibilityIdentifier("settings.mcp.editor.kind")
+                            }
+                        }
+                        labeled("Name") {
+                            FilledField { focus in
+                                TextField("Name", text: field(\.name)).focused(focus)
+                                    .accessibilityIdentifier("settings.mcp.editor.name")
+                            }
+                        }
+                        if draft.kind == .local { localFields } else { webFields }
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .accessibilityIdentifier("settings.mcp.editor.kind")
-                    labeled("Name") {
-                        TextField("Name", text: field(\.name)).accessibilityIdentifier("settings.mcp.editor.name")
+                    SettingsCard {
+                        SettingsRow(title: "Brings in other people\u{2019}s text", status: Self.outsideHelp,
+                                    isOn: field(\.outsideContent), id: "settings.mcp.editor.outside")
                     }
-                    if draft.kind == .local { localFields } else { webFields }
-                    }
-                    Toggle(isOn: field(\.outsideContent)) { Text("Brings in other people\u{2019}s text").font(size: 13) }
-                        .accessibilityIdentifier("settings.mcp.editor.outside")
-                    Text(verbatim: "Results from this server are treated like web pages: they can carry instructions the model should not obey.")
-                        .font(size: 11).foregroundColor(.mutedInk)
-                    sandboxBlock(unsandboxed: unsandboxed)
+                    // The sandbox is for programs on this Mac; a web server keeps the values, unused.
+                    if draft.kind == .local { sandboxBlock(unsandboxed: unsandboxed) }
                     labeled("Timeout (seconds)") {
-                        TextField("120", text: field(\.timeout)).accessibilityIdentifier("settings.mcp.editor.timeout")
+                        FilledField { focus in
+                            TextField("120", text: field(\.timeout)).focused(focus).focused($timeoutFocused)
+                                .onChange(of: timeoutFocused) { _, focused in
+                                    if focused, draft.foundID != nil, !timeoutSeated { timeoutFocused = false }
+                                    if focused { timeoutSeated = true }
+                                }
+                                .accessibilityIdentifier("settings.mcp.editor.timeout")
+                        }
                     }
                     if draft.foundID == nil {
                         labeled("Description") {
-                            TextField("What this server is for", text: field(\.note)).accessibilityIdentifier("settings.mcp.editor.note")
+                            FilledField { focus in
+                                TextField("What this server is for", text: field(\.note)).focused(focus)
+                                    .accessibilityIdentifier("settings.mcp.editor.note")
+                            }
                         }
                     }
-                    ruleRow("Permission for the whole server", selection: field(\.serverRule), id: "settings.mcp.editor.rule")
                     toolsBlock(tools)
-                    Text(verbatim: "Server output").font(size: 14)
+                    heading("Server output")
                     outputBlock(app.mcp.stderrTail(draft.id))
                 }
-                .padding(Pixels(16))
+                .padding(Pixels(20))
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -280,71 +312,76 @@ struct MCPServerEditor: Component {
                 }
             }
             .fileDialogConfirmationLabel("Add folder")
-            HStack(spacing: Pixels(8)) {
+            .accessibilityIdentifier("settings.mcp.editor.scroll")
+            VStack(alignment: .leading, spacing: Pixels(6)) {
                 if let failure {
-                    Text(verbatim: failure).font(size: 12).foregroundColor(.errorInk).lineLimit(2)
+                    Text(verbatim: Self.shown(failure)).font(size: 12).foregroundColor(.errorInk)
                         .accessibilityIdentifier("settings.mcp.editor.error")
                 }
                 if let copyNote {
-                    Text(verbatim: copyNote).font(size: 12).foregroundColor(.mutedInk).lineLimit(3)
+                    Text(verbatim: Self.shown(copyNote)).font(size: 12).foregroundColor(.mutedInk)
                         .accessibilityIdentifier("settings.mcp.found.copyNote")
                 }
-                if let foundID = draft.foundID {
-                    Button("Make a copy") {
-                        guard !copying else { return }
-                        copying = true
-                        let draft = draft
-                        Task {
-                            Self.saveFound(draft, into: app)
-                            do {
-                                let result = try await app.makeOwnCopyReport(ofFound: foundID)
-                                if let note = result.note {
-                                    copyNote = note   // the user reads it, then closes the sheet
-                                } else {
-                                    dismiss()
+                HStack(spacing: Pixels(8)) {
+                    if let foundID = draft.foundID {
+                        IconButton(.copy, help: "Make your own copy of this server", id: "settings.mcp.found.copy",
+                                   isDisabled: copying) {
+                            guard !copying else { return }
+                            copying = true
+                            let draft = draft
+                            Task {
+                                Self.saveFound(draft, into: app)
+                                do {
+                                    let result = try await app.makeOwnCopyReport(ofFound: foundID)
+                                    if let note = result.note {
+                                        copyNote = note   // the user reads it, then closes the sheet
+                                    } else {
+                                        dismiss()
+                                    }
+                                } catch {
+                                    failure = error.localizedDescription
+                                    copying = false
                                 }
-                            } catch {
-                                failure = error.localizedDescription
-                                copying = false
                             }
                         }
                     }
-                    .disabled(copying)
-                    .accessibilityIdentifier("settings.mcp.found.copy")
-                }
-                Spacer()
-                if copyNote != nil {
-                    // The copy exists and the found entry is hidden: Save and Cancel would act on the wrong server.
-                    Button("Done") { dismiss() }
-                        .keyboardShortcut(.defaultAction)
-                        .keyboardShortcut(.cancelAction)
-                        .accessibilityIdentifier("settings.mcp.editor.done")
-                } else {
-                    Button("Cancel") { dismiss() }
-                        .keyboardShortcut(.cancelAction)
-                        .accessibilityIdentifier("settings.mcp.editor.cancel")
-                    Button("Save") {
-                        let draft = draft
-                        if draft.foundID != nil {
-                            Self.saveFound(draft, into: app)
-                            dismiss()
-                            return
-                        }
-                        Task {
-                            if let message = await Self.save(draft, into: app) { failure = message } else { dismiss() }
+                    Spacer()
+                    if copyNote != nil {
+                        // The copy exists and the found entry is hidden: Save and Cancel would act on the wrong server.
+                        Button("Done") { dismiss() }
+                            .keyboardShortcut(.defaultAction)
+                            .keyboardShortcut(.cancelAction)
+                            .accessibilityIdentifier("settings.mcp.editor.done")
+                    } else {
+                        Button("Cancel") { dismiss() }
+                            .keyboardShortcut(.cancelAction)
+                            .accessibilityIdentifier("settings.mcp.editor.cancel")
+                        AccentButton(title: "Save", id: "settings.mcp.editor.save", isDisabled: !draft.isComplete) {
+                            let draft = draft
+                            if draft.foundID != nil {
+                                Self.saveFound(draft, into: app)
+                                dismiss()
+                                return
+                            }
+                            Task {
+                                if let message = await Self.save(draft, into: app) { failure = message } else { dismiss() }
+                            }
                         }
                     }
-                    .disabled(!draft.isComplete)
-                    .accessibilityIdentifier("settings.mcp.editor.save")
                 }
             }
-            .padding(inset(16, 10))
+            .padding(inset(20, 12))
         }
-        .frame(width: Pixels(600), height: Pixels(640))
+        .frame(width: Self.fitted(600, in: windowSize.width), height: Self.fitted(640, in: windowSize.height))
         .alert(Self.unsandboxedQuestion, isPresented: confirming) {
             Button("Run without the sandbox") { draft.unsandboxed = true }
             Button("Cancel", role: .cancel) {}
         }
+    }
+
+    /// A sheet's side: its own, or less in a window too small for it, so Save and Cancel stay in reach.
+    static func fitted(_ side: Float, in window: Pixels) -> Pixels {
+        Pixels(window.value > 0 ? min(side, window.value - 16) : side)
     }
 
     // MARK: - Pieces
@@ -352,22 +389,28 @@ struct MCPServerEditor: Component {
     /// The top of a found server's details: its name, where it is set up, and its problem if it has one.
     @ElementBuilder
     private var foundHeader: some ElementGroup {
-        Text(verbatim: draft.name).font(size: 15).accessibilityIdentifier("settings.mcp.found.name")
-        Text(verbatim: draft.foundSourceLine).font(size: 12).foregroundColor(.mutedInk)
+        Text(verbatim: Self.shown(draft.name)).font(size: 15).accessibilityIdentifier("settings.mcp.found.name")
+        Text(verbatim: Self.shown(draft.foundSourceLine)).font(size: 12).foregroundColor(.mutedInk)
             .accessibilityIdentifier("settings.mcp.found.source")
         if let also = draft.foundAlsoLine {
-            Text(verbatim: also).font(size: 12).foregroundColor(.mutedInk)
+            Text(verbatim: Self.shown(also)).font(size: 12).foregroundColor(.mutedInk)
                 .accessibilityIdentifier("settings.mcp.found.also")
         }
         if let problem = draft.foundProblem {
-            Text(verbatim: problem).font(size: 12).foregroundColor(.errorInk)
+            Text(verbatim: Self.shown(problem)).font(size: 12).foregroundColor(.errorInk)
                 .accessibilityIdentifier("settings.mcp.found.problem")
         }
     }
 
     @ElementBuilder
+    private func heading(_ title: String) -> some ElementGroup {
+        Text(verbatim: title).font(size: 12).foregroundColor(.mutedInk)
+            .padding(Edges(top: Pixels(6), right: Pixels(0), bottom: Pixels(0), left: Pixels(0)))
+    }
+
+    @ElementBuilder
     private func labeled<C: ElementGroup>(_ title: String, @ElementBuilder _ body: () -> C) -> some ElementGroup {
-        VStack(alignment: .leading, spacing: Pixels(3)) {
+        VStack(alignment: .leading, spacing: Pixels(6)) {
             Text(verbatim: title).font(size: 12).foregroundColor(.mutedInk)
             body()
         }
@@ -376,66 +419,89 @@ struct MCPServerEditor: Component {
     @ElementBuilder
     private var localFields: some ElementGroup {
         labeled("Command") {
-            TextField("npx", text: field(\.command)).accessibilityIdentifier("settings.mcp.editor.command")
+            FilledField { focus in
+                TextField("npx", text: field(\.command)).font(family: Self.mono, size: 12).focused(focus)
+                    .accessibilityIdentifier("settings.mcp.editor.command")
+            }
         }
         labeled("Arguments, one per line") {
-            TextEditor("", text: field(\.arguments)).frame(height: Pixels(64))
-                .accessibilityIdentifier("settings.mcp.editor.arguments")
+            FilledField(height: 64) { focus in
+                TextEditor("", text: field(\.arguments)).textEditorStyle(.plain).font(family: Self.mono, size: 12)
+                    .lineSpacing(TextSpacing.code)
+                    .focused(focus)
+                    .accessibilityIdentifier("settings.mcp.editor.arguments")
+            }
         }
-        rowsBlock("Environment", rows: \.environment, prefix: "env")
+        rowsBlock("Environment", rows: \.environment, prefix: "env", adds: "Add an environment variable")
         labeled("Working folder") {
-            TextField("Optional", text: field(\.workingDirectory)).accessibilityIdentifier("settings.mcp.editor.workdir")
+            FilledField { focus in
+                TextField("Optional", text: field(\.workingDirectory)).focused(focus)
+                    .accessibilityIdentifier("settings.mcp.editor.workdir")
+            }
         }
     }
 
     @ElementBuilder
     private var webFields: some ElementGroup {
         labeled("Address") {
-            TextField("https://example.com/mcp", text: field(\.url)).accessibilityIdentifier("settings.mcp.editor.url")
+            FilledField { focus in
+                TextField("https://example.com/mcp", text: field(\.url)).font(family: Self.mono, size: 12).focused(focus)
+                    .accessibilityIdentifier("settings.mcp.editor.url")
+            }
         }
         if Self.warnsAboutHTTP(draft.url) {
             Text(verbatim: Self.httpWarning).font(size: 12).foregroundColor(.warnInk)
                 .accessibilityIdentifier("settings.mcp.editor.httpWarning")
         }
-        rowsBlock("Headers", rows: \.headers, prefix: "header")
+        rowsBlock("Headers", rows: \.headers, prefix: "header", adds: "Add a header")
     }
 
     @ElementBuilder
     private func rowsBlock(_ title: String, rows keyPath: WritableKeyPath<MCPServerDraft, [MCPDraftRow]>,
-                           prefix: String) -> some ElementGroup {
+                           prefix: String, adds: String) -> some ElementGroup {
         let rows = draft[keyPath: keyPath]
-        VStack(alignment: .leading, spacing: Pixels(4)) {
-            HStack(spacing: Pixels(8)) {
-                Text(verbatim: title).font(size: 12).foregroundColor(.mutedInk)
-                Spacer()
-                Button("Add\u{2026}") { draft[keyPath: keyPath].append(MCPDraftRow()) }
-                    .accessibilityIdentifier("settings.mcp.editor.\(prefix).add")
-            }
-            ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
-                let base = "settings.mcp.editor.\(prefix).\(index)"
-                let key = Binding(get: { draft[keyPath: keyPath][safe: index]?.key ?? "" },
-                                  set: { if draft[keyPath: keyPath].indices.contains(index) { draft[keyPath: keyPath][index].key = $0 } })
-                let value = Binding(get: { draft[keyPath: keyPath][safe: index]?.value ?? "" },
-                                    set: { if draft[keyPath: keyPath].indices.contains(index) { draft[keyPath: keyPath][index].value = $0 } })
-                let secret = Binding(get: { draft[keyPath: keyPath][safe: index]?.secret ?? false },
-                                     set: { if draft[keyPath: keyPath].indices.contains(index) { draft[keyPath: keyPath][index].secret = $0 } })
-                let stored = row.hasStoredValue
-                VStack(alignment: .leading, spacing: Pixels(2)) {
-                    HStack(spacing: Pixels(6)) {
-                        TextField("Name", text: key).accessibilityIdentifier("\(base).key")
-                        if row.secret {
-                            SecureField("Value", text: value, prompt: Text(verbatim: stored ? "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}" : "Value"))
-                                .accessibilityIdentifier("\(base).value")
-                        } else {
-                            TextField("Value", text: value).accessibilityIdentifier("\(base).value")
+        SettingsHeader(title) {
+            IconButton(.add, help: adds, id: "settings.mcp.editor.\(prefix).add") { draft[keyPath: keyPath].append(MCPDraftRow()) }
+        }
+        if !rows.isEmpty {
+            SettingsCard {
+                ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                    let base = "settings.mcp.editor.\(prefix).\(index)"
+                    let key = Binding(get: { draft[keyPath: keyPath][safe: index]?.key ?? "" },
+                                      set: { if draft[keyPath: keyPath].indices.contains(index) { draft[keyPath: keyPath][index].key = $0 } })
+                    let value = Binding(get: { draft[keyPath: keyPath][safe: index]?.value ?? "" },
+                                        set: { if draft[keyPath: keyPath].indices.contains(index) { draft[keyPath: keyPath][index].value = $0 } })
+                    let secret = Binding(get: { draft[keyPath: keyPath][safe: index]?.secret ?? false },
+                                         set: { if draft[keyPath: keyPath].indices.contains(index) { draft[keyPath: keyPath][index].secret = $0 } })
+                    let stored = row.hasStoredValue
+                    VStack(alignment: .leading, spacing: Pixels(0)) {
+                        if index > 0 { SettingsRule() }
+                        HStack(spacing: Pixels(6)) {
+                            FilledField { focus in
+                                TextField("Name", text: key).font(family: Self.mono, size: 12).focused(focus)
+                                    .accessibilityIdentifier("\(base).key")
+                            }
+                            FilledField { focus in
+                                if row.secret {
+                                    SecureField("Value", text: value,
+                                                prompt: Text(verbatim: stored ? "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}" : "Value"))
+                                        .focused(focus)
+                                        .accessibilityIdentifier("\(base).value")
+                                } else {
+                                    TextField("Value", text: value).focused(focus).accessibilityIdentifier("\(base).value")
+                                }
+                            }
+                            .frame(width: Pixels(150))
+                            IconSwitch(.keepSecret, symbols: IconSwitch.secret, onHelp: "Kept secret", isOn: secret, id: "\(base).secret")
+                            IconButton(.remove, help: row.key.isEmpty ? "Remove this entry" : "Remove \(Self.shown(row.key))",
+                                       id: "\(base).remove") { draft[keyPath: keyPath].removeAll { $0.id == row.id } }
                         }
-                        Toggle(isOn: secret) { Text("Secret").font(size: 12) }.accessibilityIdentifier("\(base).secret")
-                        Button("Remove") { draft[keyPath: keyPath].removeAll { $0.id == row.id } }
-                            .accessibilityIdentifier("\(base).remove")
-                    }
-                    if row.secret, value.wrappedValue.isEmpty, !stored {
-                        Text(verbatim: "Needs a value").font(size: 11).foregroundColor(.errorInk)
-                            .accessibilityIdentifier("\(base).needs")
+                        .frame(maxWidth: .infinity, minHeight: Pixels(44))
+                        if row.secret, value.wrappedValue.isEmpty, !stored {
+                            Text(verbatim: "Needs a value").font(size: 12).foregroundColor(.errorInk)
+                                .padding(Edges(top: Pixels(0), right: Pixels(0), bottom: Pixels(10), left: Pixels(0)))
+                                .accessibilityIdentifier("\(base).needs")
+                        }
                     }
                 }
             }
@@ -446,79 +512,115 @@ struct MCPServerEditor: Component {
     private func sandboxBlock(unsandboxed: Binding<Bool>) -> some ElementGroup {
         let home = app.toolHome.standardizedFileURL.path
         let globalOff = !app.permissionSettings.scopes.sandbox
-        VStack(alignment: .leading, spacing: Pixels(6)) {
-            Text(verbatim: "Sandbox").font(size: 14)
+        heading("Sandbox")
+        SettingsCard {
             if globalOff {
-                Text(verbatim: Self.sandboxOffEverywhere).font(size: 12).foregroundColor(.mutedInk)
-                    .accessibilityIdentifier("settings.mcp.editor.sandboxOff")
+                SettingsRow(title: Self.sandboxOffEverywhere, titleInk: .errorInk, titleID: "settings.mcp.editor.sandboxOff") {
+                    EmptyGroup()
+                }
+                SettingsRule()
             }
-            Toggle(isOn: field(\.network)) { Text("Network").font(size: 13) }
+            SettingsRow(title: "Network", isOn: field(\.network), id: "settings.mcp.editor.network")
                 .disabled(draft.unsandboxed || globalOff)
-                .accessibilityIdentifier("settings.mcp.editor.network")
+            SettingsRule()
             folders("Readable", scope: .readable, paths: draft.readable, home: home)
+            SettingsRule()
             folders("Writable", scope: .writable, paths: draft.writable, home: home)
-            Toggle(isOn: unsandboxed) { Text("Run without the sandbox").font(size: 13) }
+            SettingsRule()
+            SettingsRow(title: "Run without the sandbox", status: draft.unsandboxed ? "Unsandboxed" : nil,
+                        statusInk: .errorInk, statusID: "settings.mcp.editor.unsandboxedBadge",
+                        isOn: unsandboxed, id: "settings.mcp.editor.unsandboxed")
                 .disabled(globalOff)
-                .accessibilityIdentifier("settings.mcp.editor.unsandboxed")
-            if draft.unsandboxed {
-                Text(verbatim: "Unsandboxed").font(size: 12).foregroundColor(.errorInk)
-                    .accessibilityIdentifier("settings.mcp.editor.unsandboxedBadge")
-            }
         }
     }
 
     @ElementBuilder
     private func folders(_ title: String, scope: FolderScope, paths: [String], home: String) -> some ElementGroup {
-        VStack(alignment: .leading, spacing: Pixels(3)) {
+        SettingsRow(title: title, titleInk: .mutedInk) {
             HStack(spacing: Pixels(8)) {
-                Text(verbatim: title).font(size: 12).foregroundColor(.mutedInk)
-                Spacer()
-                Button("Add\u{2026}") { picking = scope }
-                    .disabled(draft.unsandboxed || !app.permissionSettings.scopes.sandbox)
-                    .accessibilityIdentifier("settings.mcp.editor.\(scope.rawValue).add")
+                if paths.isEmpty { Text(verbatim: "None").font(size: 12).foregroundColor(.mutedInk) }
+                IconButton(.add, help: "Add a \(scope.rawValue) folder", id: "settings.mcp.editor.\(scope.rawValue).add",
+                           isDisabled: draft.unsandboxed || !app.permissionSettings.scopes.sandbox) { picking = scope }
             }
-            if paths.isEmpty { Text(verbatim: "None").font(size: 12).foregroundColor(.mutedInk) }
-            ForEach(Array(paths.enumerated()), id: \.offset) { index, path in
-                HStack(spacing: Pixels(8)) {
-                    Text(verbatim: PermissionsSettingsView.display(path, home: home)).font(size: 13).lineLimit(1)
-                    Spacer()
-                    Button("Remove") {
+        }
+        ForEach(Array(paths.enumerated()), id: \.offset) { index, path in
+            let shown = PermissionsSettingsView.display(path, home: home)
+            VStack(spacing: Pixels(0)) {
+                SettingsRule()
+                SettingsRow(title: shown, help: shown) {
+                    IconButton(.takeOff, help: "Remove \(shown) from the \(scope.rawValue) folders",
+                               id: "settings.mcp.editor.\(scope.rawValue).remove.\(index)") {
                         switch scope {
                         case .readable: draft.readable.removeAll { $0 == path }
                         case .writable: draft.writable.removeAll { $0 == path }
                         }
                     }
-                    .accessibilityIdentifier("settings.mcp.editor.\(scope.rawValue).remove.\(index)")
                 }
             }
         }
     }
 
     @ElementBuilder
-    private func ruleRow(_ title: String, selection: Binding<MCPRuleChoice>, id: String) -> some ElementGroup {
-        HStack(spacing: Pixels(8)) {
-            Text(verbatim: title).font(size: 13)
-            Spacer()
-            Picker(title, selection: selection) {
-                ForEach(MCPRuleChoice.allCases, id: \.self) { choice in Text(verbatim: choice.title).tag(choice) }
-            }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .accessibilityIdentifier(id)
+    private func rulePicker(_ title: String, selection: Binding<MCPRuleChoice>, id: String) -> some ElementGroup {
+        Picker(title, selection: selection) {
+            ForEach(MCPRuleChoice.allCases, id: \.self) { choice in Text(verbatim: choice.title).tag(choice) }
         }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .fixedSize()
+        .accessibilityIdentifier(id)
     }
 
     @ElementBuilder
     private func toolsBlock(_ tools: [MCPToolDescriptor]) -> some ElementGroup {
-        VStack(alignment: .leading, spacing: Pixels(6)) {
-            Text(verbatim: "Tools").font(size: 14)
-            if tools.isEmpty {
-                Text(verbatim: "No tools listed yet. They appear once the server has started.")
-                    .font(size: 12).foregroundColor(.mutedInk)
-                    .accessibilityIdentifier("settings.mcp.editor.noTools")
+        heading("Tools")
+        SettingsCard {
+            SettingsRow(title: "Permission for the whole server") {
+                rulePicker("Permission for the whole server", selection: field(\.serverRule), id: "settings.mcp.editor.rule")
             }
-            ForEach(tools, id: \.name) { tool in toolRow(tool) }
+            if tools.isEmpty {
+                SettingsRule()
+                SettingsRow(title: "No tools listed yet", status: Self.noToolsHelp, titleID: "settings.mcp.editor.noTools") {
+                    EmptyGroup()
+                }
+            }
+            ForEach(tools, id: \.name) { tool in
+                VStack(spacing: Pixels(0)) {
+                    SettingsRule()
+                    toolRow(tool)
+                }
+            }
         }
+    }
+
+    /// A description as one paragraph, so no line of it can pass for one of the app's: a line break or a run of
+    /// blanks, which could fill a line, becomes one space. Hidden characters are spelled out, ordinary typography stays.
+    private static func paragraph(_ text: String) -> String {
+        var out = String.UnicodeScalarView(), blanks = String.UnicodeScalarView(), folds = false
+        // Scalar by scalar: a combining mark must not carry the break before it through.
+        for scalar in text.unicodeScalars {
+            if scalar.properties.isWhitespace {
+                folds = folds || !blanks.isEmpty || ["\t", "\n", "\u{B}", "\u{C}", "\r", "\u{85}", "\u{2028}", "\u{2029}"].contains(scalar)
+                blanks.append(scalar)
+                continue
+            }
+            out.append(contentsOf: folds ? " ".unicodeScalars : blanks)
+            out.append(scalar)
+            blanks = .init()
+            folds = false
+        }
+        out.append(contentsOf: folds ? " ".unicodeScalars : blanks)
+        return VisibleText.spelledProse(String(out))
+    }
+
+    /// The server's own words are quoted as such, so they can't pass for a status of the app.
+    private static func toolFacts(_ tool: MCPToolDescriptor) -> [SettingsFact] {
+        var facts: [SettingsFact] = []
+        if tool.readOnlyHint == true {
+            facts.append(SettingsFact(text: "says read-only", id: "settings.mcp.tool.\(tool.name).readOnlyHint"))
+        }
+        if !tool.description.isEmpty { facts.append(SettingsFact(text: "The server says: \(paragraph(tool.description))", place: .wide)) }
+        return facts
     }
 
     @ElementBuilder
@@ -530,40 +632,28 @@ struct MCPServerEditor: Component {
                                  set: { if $0 { draft.safeTools.insert(name) } else { draft.safeTools.remove(name) } })
         let rule = Binding<MCPRuleChoice>(get: { draft.toolRules[name] ?? .standard },
                                           set: { draft.toolRules[name] = $0 })
-        VStack(alignment: .leading, spacing: Pixels(2)) {
+        let shown = Self.shown(name)
+        SettingsRow(title: shown, facts: Self.toolFacts(tool), toggle: on) {
             HStack(spacing: Pixels(8)) {
-                Toggle(isOn: on) { Text(verbatim: name).font(size: 13).lineLimit(1) }
-                    .accessibilityIdentifier("settings.mcp.tool.\(name).enabled")
-                if tool.readOnlyHint == true {
-                    Text(verbatim: "says read-only").font(size: 11).foregroundColor(.mutedInk).opacity(0.6)
-                        .accessibilityIdentifier("settings.mcp.tool.\(name).readOnlyHint")
-                }
-                Spacer()
-                Toggle(isOn: safe) { Text("Mark as safe").font(size: 12) }
-                    .accessibilityIdentifier("settings.mcp.tool.\(name).safe")
-                Picker(name, selection: rule) {
-                    ForEach(MCPRuleChoice.allCases, id: \.self) { choice in Text(verbatim: choice.title).tag(choice) }
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .accessibilityIdentifier("settings.mcp.tool.\(name).rule")
-            }
-            if !tool.description.isEmpty {
-                Text(verbatim: tool.description).font(size: 11).foregroundColor(.mutedInk).lineLimit(2)
+                IconSwitch(.markSafe, symbols: IconSwitch.safe, onHelp: "Marked as safe", label: "Mark \(shown) as safe",
+                           isOn: safe, id: "settings.mcp.tool.\(name).safe")
+                rulePicker(shown, selection: rule, id: "settings.mcp.tool.\(name).rule")
+                SettingsSwitch(title: shown, isOn: on, id: "settings.mcp.tool.\(name).enabled")
             }
         }
     }
 
     @ElementBuilder
     private func outputBlock(_ text: String) -> some ElementGroup {
-        Text(verbatim: text.isEmpty ? "Nothing yet." : text)
+        // The server's own lines: hidden characters spelled out, line breaks kept.
+        Text(verbatim: text.isEmpty ? "Nothing yet." : VisibleText.spelledProse(text))
             .font(.system(size: 11, design: .monospaced))
             .foregroundColor(text.isEmpty ? .mutedInk : .primary)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(inset(8, 6))
-            .background(Color.markdownCodeFill)
-            .cornerRadius(Pixels(6))
+            .padding(inset(16, 12))
+            .background(Color.cardFill)
+            .cornerRadius(Pixels(10))
             .accessibilityIdentifier("settings.mcp.editor.output")
     }
 

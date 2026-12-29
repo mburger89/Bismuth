@@ -26,7 +26,7 @@ enum GlassLook {
 
 /// The glass behind a control bar: liquid glass tinted with `controlFill` at the style's control opacity, with a
 /// `glassRim` stroke. Under Reduce Transparency, with the Glass setting off, or with `BISMUTH_GLASS=0`, it draws
-/// `controlFill` solid and no glass. Deliberately not inside a `GlassEffectContainer`, whose subtree refuses retention.
+/// `solid` and no glass. Deliberately not inside a `GlassEffectContainer`, whose subtree refuses retention.
 ///
 /// Equatable on style and radius, and a background of the bar rather than a wrapper of its content: a generic wrapper
 /// component cannot be skipped (its content closure is a new value every build), so it would re-run each frame; this
@@ -34,9 +34,14 @@ enum GlassLook {
 struct GlassBackdrop: Component, Equatable {
     let style: AppearanceStyle
     let cornerRadius: Double
+    /// What the bar draws without glass, and whether that has the rim.
+    var solid: Color = .controlFill
+    var solidRim = true
     @Environment(\.accessibilityReduceTransparency) var reduceTransparency
 
-    nonisolated static func == (a: Self, b: Self) -> Bool { a.style == b.style && a.cornerRadius == b.cornerRadius }
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.style == b.style && a.cornerRadius == b.cornerRadius && a.solid == b.solid && a.solidRim == b.solidRim
+    }
 
     var content: some ElementGroup {
         let shape = RoundedRectangle(cornerRadius: Pixels(Float(cornerRadius)))
@@ -52,8 +57,12 @@ struct GlassBackdrop: Component, Equatable {
                     .overlay { shape.stroke(rim) }
             }
         case .solid:
-            shape.fill(Color.controlFill)
-                .overlay { shape.stroke(rim) }
+            if solidRim {
+                shape.fill(solid)
+                    .overlay { shape.stroke(rim) }
+            } else {
+                shape.fill(solid)
+            }
         }
     }
 }
@@ -61,7 +70,8 @@ struct GlassBackdrop: Component, Equatable {
 extension ElementGroup {
     /// Draws a glass control bar behind this view: a modifier, not a wrapper component, so the bar's own content stays
     /// skippable (see ``GlassBackdrop``).
-    func glassControl(style: AppearanceStyle, cornerRadius: Double) -> BackgroundModifier<Self, EquatableComponent<GlassBackdrop>> {
-        background { GlassBackdrop(style: style, cornerRadius: cornerRadius).equatable() }
+    func glassControl(style: AppearanceStyle, cornerRadius: Double, solid: Color = .controlFill,
+                      solidRim: Bool = true) -> BackgroundModifier<Self, EquatableComponent<GlassBackdrop>> {
+        background { GlassBackdrop(style: style, cornerRadius: cornerRadius, solid: solid, solidRim: solidRim).equatable() }
     }
 }

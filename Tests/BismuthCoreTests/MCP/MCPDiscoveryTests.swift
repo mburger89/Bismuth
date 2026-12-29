@@ -304,9 +304,12 @@ import Testing
         try h.write(".claude.json", #"{"mcpServers":{"u":{"command":"npx"}},"projects":{\#(projects.joined(separator: ","))}}"#)
         let size = try FileManager.default.attributesOfItem(atPath: h.path + "/.claude.json")[.size] as? Int ?? 0
         #expect(size > 4_000_000)
-        let start = Date()
+        // This thread's CPU time: other work on the Mac does not add to it.
+        let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         let r = h.read()
-        #expect(Date().timeIntervalSince(start) < 1)
+        let seconds = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e9
+        print("largeClaudeFileReadsQuickly \(seconds) s of CPU")
+        #expect(seconds < 1)
         #expect(r.candidates.count == 501)
     }
 

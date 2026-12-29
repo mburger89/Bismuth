@@ -108,7 +108,7 @@ extension ChatSession {
     /// stopped before it started (a Stop that cut a run has a tool or request before it, so it still reads as cut short), the
     /// context hint and a failed save.
     static func isIncidental(notice text: String) -> Bool {
-        text == nothingToCompact || text == "Stopped." || text.hasPrefix(contextHintPrefix) || text.hasPrefix("Couldn't save this chat")
+        text == nothingToCompact || text == "Stopped." || text.hasPrefix(contextHintPrefix) || text.hasPrefix(saveFailedNoticePrefix)
     }
 
     private func finishChatTool(_ blockID: String, _ status: ToolStatus, _ result: String) {

@@ -167,39 +167,33 @@ import UniformTypeIdentifiers
 
     // MARK: threading
 
+    /// No frame timing: a busy Mac and the other tests on the main actor make ticks late on their own. Instead the main
+    /// thread's own CPU time up to the first suspension is taken, and it is then held until the picture is stored. What the
+    /// intake does after storing it is not covered. Skipped on macOS 14 and 15, which lack `Task.immediate`.
+    @available(macOS 26.0, *)
     @MainActor
     @Test func ingestRunsOffMainActor() async throws {
-        let data = Self.encode([Self.makeImage(5120, 2880)], as: .tiff)  // forces a decode and PNG encode
+        let data = Self.encode([Self.makeImage(2560, 1440)], as: .tiff)  // forces a decode and PNG encode
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("bismuth-intake-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let store = AttachmentStore(root: root)
-        // Same measure as BrowseMainThreadPerfTests: a 120 Hz ticker on the main actor; a tick later than 8.3 ms past
-        // its deadline is a lost frame, meaning the main thread was busy.
-        let clock = ContinuousClock()
-        let period = Duration.nanoseconds(8_333_333)
-        func ms(_ d: Duration) -> Double { Double(d.components.attoseconds) / 1e15 + Double(d.components.seconds) * 1000 }
-        // Ticks are attributed by their deadline, so a tick delayed past `end` by a blocked main thread still counts.
-        var ticks: [(due: ContinuousClock.Instant, late: Double)] = []
-        let ticker = Task { @MainActor in
-            var due = clock.now + period
-            while !Task.isCancelled {
-                try? await clock.sleep(until: due)
-                let now = clock.now
-                ticks.append((due, ms(now - due)))
-                due = max(due + period, now)
-            }
+        let chat = UUID()
+        // Runs on this thread up to the first time the intake leaves the main actor.
+        let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let intake = Task.immediate { try await ImageIntake.ingest(data, typeHint: nil, name: nil, chatID: chat, store: store) }
+        let onMain = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e6
+        print("ingestRunsOffMainActor \(onMain) ms of main thread CPU")
+        #expect(onMain < 8, "\(onMain) ms on the main thread")
+        // Nothing can run on the main actor until this loop ends, so the picture is stored from elsewhere or not at all.
+        let folder = store.url(chatID: chat, file: "x").deletingLastPathComponent()
+        let deadline = ContinuousClock.now + .seconds(20)
+        func stored() -> Bool {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+            return names.contains { $0.hasSuffix(".png") }
         }
-        try await Task.sleep(for: .milliseconds(150))
-        let start = clock.now
-        _ = try await ImageIntake.ingest(data, typeHint: nil, name: nil, chatID: UUID(), store: store)
-        let end = clock.now
-        try await Task.sleep(for: .milliseconds(30))
-        ticker.cancel()
-        let inside = ticks.filter { $0.due >= start && $0.due <= end }
-        let worst = inside.map(\.late).max() ?? 0
-        print("ingestRunsOffMainActor ingest \(ms(end - start)) ms, \(inside.count) ticks, max late tick \(worst) ms")
-        #expect(inside.count >= Int(ms(end - start) / 8.4) / 2 && inside.count >= 3, "too few ticks landed in the window")
-        #expect(worst <= 8.3)
+        while !stored(), ContinuousClock.now < deadline { usleep(5_000) }
+        #expect(stored(), "the intake needed the main thread")
+        _ = try await intake.value
     }
 
     // MARK: orientation and concurrency

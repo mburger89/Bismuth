@@ -25,6 +25,8 @@ public struct ToolCallParser: Sendable {
     /// the reply counting as unreadable. Its arguments are not coerced: there is no schema.
     private let acceptsUnknownNames: Bool
     private var inCall = false
+    /// True between a whole `<tool_call>` and its end: what streams now is held back. A tag only partly there is not a call yet.
+    public var isInCall: Bool { inCall }
     /// Text mode: a trailing run that is a proper prefix of `<tool_call>`.
     private var held: [UInt8] = []
     /// Call mode: bytes after `<tool_call>` so far.

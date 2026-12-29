@@ -70,8 +70,15 @@ import Testing
             // A click opens the sheet with the image; Close shuts it.
             try window.click(window.element(identifier: thumb))
             try await window.runUntil { has(window, "image-full-\(image.id.uuidString)") }
+            #expect(try window.element(identifier: "image-sheet-close").hint == "Close")
             try window.click(window.element(identifier: "image-sheet-close"))
             try await window.runUntil { !has(window, "image-full-\(image.id.uuidString)") }
+            // Escape closes it too.
+            try window.click(window.element(identifier: thumb))
+            try await window.runUntil { has(window, "image-full-\(image.id.uuidString)") }
+            window.typeKey(.escape)
+            try await window.runUntil { !has(window, "image-full-\(image.id.uuidString)") }
+            #expect(session.ui.imageSheet == nil)
         }
     }
 
@@ -243,7 +250,7 @@ import Testing
                 return file
             }
             let window = try TestWindow(size: Size(width: Pixels(500), height: Pixels(700))) {
-                VStack { ModelSettingsView(app: f.app, model: f.app.models.first { $0.id == model.id } ?? model) }
+                VStack { ModelSettingsView(app: f.app, model: f.app.models.first { $0.id == model.id } ?? model, onClose: {}) }
             }
             window.tick()
             window.tick()
@@ -295,7 +302,7 @@ import Testing
                 throw URLError(.timedOut)
             }
             let window = try TestWindow(size: Size(width: Pixels(500), height: Pixels(700))) {
-                VStack { ModelSettingsView(app: f.app, model: f.app.models.first { $0.id == model.id } ?? model) }
+                VStack { ModelSettingsView(app: f.app, model: f.app.models.first { $0.id == model.id } ?? model, onClose: {}) }
             }
             window.tick()
             window.tick()

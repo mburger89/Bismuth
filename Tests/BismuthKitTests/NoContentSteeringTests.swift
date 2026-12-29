@@ -1,3 +1,4 @@
+@testable import BismuthAgents
 @testable import BismuthCore
 @testable import BismuthKit
 import Foundation
@@ -97,6 +98,8 @@ enum NoSteeringAllowlist {
         // older one is replaced by a line saying what was there. The recognised text itself is the tool's output.
         AllowedText(name: "image: no text found", source: "BismuthCore/Images/ImagePolicy.swift (textOnlyContent)",
                     template: "[No text found in image \"{text}\".]", anchor: .wholeLine),
+        AllowedText(name: "image: text not readable", source: "BismuthCore/Images/ImagePolicy.swift (unreadableLine)",
+                    template: "[Text in image \"{text}\" couldn't be read.]", anchor: .wholeLine),
         AllowedText(name: "image: text read", source: "BismuthCore/Images/ImagePolicy.swift (textOnlyContent)",
                     template: "[Text read from image \"{text}\":]", anchor: .wholeLine),
         AllowedText(name: "image: earlier picture", source: "BismuthCore/Chat/ChatLog.swift (wireMessages)",
@@ -243,6 +246,34 @@ enum NoSteeringAllowlist {
     ]
 }
 
+// MARK: - Agents
+
+extension NoSteeringAllowlist {
+    /// What a chat with Claude or Codex adds. The system prompt says only where the answers appear; the transcript frames carry
+    /// the chat so far to a program that no longer has it.
+    static let agentSystemPrompt = AllowedText(
+        name: "agent: system prompt", source: "BismuthAgents/AgentTypes.swift (AgentText.systemPrompt), sent to Claude and Codex",
+        template: "You are chatting with someone in a Mac app. Your answers are shown as Markdown.", anchor: .wholeLine)
+
+    static let agentTranscript: [AllowedText] = [
+        AllowedText(name: "agent transcript: opening", source: "BismuthCore/Chat/ChatTranscript.swift",
+                    template: "Earlier in this chat:", anchor: .wholeLine),
+        AllowedText(name: "agent transcript: the next message", source: "BismuthCore/Chat/ChatTranscript.swift",
+                    template: "The next message:", anchor: .wholeLine),
+        AllowedText(name: "agent transcript: user label", source: "BismuthCore/Chat/ChatTranscript.swift",
+                    template: "User:", anchor: .lineStart),
+        AllowedText(name: "agent transcript: assistant label", source: "BismuthCore/Chat/ChatTranscript.swift",
+                    template: "Assistant:", anchor: .lineStart),
+        AllowedText(name: "agent transcript: picture left out", source: "BismuthCore/Chat/ChatTranscript.swift",
+                    template: "[picture: {text}]", anchor: .wholeLine),
+        AllowedText(name: "agent transcript: video", source: "BismuthCore/Chat/ChatTranscript.swift",
+                    template: "[video: {text}]", anchor: .wholeLine),
+    ]
+
+    /// The only two things Bismuth says by itself over the connection, both as answers to the program's own requests.
+    static let agentControl: [String] = ["Not available in this chat.", "Not supported."]
+}
+
 // MARK: - The checker
 
 /// The words that belong to the user, the model and the tools in a scenario, which the checker lets through.
@@ -360,6 +391,7 @@ private func tempFolder() -> URL {
     let url = URL(fileURLWithPath: "/private" + NSTemporaryDirectory(), isDirectory: true)
         .appendingPathComponent("bismuth-nosteer-\(UUID().uuidString)", isDirectory: true)
     try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    ScratchFolders.note(url)
     return url
 }
 
@@ -446,7 +478,97 @@ private func reads(_ count: Int, then rest: [[String]] = [["All done."]]) -> [[S
 // MARK: - The guard
 
 @MainActor
-@Suite struct NoContentSteeringTests {
+@Suite(ScratchFolders()) struct NoContentSteeringTests {
+    // MARK: Chats with an agent
+
+    /// Everything an agent chat hands its program: each message, the system prompt and the answers to the program's requests.
+    @Test func anAgentChatGetsOnlyAllowedWords() async throws {
+        try await withFixture { f in
+            let script = AgentScript()
+            f.app.makeConversation = { _, _ in ScriptedConversation(script) }
+            f.app.setAgentsOn(true)
+            f.app.choose(ChatAgent(kind: .claude, model: "opus", modelName: "Opus"))
+            let session = try #require(f.app.current)
+            @MainActor func say(_ answer: [AgentEvent], _ send: @MainActor () -> Void) async {
+                script.answer(answer)
+                send()
+                #expect(await waitUntil { !session.isGenerating })
+            }
+            // A plain message, one steered in, a session that is gone, an edit and a run again.
+            await say([.session("s"), .thinking("thought"), .text("First answer."), .finished]) { session.send("first") }
+            session.send("second")
+            #expect(await waitUntil { script.sent.count == 2 })
+            guard case .queued(let id) = session.submit("steered in", images: []) else { Issue.record("not queued"); return }
+            script.emit(.session("s"))
+            _ = session.steerQueued(id)
+            #expect(await waitUntil { session.agentHeldSteers == [id] })
+            script.emit(.session("s"), .text("Second answer."), .finished)
+            #expect(await waitUntil { !session.isGenerating })
+            script.answer([.failed(.sessionGone)])
+            await say([.session("s2"), .text("Third answer."), .finished]) { session.send("third") }
+            let last = try #require(session.log.blocks.reversed().compactMap { block -> String? in
+                if case .user(let id, _, _) = block { id } else { nil }
+            }.first)
+            await say([.session("s3"), .text("Fourth answer."), .finished]) { session.edit(last, newText: "third, edited") }
+            await say([.session("s4"), .text("Fifth answer."), .finished]) { session.rerunLast() }
+
+            let messages = script.sent + script.steered
+            #expect(messages.count == 7)
+            let users = ["first", "second", "steered in", "third", "third, edited"]
+            let models = ["First answer.", "Second answer.", "Third answer.", "Fourth answer.", "Fifth answer."]
+            var matched: Set<String> = []
+            for message in messages {
+                var left = message.text
+                for frame in NoSteeringAllowlist.agentTranscript {
+                    let regex = frame.regex
+                    let range = NSRange(left.startIndex..., in: left)
+                    if regex.firstMatch(in: left, range: range) != nil {
+                        matched.insert(frame.name)
+                        left = regex.stringByReplacingMatches(in: left, range: range, withTemplate: "")
+                    }
+                }
+                for literal in (users + models).sorted(by: { $0.count > $1.count }) {
+                    left = left.replacingOccurrences(of: literal, with: "")
+                }
+                #expect(left.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "not on the allowlist: \(left)")
+            }
+            #expect(matched.contains("agent transcript: opening"))
+        }
+    }
+
+    @Test func theAgentsSystemPromptAndControlAnswersAreTheAllowedOnes() throws {
+        for (webSearch, resume) in [(true, false), (false, true)] {
+            let setup = ClaudeSetup(model: "opus", session: UUID(), resume: resume, webSearch: webSearch)
+            let arguments = setup.arguments()
+            let flag = try #require(arguments.firstIndex(of: "--system-prompt"))
+            let prompt = arguments[flag + 1]
+            let regex = NoSteeringAllowlist.agentSystemPrompt.regex
+            let range = NSRange(prompt.startIndex..., in: prompt)
+            #expect(regex.firstMatch(in: prompt, range: range)?.range == range)
+            #expect(!arguments.contains("--append-system-prompt"))
+        }
+        func words(_ line: Data) throws -> [String] {
+            let value = try JSONDecoder().decode(JSONValue.self, from: line)
+            guard case .object(let top) = value, case .object(let response)? = top["response"] else { return [] }
+            if case .string(let error)? = response["error"] { return [error] }
+            guard case .object(let answer)? = response["response"], case .string(let message)? = answer["message"] else { return [] }
+            return [message]
+        }
+        #expect(try words(ClaudeWire.denyLine(request: "r")) + words(ClaudeWire.errorLine(request: "r"))
+            == NoSteeringAllowlist.agentControl)
+    }
+
+    /// Codex gets the same one line, added to its own instructions, and the same refusal.
+    @Test func whatCodexIsToldIsTheAllowedText() throws {
+        let params = CodexWire.threadParams(model: "gpt", folder: "/work")
+        #expect(Set(params.keys) == ["model", "cwd", "approvalPolicy", "sandbox", "developerInstructions"])
+        let prompt = try #require(params["developerInstructions"]?.stringValue)
+        let range = NSRange(prompt.startIndex..., in: prompt)
+        #expect(NoSteeringAllowlist.agentSystemPrompt.regex.firstMatch(in: prompt, range: range)?.range == range)
+        let refusal = try JSONDecoder().decode(JSONValue.self, from: CodexWire.refusalLine(id: .number(1)))
+        #expect(refusal["error"]?["message"]?.stringValue == NoSteeringAllowlist.agentControl[0])
+    }
+
     // MARK: Plain chats
 
     @Test func emptySystemPromptSendsNoSystemMessageAndNothingElse() async throws {
@@ -852,6 +974,8 @@ private func reads(_ count: Int, then rest: [[String]] = [["All done."]]) -> [[S
                                                droppedOldest: true) {
             clean(message, PromptContext(userTexts: ["hi"], summaryTexts: ["Before."]))
         }
+        clean(WireMessage(role: "tool", content: ImagePolicy.textOnlyContent(name: "a.png", recognized: nil, budgetChars: 100),
+                          name: "read_file"))
         let catalogue = MCPCatalogue.render([(server: "fake", line: "A fake server.", toolCount: 3)])
         clean(WireMessage(role: "system", content: "Be kind.\n\n" + catalogue), PromptContext(systemPrompt: "Be kind."))
         clean(WireMessage(role: "system", content: catalogue))
@@ -864,7 +988,7 @@ extension ProcessSuites {
     /// The MCP catalogue and `find_tools` in real chat turns. Build the fakes first:
     /// `swift build --product BismuthFakeEngine && swift build --product BismuthFakeMCP`.
     @MainActor
-    @Suite(.serialized) struct NoContentSteeringMCPTests {
+    @Suite(.serialized, ScratchFolders()) struct NoContentSteeringMCPTests {
         private func rig(systemPrompt: String, replies: [[String]]) async throws -> Rig {
             let folder = tempFolder()
             let shell = StubTool(name: "run_shell", group: .shell, readOnly: false)

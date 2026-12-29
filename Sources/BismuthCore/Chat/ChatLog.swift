@@ -14,12 +14,24 @@ public struct ChatLog: Sendable, Equatable {
     private var journal: [LogChange] = []
     /// Ids of user messages that were steered into a running reply. Not part of `==`.
     public private(set) var steeredUserIDs: Set<String> = []
+    /// When each user message was sent and each block of reply text began, by id. Blocks loaded without one have none.
+    /// Not part of `==`.
+    public private(set) var times: [String: Date] = [:]
+    /// How long each thinking block took, by id; set once, when it ends. Not part of `==`.
+    public private(set) var thinkingSeconds: [String: Double] = [:]
+    /// The clock behind `times` and `thinkingSeconds`.
+    private let now: @Sendable () -> Date
+    /// The thinking block still being written, and when it began.
+    private var thinking: (id: String, since: Date)?
+    public var thinkingSince: (id: String, since: Date)? { thinking }
 
     private var indexByID: [String: Int] = [:]
     private var counter = 0
     private var splitter = ThinkingSplitter()
     private var modelName = ""
     private var replyActive = false
+    /// The reply in progress comes from Claude or Codex: its pieces are stored as they are (`beginAgentReply`).
+    private var agentReply = false
     /// Id of the block currently receiving streamed text, with its kind.
     private var openBlockID: String?
     private var openIsThinking = false
@@ -58,7 +70,8 @@ public struct ChatLog: Sendable, Equatable {
         }
     }
 
-    public init(blocks: [ChatBlock] = []) {
+    public init(blocks: [ChatBlock] = [], now: @escaping @Sendable () -> Date = { Date() }) {
+        self.now = now
         self.blocks = blocks
         mayHaveVideo = blocks.contains(where: Self.carriesVideo)
         for (i, block) in blocks.enumerated() { indexByID[block.id] = i }
@@ -84,10 +97,49 @@ public struct ChatLog: Sendable, Equatable {
     }
 
     private mutating func append(_ block: ChatBlock) {
+        endThinking()
+        switch block {
+        case .user, .assistantText: times[block.id] = now()
+        case .thinking: thinking = (block.id, now())
+        default: break
+        }
         indexByID[block.id] = blocks.count
         if !mayHaveVideo, Self.carriesVideo(block) { mayHaveVideo = true }
         blocks.append(block)
         if journaling { journal.append(.appended(block)) }
+    }
+
+    private mutating func endThinking() {
+        guard let open = thinking else { return }
+        recordThinking(open.id, since: open.since)
+        thinking = nil
+    }
+
+    /// Nothing is recorded when the clock was set back meanwhile.
+    private mutating func recordThinking(_ id: String, since: Date) {
+        let seconds = now().timeIntervalSince(since)
+        if seconds >= 0 { thinkingSeconds[id] = seconds }
+    }
+
+    /// On load: the saved times and durations. Entries that fit no block of their kind are ignored.
+    public mutating func restoreTimes(_ saved: [String: Date], thinkingSeconds seconds: [String: Double]) {
+        times = saved.filter { id, _ in
+            switch indexByID[id].map({ blocks[$0] }) {
+            case .user, .assistantText: true
+            default: false
+            }
+        }
+        thinkingSeconds = seconds.filter { id, _ in
+            if case .thinking = indexByID[id].map({ blocks[$0] }) { true } else { false }
+        }
+    }
+
+    /// Forgets what belonged to blocks that are gone: a later block may get the same id.
+    private mutating func dropStaleBlockFacts() {
+        if !steeredUserIDs.isEmpty { steeredUserIDs = steeredUserIDs.filter { indexByID[$0] != nil } }
+        if !times.isEmpty { times = times.filter { indexByID[$0.key] != nil } }
+        if !thinkingSeconds.isEmpty { thinkingSeconds = thinkingSeconds.filter { indexByID[$0.key] != nil } }
+        if let open = thinking, indexByID[open.id] == nil { thinking = nil }
     }
 
     @discardableResult
@@ -101,10 +153,6 @@ public struct ChatLog: Sendable, Equatable {
     /// On load: marks the user messages that were steered. Ids with no user block in the chat are ignored.
     public mutating func restoreSteered(_ ids: Set<String>) {
         steeredUserIDs = ids.filter { indexByID[$0] != nil }
-    }
-
-    private mutating func dropStaleSteeredIDs() {
-        if !steeredUserIDs.isEmpty { steeredUserIDs = steeredUserIDs.filter { indexByID[$0] != nil } }
     }
 
     /// Adds a tool block for a call the model made, queued for approval or running; returns its block id. Text that
@@ -208,11 +256,33 @@ public struct ChatLog: Sendable, Equatable {
         stepMalformed = []
         self.modelName = modelName
         splitter = ThinkingSplitter(startsInThinking: startsInThinking)
+        agentReply = false
         replyActive = true
         replyNumber += 1
         openBlockID = nil
         replyStart = blocks.count
     }
+
+    /// Starts a reply from Claude or Codex, fed with `applyAgentText` and `applyAgentThinking` and ended with `finishReply(nil)`
+    /// or `failReply`. The program sends thinking and tool calls apart from the text, so nothing in the text is read as either,
+    /// and it looks after its own loops. A user stop must also call `appendNotice`, because `finishReply(nil)` adds no notice.
+    public mutating func beginAgentReply(modelName: String) {
+        beginReply(modelName: modelName)
+        agentReply = true
+    }
+
+    public mutating func applyAgentText(_ piece: String) { applyAgent(piece, isThinking: false) }
+
+    public mutating func applyAgentThinking(_ piece: String) { applyAgent(piece, isThinking: true) }
+
+    private mutating func applyAgent(_ piece: String, isThinking: Bool) {
+        // An empty piece would open an empty block, or close the open one.
+        guard replyActive, agentReply, !piece.isEmpty else { return }
+        appendStreamed(piece, isThinking: isThinking, watched: false)
+    }
+
+    /// The reply in progress is writing a tool call that no block shows yet.
+    public var isWritingCall: Bool { replyActive && parser?.isInCall == true }
 
     public mutating func applyPiece(_ piece: String) {
         guard replyActive, !repeatCut else { return }
@@ -265,6 +335,7 @@ public struct ChatLog: Sendable, Equatable {
             indexByID[id] = nil
             blocks.remove(at: i)
             for j in i..<blocks.count { indexByID[blocks[j].id] = j }
+            dropStaleBlockFacts()
             openBlockID = nil
             if journaling { journal.append(.removed(id: id)) }
         } else if journaling {
@@ -281,6 +352,7 @@ public struct ChatLog: Sendable, Equatable {
             for i in replyStart..<blocks.count {
                 if case .assistantText(let id, let text, _) = blocks[i] {
                     blocks[i] = .thinking(id: id, text: text)
+                    if let since = times.removeValue(forKey: id) { recordThinking(id, since: since) }
                     if journaling { journal.append(.updated(blocks[i])) }
                 }
             }
@@ -293,6 +365,7 @@ public struct ChatLog: Sendable, Equatable {
                 }
                 blocks.replaceSubrange(replyStart..., with: kept)
                 for i in replyStart..<blocks.count { indexByID[blocks[i].id] = i }
+                dropStaleBlockFacts()
                 parser = parserSeed
                 stepCalls = []
                 stepMalformed = []
@@ -301,6 +374,8 @@ public struct ChatLog: Sendable, Equatable {
             return
         case .thinking(let t): (text, isThinking) = (t, true)
         case .answer(let t):
+            // Here, not only at the next block: a tool call shows no block until it is written whole.
+            if thinking != nil { endThinking() }
             if parser != nil {
                 for piece in parser?.feed(t) ?? [] { applyParsed(piece) }
                 return
@@ -327,6 +402,7 @@ public struct ChatLog: Sendable, Equatable {
             }
             blocks.replaceSubrange(replyStart..., with: kept)
             for i in replyStart..<blocks.count { indexByID[blocks[i].id] = i }
+            dropStaleBlockFacts()
             openBlockID = nil
             call.id = "call-\(counter + 1)"
             stepCalls.append((appendToolCall(call), call))
@@ -339,15 +415,16 @@ public struct ChatLog: Sendable, Equatable {
         }
     }
 
-    private mutating func appendStreamed(_ fed: String, isThinking: Bool) {
+    /// `watched` is false for an agent's reply, which `RepeatingText` never sees.
+    private mutating func appendStreamed(_ fed: String, isThinking: Bool, watched: Bool = true) {
         let continuing = openBlockID.flatMap { id in openIsThinking == isThinking ? indexByID[id] : nil }
-        if continuing == nil {
+        if watched, continuing == nil {
             if openedTextBlock { repeating.resetText() }
             openedTextBlock = true
         }
         var text = fed
         var drop = 0
-        if let hit = repeating.text(fed) {
+        if watched, let hit = repeating.text(fed) {
             text = String(fed.unicodeScalars.prefix(hit.keep))
             drop = hit.drop
             repeatCut = true
@@ -382,6 +459,7 @@ public struct ChatLog: Sendable, Equatable {
         parser = nil
         replyActive = false
         openBlockID = nil
+        endThinking()
     }
 
     private mutating func addNotice(_ kind: NoticeKind, _ text: String) {
@@ -409,6 +487,18 @@ public struct ChatLog: Sendable, Equatable {
         addNotice(kind, text)
     }
 
+    /// Takes out the error notices that start with `prefix` (a save that failed and has since worked).
+    public mutating func removeErrorNotices(startingWith prefix: String) {
+        for i in blocks.indices.reversed() {
+            guard case .notice(let id, .error, let text) = blocks[i], text.hasPrefix(prefix) else { continue }
+            blocks.remove(at: i)
+            indexByID[id] = nil
+            for later in i..<blocks.count { indexByID[blocks[later].id] = later }
+            if i < replyStart { replyStart -= 1 }
+            if journaling { journal.append(.removed(id: id)) }
+        }
+    }
+
     /// Adds a compaction block at the end of the chat; returns its block id.
     @discardableResult
     public mutating func appendCompaction(_ record: CompactionRecord) -> String {
@@ -426,7 +516,7 @@ public struct ChatLog: Sendable, Equatable {
                 if journaling { journal.append(.removed(id: block.id)) }
             }
             blocks.removeSubrange(replyStart...)
-            dropStaleSteeredIDs()
+            dropStaleBlockFacts()
         }
         stepCalls = []
         stepMalformed = []
@@ -444,7 +534,7 @@ public struct ChatLog: Sendable, Equatable {
         guard let i = indexByID[blockID], i + 1 < blocks.count else { return }
         for block in blocks[(i + 1)...] { indexByID[block.id] = nil }
         blocks.removeSubrange((i + 1)...)
-        dropStaleSteeredIDs()
+        dropStaleBlockFacts()
         if journaling { journal.append(.truncated(after: blockID)) }
         toolRevision += 1
         openBlockID = nil
@@ -454,6 +544,7 @@ public struct ChatLog: Sendable, Equatable {
     public mutating func replaceUserText(_ blockID: String, with text: String) {
         guard let i = indexByID[blockID], case .user(_, _, let images) = blocks[i] else { return }
         blocks[i] = .user(id: blockID, text: text, images: images)
+        times[blockID] = now()   // an edited message is sent again
         if journaling { journal.append(.updated(blocks[i])) }
     }
 

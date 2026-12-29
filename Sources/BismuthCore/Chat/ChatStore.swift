@@ -1,9 +1,13 @@
 import Foundation
 
+/// The start of the notice a chat shows when it can't be saved; the terminal knows it by this.
+public let saveFailedNoticePrefix = "Couldn't save this chat: "
+
 public actor ChatStore {
     private struct Entry {
         var summary: ChatSummary
-        var haystack: String
+        /// The title, then the text of each message as written. They share storage with a record being saved.
+        var texts: [String]
     }
 
     private let directory: URL
@@ -35,10 +39,12 @@ public actor ChatStore {
     private static func decoder() -> JSONDecoder { ChatDates.decoder() }
 
     private static func entry(for record: ChatRecord) -> Entry {
-        let body = record.blocks.compactMap(\.searchableText)
-        let text = ([record.title] + body).joined(separator: "\n").lowercased()
-        return Entry(summary: ChatSummary(id: record.id, title: record.title, updatedAt: record.updatedAt),
-                     haystack: text)
+        var texts = [record.title] + record.blocks.compactMap(\.searchableText)
+        // The search reads the bytes in place.
+        for i in texts.indices { texts[i].makeContiguousUTF8() }
+        return Entry(summary: ChatSummary(id: record.id, title: record.title, updatedAt: record.updatedAt,
+                                          agent: record.agent?.kind, preview: ChatListText.preview(of: record.blocks)),
+                     texts: texts)
     }
 
     private func fileURL(_ id: UUID) -> URL { directory.appendingPathComponent("\(id.uuidString).json") }
@@ -62,7 +68,17 @@ public actor ChatStore {
         try Self.decoder().decode(ChatRecord.self, from: Data(contentsOf: fileURL(id)))
     }
 
+    /// A chat that can't be written is still listed and searched as given, so it can be found again while the app runs.
     public func save(_ record: ChatRecord) throws {
+        do {
+            try write(record)
+        } catch {
+            index[record.id] = Self.entry(for: record)
+            throw error
+        }
+    }
+
+    private func write(_ record: ChatRecord) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var record = record
         let url = fileURL(record.id)
@@ -103,8 +119,17 @@ public actor ChatStore {
     }
 
     public func search(_ query: String) -> [ChatSummary] {
-        let needle = query.lowercased()
-        guard !needle.isEmpty else { return list() }
-        return sorted(index.values.filter { $0.haystack.contains(needle) })
+        guard !query.isEmpty else { return list() }
+        let needle = TextNeedle(query)
+        return sorted(index.values.compactMap { entry in
+            // The newest message that has it; a hit in the title alone leaves the row's second line as it is.
+            for text in entry.texts.dropFirst().reversed() {
+                guard let found = needle.firstRange(in: text) else { continue }
+                var hit = entry
+                hit.summary.match = ChatListText.match(found, in: text)
+                return hit
+            }
+            return needle.firstRange(in: entry.texts[0]) == nil ? nil : entry
+        })
     }
 }

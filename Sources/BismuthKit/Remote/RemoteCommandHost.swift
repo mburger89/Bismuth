@@ -24,6 +24,8 @@ final class RemoteCommandHost: SlashCommandHost {
         newChatOverride = newChat
     }
 
+    var unavailableLine: String? { session.unavailableLine }
+
     func compact(hint: String?) -> String? { session.compact(hint: hint) }
 
     func openTask() { pending = .card(session.cardState.current) }
@@ -71,6 +73,10 @@ final class RemoteCommandHost: SlashCommandHost {
     /// The window's `/model name`, minus its UI.
     private func switchModel(named query: String) -> String? {
         guard let app = session.app else { return nil }
+        if let line = session.localModelRefusal {
+            refusal = line
+            return nil
+        }
         switch Self.resolveModel(query, in: app) {
         case .refused(let reason):
             refusal = reason

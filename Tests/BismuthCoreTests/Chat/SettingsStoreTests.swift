@@ -50,6 +50,55 @@ import Testing
         #expect(await SettingsStore(file: file).settings(for: "m1", info: nil).custom == [])
     }
 
+    /// The MTP switch is written only when off, so other people's settings files don't change.
+    @Test func mtpOffRoundTripsAndOnIsNotWritten() async throws {
+        let file = tempFile()
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        var s = ModelSettings.defaults(for: nil)
+        #expect(s.mtp)
+        try await SettingsStore(file: file).update(s, for: "m1")
+        #expect(try !String(contentsOf: file, encoding: .utf8).contains("\"mtp\""))
+        #expect(await SettingsStore(file: file).settings(for: "m1", info: nil).mtp)
+        s.mtp = false
+        try await SettingsStore(file: file).update(s, for: "m1")
+        #expect(try String(contentsOf: file, encoding: .utf8).contains("\"mtp\":false"))
+        #expect(await SettingsStore(file: file).settings(for: "m1", info: nil) == s)
+        // Back on: the saved `false` must not be carried over with the keys of a newer build.
+        s.mtp = true
+        let store = SettingsStore(file: file)
+        try await store.update(s, for: "m1")
+        #expect(try !String(contentsOf: file, encoding: .utf8).contains("\"mtp\""))
+        #expect(await SettingsStore(file: file).settings(for: "m1", info: nil).mtp)
+    }
+
+    /// The DFlash 2 switch is off by default and written only when on, so other people's settings files don't change.
+    @Test func dflashOnRoundTripsAndOffIsNotWritten() async throws {
+        let file = tempFile()
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        var s = ModelSettings.defaults(for: nil)
+        #expect(!s.dflash)
+        try await SettingsStore(file: file).update(s, for: "m1")
+        #expect(try !String(contentsOf: file, encoding: .utf8).contains("\"dflash\""))
+        s.dflash = true
+        try await SettingsStore(file: file).update(s, for: "m1")
+        #expect(try String(contentsOf: file, encoding: .utf8).contains("\"dflash\":true"))
+        #expect(await SettingsStore(file: file).settings(for: "m1", info: nil) == s)
+        // Back off: the saved `true` must not be carried over with the keys of a newer build.
+        s.dflash = false
+        let store = SettingsStore(file: file)
+        try await store.update(s, for: "m1")
+        #expect(try !String(contentsOf: file, encoding: .utf8).contains("\"dflash\""))
+        #expect(await !SettingsStore(file: file).settings(for: "m1", info: nil).dflash)
+    }
+
+    @Test(arguments: ["\"no\"", "0", "null", "[]"]) func aMalformedMTPSwitchReadsOn(value: String) throws {
+        var s = ModelSettings.defaults(for: nil)
+        s.systemPrompt = "kept"
+        let text = String(decoding: try JSONEncoder().encode(s), as: UTF8.self)
+        let bad = "{\"mtp\":\(value)," + text.dropFirst()
+        #expect(try JSONDecoder().decode(ModelSettings.self, from: Data(bad.utf8)) == s)
+    }
+
     @Test func lastModelIDPersists() async throws {
         let file = tempFile()
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
@@ -130,16 +179,21 @@ import Testing
         #expect(try String(contentsOf: file, encoding: .utf8).contains("keep"))
     }
 
-    @Test func glassDefaultsOnAndRoundTrips() async throws {
+    @Test func glassDefaultsOffAndRoundTrips() async throws {
         let file = tempFile()
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("{\"lastModelID\":\"m\"}".utf8).write(to: file)   // an old file without the key
         let store = SettingsStore(file: file)
-        #expect(await store.glass)
+        #expect(await store.glass == false, "never saved")
+        try await store.setGlass(true)
+        #expect(await SettingsStore(file: file).glass)
+        #expect(SettingsStore.savedGlass(in: file))
         try await store.setGlass(false)
         #expect(await SettingsStore(file: file).glass == false)
         #expect(await SettingsStore(file: file).lastModelID == "m")
+        try Data("not json".utf8).write(to: file)
+        #expect(await SettingsStore(file: file).glass == false, "unreadable")
     }
 
     @Test func glassSurvivesOtherWritesAndKeepsFutureEntryKeys() async throws {

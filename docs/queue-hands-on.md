@@ -8,7 +8,7 @@ queue for a chat.
 
 1. Ask a long question. While it answers, type a second message and press Return. Good: the box empties, the message
    shows in a row above the box, the reply keeps going.
-2. Queue two more. Good: three rows, oldest on top, each with Steer, Edit (pencil) and Delete (×).
+2. Queue two more. Good: three rows, oldest on top, each with Edit, Steer and Delete (×).
 3. Let the reply finish. Good: the queue sends itself as one message (the texts joined by a blank line), and a new
    reply starts. The rows are gone.
 4. Queue one, click Steer. Good: the row reads "Steering…"; at the next step the message appears in the transcript with

@@ -20,12 +20,14 @@ final class FakeConnection: RemoteConnection, @unchecked Sendable {
     enum Out {
         case reply(RemoteReply)
         case event(RemoteEvent)
+        case drop
     }
 
     let messages: AsyncThrowingStream<ServerMessage, Error>
     private let continuation: AsyncThrowingStream<ServerMessage, Error>.Continuation
     private let lock = NSLock()
     private var requests: [RemoteRequest] = []
+    private var dropped = false
     private let script: @Sendable (RemoteRequest) -> [Out]
 
     init(script: @escaping @Sendable (RemoteRequest) -> [Out]) {
@@ -38,17 +40,23 @@ final class FakeConnection: RemoteConnection, @unchecked Sendable {
     var sent: [RemoteRequest] { lock.withLock { requests } }
 
     func send(_ message: ClientMessage) throws {
+        // As the socket: nothing can be sent once the connection is gone, whatever is still to be read.
+        if lock.withLock({ dropped }) { throw CocoaError(.fileWriteUnknown) }
         lock.withLock { requests.append(message.request) }
         for out in script(message.request) {
             switch out {
             case .reply(let reply): continuation.yield(.reply(id: message.id, reply))
             case .event(let event): continuation.yield(.event(event))
+            case .drop: drop()
             }
         }
     }
 
     func emit(_ event: RemoteEvent) { continuation.yield(.event(event)) }
-    func drop() { continuation.finish() }
+    func drop() {
+        lock.withLock { dropped = true }
+        continuation.finish()
+    }
     func close() { continuation.finish() }
 }
 
@@ -401,6 +409,26 @@ struct Harness {
         _ = await h.finish()
     }
 
+    private static let waits = "Waiting for you: /continue to go on, /stop to end, or type a message."
+
+    @Test func aPauseSaysThatItWaits() async {
+        let h = Harness(server(snapshot(flags: RemoteFlags(generating: true))))
+        await h.waitForOutput("Chat one")
+        #expect(!h.output.text.contains(Self.waits))
+        h.connection.emit(.flagsChanged(RemoteFlags(generating: true, pausedNoticeID: "n1")))
+        await h.waitForOutput(Self.waits)
+        h.connection.emit(.flagsChanged(RemoteFlags(generating: true, contextPercent: 3, pausedNoticeID: "n1")))
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(h.output.text.components(separatedBy: Self.waits).count == 2, "said once")
+        _ = await h.finish()
+    }
+
+    @Test func anAttachToAPausedChatSaysThatItWaits() async {
+        let h = Harness(server(snapshot(flags: RemoteFlags(generating: true, pausedNoticeID: "n1"))))
+        await h.waitForOutput(Self.waits)
+        _ = await h.finish()
+    }
+
     @Test func interruptStillStopsWhilePaused() async {
         let h = Harness(server(snapshot(flags: RemoteFlags(generating: true, pausedNoticeID: "n1"))))
         await h.waitForOutput("> ")
@@ -427,6 +455,30 @@ struct Harness {
         await h.waitForOutput("The model is repeating itself.")
         #expect(await h.finish() == 1)
         #expect(!h.connection.sent.contains(.continueReply))
+        #expect(!h.output.text.contains(Self.waits))
+    }
+
+    /// A script reads a one-shot run's output, and the program is gone before anything could be typed.
+    @Test func aOneShotRunThatPausesSaysNothingOfWaiting() async throws {
+        let running = Flag(false)
+        let conn = server(snapshot(), extra: { request in
+            switch request {
+            case .send:
+                running.value = true
+                return [.reply(.ok)]
+            case .chats:
+                let state: RemoteChatState = running.value ? .generating : .idle
+                return [.reply(.chats([RemoteChat(id: chatA, title: "t", updatedAt: Date(), state: state, isCurrent: true)]))]
+            default: return nil
+            }
+        })
+        let h = Harness(conn, command: .new("hello"), finishRunAtEnd: true)
+        await h.waitForSent("send") { if case .send = $0 { true } else { false } }
+        h.input.end()
+        conn.emit(.blockAppended(RemoteBlock(block: .notice(id: "n1", kind: .info, text: "The model is repeating itself."))))
+        conn.emit(.flagsChanged(RemoteFlags(generating: true, pausedNoticeID: "n1")))
+        #expect(await h.task.value == 1)
+        #expect(!h.output.text.contains(Self.waits))
     }
 
     @Test func sigintWhenIdleExitsZero() async {
@@ -570,6 +622,27 @@ struct Harness {
         #expect(h.output.text.components(separatedBy: "▸ run_shell").count == 2)
         // The header said "running"; the completion says how it ended, so "running" is not left standing.
         #expect(h.output.text.contains("  done\n"))
+        _ = await h.finish()
+    }
+
+    /// An agent's search is shown before what it looks for is known; the query is printed when it arrives, also when that is
+    /// with the result.
+    @Test(arguments: [false, true]) func aSearchPrintsItsQueryWhenKnown(withTheResult: Bool) async {
+        func search(_ query: String, _ status: ToolStatus, _ result: String? = nil) -> RemoteBlock {
+            let call = ToolCall(id: "w1", name: "web_search", arguments: ["query": .string(query)])
+            return RemoteBlock(block: .tool(id: "s1", record: ToolBlockRecord(call: call, status: status, result: result)))
+        }
+        let h = Harness(server(snapshot(flags: RemoteFlags(generating: true))))
+        await h.waitForOutput("Chat one")
+        h.connection.emit(.blockAppended(search("", .running)))
+        await h.waitForOutput("▸ web_search  running")
+        if !withTheResult { h.connection.emit(.blockChanged(search("swift", .running))) }
+        h.connection.emit(.blockChanged(search("swift", .done, "Swift.org")))
+        h.connection.emit(.flagsChanged(RemoteFlags()))
+        await h.waitForOutput("Swift.org")
+        #expect(!h.output.text.contains("query= "))
+        #expect(h.output.text.components(separatedBy: "query=swift").count == 2)
+        #expect(h.output.text.contains(withTheResult ? "query=swift  done" : "  done\n"))
         _ = await h.finish()
     }
 
@@ -813,5 +886,60 @@ struct Harness {
         await h.waitForSent("new chat") { $0 == .newChat }
         await h.waitForSent("message") { $0 == .send(text: "fresh start", imagePaths: []) }
         _ = await h.finish()
+    }
+}
+
+/// A one-shot's run that does not end as it should, as the app's answer to the first `chats` tells it.
+@MainActor
+@Suite struct OneShotEndingTests {
+    private func run(_ outs: [FakeConnection.Out], generating: Bool = true) async -> (code: Int32, output: FakeOutput) {
+        let flags = RemoteFlags(generating: generating)
+        // `new` asks for the list before it sends; the answers under test are the ones after.
+        let sent = Flag(false)
+        let conn = server(snapshot([], flags: flags)) { request in
+            switch request {
+            case .send:
+                sent.value = true
+                return nil
+            case .chats: return sent.value ? outs : nil
+            default: return nil
+            }
+        }
+        let h = Harness(conn, command: .new("hello"), finishRunAtEnd: true)
+        h.input.end()
+        return (await h.task.value, h.output)
+    }
+
+    private var working: FakeConnection.Out {
+        .reply(.chats([RemoteChat(id: chatA, title: "Chat one", updatedAt: Date(), state: .generating, isCurrent: true)]))
+    }
+
+    private var tail: FakeConnection.Out {
+        .event(.blockAppended(RemoteBlock(block: .assistant(id: "a1", text: "the last words", modelName: "Model"))))
+    }
+
+    @Test func whatArrivedBeforeTheConnectionWentIsPrinted() async {
+        let (code, output) = await run([working, tail, .drop])
+        #expect(code == 1)
+        #expect(output.text.contains("the last words"))
+        #expect(output.errors == "The reply was cut off.\n")
+    }
+
+    @Test func aConnectionLostAfterTheReplyEndedSaysSo() async {
+        let (code, output) = await run([working, tail, .event(.flagsChanged(RemoteFlags())), .drop])
+        #expect(code == 1)
+        #expect(output.errors == "The connection to Bismuth was lost.\n")
+    }
+
+    @Test func aSwitchBeforeTheFirstFlagsCutsTheReplyOff() async {
+        let (code, output) = await run([.event(.chatSwitched(chatID: chatB, title: "Other")), working], generating: false)
+        #expect(code == 1)
+        #expect(output.errors == "The reply was cut off.\n")
+    }
+
+    @Test func fallingBehindCutsTheReplyOff() async {
+        let (code, output) = await run([.event(.fellBehind), working])
+        #expect(code == 1)
+        #expect(output.errors == "The reply was cut off.\n")
     }
 }

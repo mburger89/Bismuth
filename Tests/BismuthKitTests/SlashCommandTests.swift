@@ -11,10 +11,10 @@ import Testing
 final class CommandStubHost: ChatHost, SlashCommandHost {
     var log = ChatLog()
     var isGenerating = false
-    var thinking = false
     var isCompacting = false
     var compactionProgress: Double?
     let ui = ChatUIState()
+    var cardState = TaskCardState()
     var sent: [String] = []
     var stops = 0
     var compacts: [String?] = []
@@ -196,6 +196,20 @@ final class CommandStubHost: ChatHost, SlashCommandHost {
         #expect(host.ui.composer.draft == "/")
         window.typeKey(.escape)
         try await window.runUntil { host.stops == 1 }
+    }
+
+    @Test func escClosesTheListBeforeTheTaskCard() async throws {
+        let host = CommandStubHost()
+        host.cardState.record(TaskCard(goal: CardLine(text: "G", by: .model)), after: nil)
+        host.ui.cardExpanded = true
+        let window = try window(host)
+        try window.typeText("/", into: window.element(identifier: "composer"))
+        try await window.runUntil { present(window, id: "slash-list") }
+        window.typeKey(.escape)
+        try await window.runUntil { !present(window, id: "slash-list") }
+        #expect(host.ui.cardExpanded)
+        window.typeKey(.escape)
+        try await window.runUntil { !host.ui.cardExpanded }
     }
 
     @Test func spaceClosesList() async throws {

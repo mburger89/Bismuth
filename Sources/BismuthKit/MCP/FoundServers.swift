@@ -42,10 +42,18 @@ final class FoundFolderWatcher: @unchecked Sendable {
         watchedFolders = folders
         guard !folders.isEmpty else { return }
         let box = StreamBox(folders: folders, handler: handler)
+        let retained = Unmanaged.passRetained(box).toOpaque()
         var context = FSEventStreamContext(
-            version: 0, info: Unmanaged.passRetained(box).toOpaque(),
-            retain: { info in _ = Unmanaged<StreamBox>.fromOpaque(info!).retain(); return info },
-            release: { info in Unmanaged<StreamBox>.fromOpaque(info!).release() }, copyDescription: nil)
+            version: 0, info: retained,
+            retain: { info in
+                guard let info else { preconditionFailure("the stream retains only the box it was given") }
+                _ = Unmanaged<StreamBox>.fromOpaque(info).retain()
+                return info
+            },
+            release: { info in
+                guard let info else { preconditionFailure("the stream releases only the box it was given") }
+                Unmanaged<StreamBox>.fromOpaque(info).release()
+            }, copyDescription: nil)
         let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
             guard let info else { return }
             let box = Unmanaged<StreamBox>.fromOpaque(info).takeUnretainedValue()
@@ -64,7 +72,7 @@ final class FoundFolderWatcher: @unchecked Sendable {
         let created = FSEventStreamCreate(
             nil, callback, &context, Array(folders) as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.5,
             FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes))
-        Unmanaged<StreamBox>.fromOpaque(context.info!).release()   // the stream took its own retain (or none was made)
+        Unmanaged<StreamBox>.fromOpaque(retained).release()   // the stream took its own retain (or none was made)
         guard let created else { return }
         FSEventStreamSetDispatchQueue(created, queue)
         FSEventStreamStart(created)

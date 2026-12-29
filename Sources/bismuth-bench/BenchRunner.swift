@@ -2,94 +2,29 @@ import BismuthCore
 import Darwin
 import Foundation
 
-struct BenchOptions {
-    var model = ""
-    var ctx = 4096
-    var promptTokens = 512
-    var genTokens = 128
-    var reps = 5
-    var lmstudio = false
-    var run = "A"
-    var note = ""
-    var name: String?
-    var lmstudioModel: String?
-    var out = "Bench/results/perf-history.jsonl"
-    /// Offer the tools (Ask first, all eight) to the model, as the app does.
-    var tools = false
-    /// Measure a two-message chat: a cold first message, then a second one with the cache warm. Every rep starts a fresh engine.
-    var followUp = false
-    /// Which helper runs the model: `gguf` (bismuth-engine) or `mlx` (bismuth-engine-mlx).
-    var engine = "gguf"
-
-    static let usage = """
-    usage: bismuth-bench run --model <path> [--ctx 4096] [--prompt-tokens 512] [--gen-tokens 128] [--reps 5] [--lmstudio]
-                             [--run <label>] [--note <text>] [--name <short name>] [--lmstudio-model <key>] [--out <history file>]
-                             [--tools] [--followup] [--engine gguf|mlx]
-           bismuth-bench steps --model <path> [--context 8192] [--steps 6] [--card <tokens>] [--reps 3] [--gen-tokens 16]
-                             [--run compaction] [--note <text>] [--out <history file>]
-           bismuth-bench launch --app <label>,<path to Bismuth.app>,<git sha> [--app ...] --model <path> [--reps 5] [--settle 15]
-                             [--run <label>] [--note <text>] [--out <history file>]
-           bismuth-bench browse [--sites ddg,wikipedia,swift-docs,news,js-heavy|all] [--throttle] [--run <label>] [--note <text>]
-                             [--out <history file>]
-    """
-
-    struct ParseError: Error, CustomStringConvertible { var description: String }
-
-    static func parse(_ arguments: [String]) throws -> BenchOptions {
-        guard arguments.first == "run" else { throw ParseError(description: "expected the `run` command") }
-        var options = BenchOptions()
-        var index = 1
-        func value(_ flag: String) throws -> String {
-            index += 1
-            guard index < arguments.count else { throw ParseError(description: "\(flag) needs a value") }
-            return arguments[index]
-        }
-        func integer(_ flag: String) throws -> Int {
-            guard let number = Int(try value(flag)), number > 0 else { throw ParseError(description: "\(flag) needs a positive integer") }
-            return number
-        }
-        while index < arguments.count {
-            let flag = arguments[index]
-            switch flag {
-            case "--model": options.model = (try value(flag) as NSString).expandingTildeInPath
-            case "--ctx": options.ctx = try integer(flag)
-            case "--prompt-tokens": options.promptTokens = try integer(flag)
-            case "--gen-tokens": options.genTokens = try integer(flag)
-            case "--reps": options.reps = try integer(flag)
-            case "--lmstudio": options.lmstudio = true
-            case "--run": options.run = try value(flag)
-            case "--note": options.note = try value(flag)
-            case "--name": options.name = try value(flag)
-            case "--lmstudio-model": options.lmstudioModel = try value(flag)
-            case "--out": options.out = try value(flag)
-            case "--tools": options.tools = true
-            case "--followup": options.followUp = true
-            case "--engine":
-                let engine = try value(flag)
-                guard engine == "gguf" || engine == "mlx" else { throw ParseError(description: "--engine must be gguf or mlx") }
-                options.engine = engine
-            default: throw ParseError(description: "unknown argument \(flag)")
-            }
-            index += 1
-        }
-        guard !options.model.isEmpty else { throw ParseError(description: "--model is required") }
-        guard !(options.engine == "mlx" && options.followUp) else { throw ParseError(description: "--followup runs on the GGUF engine only") }
-        return options
-    }
-
-    var scenarioName: String {
-        let short = name ?? URL(fileURLWithPath: model).deletingPathExtension().lastPathComponent
-        let base = (engine == "mlx" ? "mlx-chat-" : "gguf-chat-") + short.lowercased().replacingOccurrences(of: " ", with: "-")
-        return followUp ? base + (tools ? "-turns-tools" : "-turns-chatonly") : base
-    }
-}
-
 struct BismuthRep {
     var ttftMs: Double
     var tokensPerSecond: Double
     var promptTokensPerSecond: Double
     var promptTokens: Int
     var generatedTokens: Int
+    var draftedTokens: Int?
+    var acceptedTokens: Int?
+}
+
+/// What one Bismuth run measured.
+struct BismuthRun {
+    var load: Double
+    var reps: [BismuthRep]
+    var peakMB: Double
+    var residentMB: Double
+    /// Whether the engine said at load that it started MTP, why `--mtp auto` did not ask for it, and the engine's stderr
+    /// (`--mtp auto` only).
+    var mtpLoaded = false
+    var mtpReason: String?
+    var dflashLoaded = false
+    var dflashReason: String?
+    var stderr = ""
 }
 
 /// Highest `ri_phys_footprint` (excludes mmapped weights) and `ri_resident_size` seen for one process, sampled on a timer.
@@ -141,7 +76,7 @@ enum BenchRunner {
         return "Run \(rep + 1)-\(tag).\n" + String(repeating: sentence, count: repeats) + "Now write a very long story about the fox."
     }
 
-    static func runBismuth(_ options: BenchOptions, prompts: [String]) async throws -> (load: Double, reps: [BismuthRep], peakMB: Double, residentMB: Double) {
+    static func runBismuth(_ options: BenchOptions, prompts: [String]) async throws -> BismuthRun {
         let engine: URL
         if options.engine == "mlx" {
             guard let url = EngineLocator.mlxEngineURL() else {
@@ -154,6 +89,8 @@ enum BenchRunner {
             }
             engine = url
         }
+        let decision = options.mtp
+            ? BenchMTP.decide(modelPath: options.model, contextLength: options.ctx, kvCache: .f16, budget: .current()) : nil
         let client = EngineClient(executable: engine)
         Cleanup.shared.add { await client.stop() }
         let sampler = FootprintSampler()
@@ -161,30 +98,67 @@ enum BenchRunner {
             _ = try await client.start()
             guard let pid = await client.processID else { throw BenchRunError("engine has no process id") }
             sampler.start(pid: pid)
-            let loaded = try await client.load(LoadParams(path: options.model, contextLength: options.ctx, kvCache: .f16, gpuLayers: -1))
+            let loaded = try await client.load(LoadParams(path: options.model, contextLength: options.ctx, kvCache: .f16, gpuLayers: -1,
+                                                          mtp: decision?.params,
+                                                          dflash: options.dflash.map { DFlashParams(path: $0) }))
+            if options.warmup {
+                _ = try await reply(client, id: "bench-warmup", prompt: "Say hello in one short sentence.",
+                                    maxTokens: warmupTokens, options: options)
+            }
             var reps: [BismuthRep] = []
             for (index, prompt) in prompts.enumerated() {
-                let params = GenerateParams(
-                    requestID: "bench-\(index)", messages: [WireMessage(role: "user", content: prompt)],
-                    sampling: Sampling(temperature: 0, topP: 1, topK: 1, minP: 0, seed: seed, maxTokens: options.genTokens, ignoreEOS: true),
-                    thinking: false)
-                var result: GenerateResult?
-                for try await event in await client.generate(params) {
-                    if case .finished(let finished) = event { result = finished }
-                }
-                guard let result else { throw BenchRunError("generate ended without a result") }
+                let result = try await reply(client, id: "bench-\(index)", prompt: prompt, maxTokens: options.genTokens, options: options)
                 reps.append(BismuthRep(ttftMs: result.timeToFirstTokenMs, tokensPerSecond: result.tokensPerSecond,
                                        promptTokensPerSecond: result.promptTokensPerSecond,
-                                       promptTokens: result.promptTokens, generatedTokens: result.generatedTokens))
+                                       promptTokens: result.promptTokens, generatedTokens: result.generatedTokens,
+                                       draftedTokens: result.draftedTokens, acceptedTokens: result.acceptedTokens))
+            }
+            var run = BismuthRun(load: loaded.loadMilliseconds, reps: reps, peakMB: 0, residentMB: 0)
+            if options.mtp || options.dflash != nil {
+                run.dflashLoaded = loaded.dflashActive == true
+                run.dflashReason = loaded.dflashFailure
+                run.mtpLoaded = loaded.mtpActive == true
+                run.mtpReason = decision?.reason
+                run.stderr = await echoStderr(client)
             }
             await sampler.stop()
             await client.stop()
-            return (loaded.loadMilliseconds, reps, sampler.peakMB, sampler.peakResidentMB)
+            run.peakMB = sampler.peakMB
+            run.residentMB = sampler.peakResidentMB
+            return run
         } catch {
+            _ = await echoStderr(client)
             await sampler.stop()
             await client.stop()
             throw error
         }
+    }
+
+    /// Copies what the engine wrote to stderr to the bench's, and returns it. Empty once the engine is gone.
+    private static func echoStderr(_ client: EngineClient) async -> String {
+        // It is read on another thread: give its last lines a moment.
+        try? await Task.sleep(for: .milliseconds(300))
+        let text = await client.helperStderrTail
+        FileHandle.standardError.write(Data("--- engine stderr ---\n\(text)--- end of engine stderr ---\n".utf8))
+        return text
+    }
+
+    static let warmupTokens = 32
+
+    private static func reply(_ client: EngineClient, id: String, prompt: String, maxTokens: Int,
+                              options: BenchOptions) async throws -> GenerateResult {
+        let sampled = options.sampled
+        let params = GenerateParams(
+            requestID: id, messages: [WireMessage(role: "user", content: prompt)],
+            sampling: Sampling(temperature: sampled ? 0.7 : 0, topP: sampled ? 0.95 : 1, topK: sampled ? 20 : 1, minP: 0,
+                               seed: seed, maxTokens: maxTokens, ignoreEOS: true),
+            thinking: options.thinking)
+        var result: GenerateResult?
+        for try await event in await client.generate(params) {
+            if case .finished(let finished) = event { result = finished }
+        }
+        guard let result else { throw BenchRunError("generate ended without a result") }
+        return result
     }
 
     static func run(_ options: BenchOptions) async throws -> Bool {
@@ -193,7 +167,7 @@ enum BenchRunner {
         let reference = LMStudioReference()
         if options.lmstudio { try reference.prepare() }
         Cleanup.shared.add { await reference.cleanup() }
-        let prompts = (0..<options.reps).map { prompt(approximateTokens: options.promptTokens, rep: $0) }
+        let prompts = (0..<options.reps).map { options.filePrompt(rep: $0) ?? prompt(approximateTokens: options.promptTokens, rep: $0) }
         let bismuth = try await runBismuth(options, prompts: prompts)
         let ttft = BenchFormat.stats(bismuth.reps.map(\.ttftMs))
         let cold = BenchFormat.coldSplit(bismuth.reps.map(\.ttftMs)).cold
@@ -216,12 +190,14 @@ enum BenchRunner {
         report("bismuth prompt tok/s", promptTps)
         report("bismuth footprint excl. mmap MB", BenchFormat.stats([bismuth.peakMB]))
         report("bismuth resident MB", BenchFormat.stats([bismuth.residentMB]))
+        let mtp = reportMTP(options, bismuth)
+        metrics += mtp.metrics
         // Written now so an LM Studio failure cannot lose the Bismuth numbers; the complete line follows below.
         if options.lmstudio {
-            try append(options: options, load: load, metrics: metrics, notePrefix: "phase=bismuth ")
+            try append(options: options, load: load, metrics: metrics, notePrefix: "phase=bismuth " + mtp.note)
         }
 
-        var passed = true
+        var passed = mtp.passed
         var lmKey = ""
         if options.lmstudio {
             do {
@@ -253,7 +229,7 @@ enum BenchRunner {
                 let verdict = BenchFormat.verdict(bismuthTTFT: ttft.median, bismuthTPS: tps.median,
                                                   lmstudioTTFT: lmTtft.median, lmstudioTPS: lmTps.median)
                 print(verdict.line)
-                passed = verdict.passed
+                passed = passed && verdict.passed
             } catch {
                 await reference.cleanup()
                 throw error
@@ -261,8 +237,58 @@ enum BenchRunner {
         } else {
             print("no verdict (run with --lmstudio to compare)")
         }
-        try append(options: options, load: load, metrics: metrics, notePrefix: options.lmstudio ? "phase=complete lmstudio=\(lmKey) " : "")
+        try append(options: options, load: load, metrics: metrics, notePrefix: (options.lmstudio ? "phase=complete lmstudio=\(lmKey) " : "") + mtp.note)
         return passed
+    }
+
+    /// Prints what MTP did, and returns it for the history line. `passed` is false when a run asked for MTP cannot stand for
+    /// one with it.
+    private static func reportMTP(_ options: BenchOptions, _ run: BismuthRun) -> (metrics: [(String, BenchStats)], note: String, passed: Bool) {
+        // With `--dflash` the run is DFlash 2's; MTP is only its fallback.
+        let dflash = options.dflash != nil
+        let name = dflash ? "dflash" : "mtp"
+        let verdict = options.mtp || dflash
+            ? BenchMTP.verdict(active: dflash ? run.dflashLoaded : run.mtpLoaded, reason: dflash ? run.dflashReason : run.mtpReason,
+                               drafted: run.reps.map(\.draftedTokens), genTokens: options.genTokens, stderr: run.stderr,
+                               offPrefix: dflash ? BenchDFlash.offPrefix : BenchMTP.offPrefix)
+            : nil
+        let state = switch verdict {
+        case nil: "off"
+        case .fine: "on"
+        case .missing: "MISSING"
+        case .untrusted: "UNTRUSTED"
+        }
+        var note = "\(name)=\(state) sampling=\(options.sampled ? "0.7/20/0.95" : "greedy") thinking=\(options.thinking) warmup=\(options.warmup) "
+        if let file = options.promptFile { note += "prompt=\(URL(fileURLWithPath: file).lastPathComponent) " }
+        var metrics: [(String, BenchStats)] = [("\(name)Active", BenchFormat.stats([state == "on" || state == "UNTRUSTED" ? 1 : 0]))]
+        guard let verdict else {
+            print("mtp: off")
+            return (metrics, note, true)
+        }
+        if dflash ? run.dflashLoaded : run.mtpLoaded {
+            for (index, rep) in run.reps.enumerated() {
+                print("\(name) rep \(index + 1): accepted \(rep.acceptedTokens ?? 0) of \(rep.draftedTokens ?? 0) drafted")
+            }
+            let drafted = run.reps.reduce(0) { $0 + ($1.draftedTokens ?? 0) }
+            let accepted = run.reps.reduce(0) { $0 + ($1.acceptedTokens ?? 0) }
+            let share = drafted > 0 ? String(format: " (%.1f%%)", Double(accepted) / Double(drafted) * 100) : ""
+            let rereads = BenchMTP.rollbackRereads(inStderr: run.stderr)
+            print("\(name): loaded, accepted \(accepted) of \(drafted) drafted\(share)")
+            print("\(name) rollback re-reads: \(rereads) (expected 0)")
+            metrics += [
+                ("\(name)DraftedTokens", BenchFormat.stats(run.reps.map { Double($0.draftedTokens ?? 0) })),
+                ("\(name)AcceptedTokens", BenchFormat.stats(run.reps.map { Double($0.acceptedTokens ?? 0) })),
+                ("\(name)RollbackRereads", BenchFormat.stats([Double(rereads)])),
+            ]
+        }
+        switch verdict {
+        case .fine: return (metrics, note, true)
+        case .missing(let why):
+            print("WARNING: \(dflash ? "--dflash" : "--mtp auto"), but \(dflash ? "DFLASH 2" : "MTP") DID NOT RUN: \(why). "
+                  + "These are not numbers with \(dflash ? "DFlash 2" : "MTP").")
+        case .untrusted(let why): print("WARNING: the speed above is not to be trusted: \(why).")
+        }
+        return (metrics, note, false)
     }
 
     /// 1-minute load average, sampled before the run starts.

@@ -34,26 +34,28 @@ struct CommandLineInstallRow: Component {
         let hint = state == .installed ? install.pathHint : nil
         let failure = failure
         let loader = loginPath
-        VStack(alignment: .leading, spacing: Pixels(6)) {
-            Text(verbatim: "Command-line tool").font(size: 14).padding(Edges(top: Pixels(6), right: Pixels(0), bottom: Pixels(0), left: Pixels(0)))
-            HStack(spacing: Pixels(8)) {
-                if state != .installed {
-                    Button("Install `bismuth`") { run { try install.install() } }
-                        .disabled(!install.canInstall)
-                        .accessibilityIdentifier("settings-cli-button")
+        VStack(alignment: .leading, spacing: Pixels(4)) {
+            SettingsHeader("Command-line tool")
+            SettingsCard {
+                SettingsRow(title: "bismuth", status: failure ?? Self.stateLine(state),
+                            statusInk: failure == nil ? .mutedInk : .errorInk, statusID: "settings-cli-state") {
+                    HStack(spacing: Pixels(4)) {
+                        if state != .installed {
+                            IconButton(.save, help: "Install the bismuth command", id: "settings-cli-button",
+                                       isDisabled: !install.canInstall) { run { try install.install() } }
+                        }
+                        if install.linkIsOurs {
+                            IconButton(.remove, help: "Uninstall the bismuth command (removes ~/.local/bin/bismuth)",
+                                       id: "settings-cli-uninstall") { run { try install.uninstall() } }
+                        }
+                    }
                 }
-                if install.linkIsOurs {
-                    Button("Uninstall") { run { try install.uninstall() } }
-                        .accessibilityIdentifier("settings-cli-uninstall")
+                if let hint {
+                    SettingsRule()
+                    Text(verbatim: hint).font(size: 11).foregroundColor(.mutedInk).textSelection(.enabled)
+                        .padding(inset(0, 10))
+                        .accessibilityIdentifier("settings-cli-path-hint")
                 }
-                Text(verbatim: failure ?? Self.stateLine(state)).font(size: 12)
-                    .foregroundColor(failure == nil ? .mutedInk : .errorInk).lineLimit(2)
-                    .accessibilityIdentifier("settings-cli-state")
-                Spacer()
-            }
-            if let hint {
-                Text(verbatim: hint).font(size: 11).foregroundColor(.mutedInk).textSelection(.enabled)
-                    .accessibilityIdentifier("settings-cli-path-hint")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

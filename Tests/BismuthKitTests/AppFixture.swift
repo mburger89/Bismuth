@@ -1,6 +1,8 @@
 import BismuthCore
 @testable import BismuthKit
 import Foundation
+import MetalUI
+import MetalUITesting
 
 /// Writes synthetic GGUF files (header and key/value section only), copied minimal from BismuthCoreTests' fixture.
 enum GGUFWriter {
@@ -125,6 +127,22 @@ func waitUntil(timeout: Duration = .seconds(10), _ condition: @MainActor () -> B
     }
     return condition()
 }
+
+extension TestWindow {
+    /// `runUntil` for a window with a pulsing or counting row on screen. Such a row dirties the window a few times a second,
+    /// and on a loaded machine `runUntil`'s closing settle never sees it quiet. The limit only bounds a hang.
+    func waitWhilePulsing(timeout: Duration = .seconds(60), _ condition: () throws -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while true {
+            tick()
+            if try condition() { return }
+            if ContinuousClock.now >= deadline { throw PulsingWaitTimedOut(after: timeout) }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+}
+
+struct PulsingWaitTimedOut: Error { var after: Duration }
 
 /// A memory secret store that counts reads and can refuse to store chosen accounts.
 final class TestSecretStore: SecretStore, @unchecked Sendable {
@@ -304,7 +322,7 @@ final class AppFixture {
     /// Sends from the open chat and waits for the reply to end and be saved.
     func send(_ text: String) async {
         app.current?.send(text)
-        _ = await waitUntil { self.app.current?.isGenerating == false }
+        _ = await waitUntil(timeout: .seconds(60)) { self.app.current?.isGenerating == false }
         await app.flushSaves()
     }
 }

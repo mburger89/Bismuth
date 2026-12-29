@@ -58,6 +58,33 @@ import Testing
         #expect(gone)
     }
 
+    /// What this process ignores or blocks must not reach a child: it would outlive a stop's whole grace. Both launches,
+    /// and each signal that matters. The dispositions are process-wide, so they are put back as soon as the child is there.
+    @Test(arguments: [true, false])
+    func aChildStartsWithDefaultSignals(group: Bool) async throws {
+        for number in [SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGPIPE] {
+            var blocked = sigset_t(), before = sigset_t()
+            sigemptyset(&blocked)
+            sigaddset(&blocked, number)
+            let child: ServerProcess
+            do {
+                let disposition = signal(number, SIG_IGN)
+                // The mask is this thread's, and there is no suspension until it is back.
+                pthread_sigmask(SIG_BLOCK, &blocked, &before)
+                defer {
+                    pthread_sigmask(SIG_SETMASK, &before, nil)
+                    signal(number, disposition)
+                }
+                child = try ServerProcess(executable: "/bin/sleep", arguments: ["600"], environment: [:],
+                                          currentDirectory: URL(fileURLWithPath: NSTemporaryDirectory()), processGroup: group)
+            }
+            defer { kill(child.processIdentifier, SIGKILL) }
+            kill(child.processIdentifier, number)
+            let ended = await waitUntil(.seconds(10)) { !child.isRunning }
+            #expect(ended, "signal \(number)")
+        }
+    }
+
     @Test func ignoringSigtermIsKilledAfterGrace() async throws {
         let p = try launch("trap '' TERM; sleep 600", group: true)
         defer { kill(-p.processIdentifier, SIGKILL) }

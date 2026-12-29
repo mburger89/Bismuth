@@ -308,6 +308,12 @@ import UniformTypeIdentifiers
             try await f.chats.save(ChatRecord(id: other, title: "Other", createdAt: Date(), updatedAt: Date(),
                                               blocks: [StoredBlock(.user(id: "u", text: "hi"))]))
             await f.app.open(other)
+            // Kept while the chip is there, under its own row.
+            await f.app.open(session.id)
+            #expect(f.app.current === session)
+            #expect(FileManager.default.fileExists(atPath: folder.path))
+            model.attachments = []
+            await f.app.open(other)
             #expect(await waitUntil { !FileManager.default.fileExists(atPath: folder.path) })
         }
     }
@@ -399,6 +405,23 @@ import UniformTypeIdentifiers
             #expect(images.count == 1)
             #expect(images[0].recognizedText == nil)
             _ = await waitUntil { !session.isGenerating }
+        }
+    }
+
+    @Test func aFailedReadIsKeptAsUnreadableNotAsNoText() async throws {
+        try await withFixture { f in
+            let session = try await ready(f)
+            let model = session.ui.composer
+            model.recognizer = { _ in nil }
+            model.attach(data: Self.png(), typeHint: "image/png", name: "bad.png")
+            await settled(model)
+            let image = try #require(model.attachments.first)
+            #expect(image.textUnreadable == true && image.recognizedText == nil)
+            #expect(ImageThumbnail.help(image) == "The text in this picture couldn't be read.")
+            model.send()
+            _ = await waitUntil { !session.isGenerating && session.log.blocks.count >= 2 }
+            guard case .user(_, _, let images) = session.log.blocks[0] else { Issue.record("no user block"); return }
+            #expect(images.first?.textUnreadable == true)
         }
     }
 

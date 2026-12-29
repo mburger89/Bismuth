@@ -17,11 +17,109 @@ import Testing
             await f.app.refreshModels()
             let model = try f.model(name)
             let window = try TestWindow(size: Size(width: Pixels(500), height: Pixels(900))) {
-                VStack { ModelSettingsView(app: f.app, model: f.app.models.first { $0.id == model.id } ?? model) }
+                VStack { ModelSettingsView(app: f.app, model: f.app.models.first { $0.id == model.id } ?? model, onClose: {}) }
             }
             window.tick()
             window.tick()
             try await body(f, model, window)
+        }
+    }
+
+    /// The panel for `model` with an MTP layer (or none) and in `format`, whatever the file on disk says.
+    private func withPanel(mtp: MTPSource?, format: ModelFormat = .gguf,
+                           _ body: (AppFixture, ModelEntry, TestWindow) throws -> Void) async throws {
+        try await with { f, found, _ in
+            var model = found
+            model.mtp = mtp
+            model.format = format
+            let window = try TestWindow(size: Size(width: Pixels(500), height: Pixels(900))) {
+                VStack { ModelSettingsView(app: f.app, model: model, onClose: {}) }
+            }
+            window.tick()
+            window.tick()
+            try body(f, model, window)
+        }
+    }
+
+    private static let note = "Context length and KV cache apply the next time the model loads. Choose the model again to reload it."
+
+    @Test func mtpSwitchForAModelWithMTP() async throws {
+        try await withPanel(mtp: .builtIn) { _, _, window in
+            let toggle = try window.element(identifier: "mtp-toggle")
+            #expect(toggle.label == "Faster replies (MTP)")
+            let picker = try window.element(identifier: "kv-cache")
+            #expect(toggle.frame.minY.value >= picker.frame.maxY.value)
+            let note = try window.element(label: "Guesses a few words ahead. Uses a little more memory.")
+            #expect(note.frame.minY.value >= toggle.frame.maxY.value - 2)
+            _ = try window.element(label: "Context length, KV cache and faster replies apply the next time the model loads. "
+                                   + "Choose the model again to reload it.")
+        }
+    }
+
+    @Test func noMTPSwitchWithoutMTP() async throws {
+        try await withPanel(mtp: nil) { _, _, window in
+            #expect(!has(window, "mtp-toggle"))
+            _ = try window.element(label: Self.note)
+        }
+    }
+
+    @Test func noMTPSwitchForMLX() async throws {
+        try await withPanel(mtp: .builtIn, format: .mlx) { _, _, window in
+            #expect(!has(window, "mtp-toggle"))
+        }
+    }
+
+    @Test func clickingTheMTPSwitchSavesItAndMarksNothingCustom() async throws {
+        try await withPanel(mtp: .builtIn) { f, model, window in
+            for expected in [false, true] {
+                try window.click(window.element(identifier: "mtp-toggle"))
+                window.tick(); window.tick()
+                #expect(f.app.modelSettings(for: model).mtp == expected)
+                #expect(f.app.modelSettings(for: model).custom == [])
+            }
+        }
+    }
+
+    @Test func theCrossClosesThePanel() async throws {
+        try await with { f, model, _ in
+            await f.app.select(model: model)
+            let window = try TestWindow(size: Size(width: Pixels(1000), height: Pixels(900))) { VStack { TitleIsland(app: f.app) } }
+            window.tick(); window.tick()
+            try window.click(window.element(identifier: "model-settings"))
+            #expect(await waitUntil { window.tick(); return has(window, "model-settings-panel") })
+            let close = try window.element(identifier: "model-settings-close")
+            #expect(close.label == "Close model settings")
+            try window.click(close)
+            window.tick(); window.tick()
+            #expect(!f.app.settingsOpen)
+            #expect(!has(window, "model-settings-panel"))
+        }
+    }
+
+    /// A long name is cut off in the title; the help has all of it.
+    @Test func theTitleSaysTheWholeName() async throws {
+        let name = "A very long model name that cannot fit in the panel's title line, ending in 8bit"
+        try await with(name: name) { _, _, window in
+            let title = try window.element(identifier: "model-settings-name")
+            #expect(title.hint == name)
+        }
+    }
+
+    @Test func escapeClosesThePickerAndThePanel() async throws {
+        try await with { f, model, _ in
+            await f.app.select(model: model)
+            let window = try TestWindow(size: Size(width: Pixels(1000), height: Pixels(900))) { VStack { TitleIsland(app: f.app) } }
+            window.tick(); window.tick()
+            try window.click(window.element(identifier: "model-picker"))
+            #expect(await waitUntil { window.tick(); return has(window, "model-picker-list") })
+            window.typeKey(.escape)
+            window.tick(); window.tick()
+            #expect(!f.app.pickerOpen)
+            try window.click(window.element(identifier: "model-settings"))
+            #expect(await waitUntil { window.tick(); return has(window, "model-settings-panel") })
+            window.typeKey(.escape)
+            window.tick(); window.tick()
+            #expect(!f.app.settingsOpen)
         }
     }
 
@@ -53,6 +151,46 @@ import Testing
             f.app.setByHand(model, also: []) { $0.thinking = false }
             window.tick(); window.tick()
             #expect(text(window, "sampling-source") == "Recommended for Qwen3.6 (no thinking)")
+        }
+    }
+
+    @Test func thinkingToggleSavesTheSettingAndTheLabelFollows() async throws {
+        try await with { f, model, window in
+            let toggle = try window.element(identifier: "thinking-toggle")
+            #expect(toggle.label == "Thinking")
+            #expect(try toggle.frame.maxY.value <= window.element(identifier: "sampling-source").frame.minY.value)
+            for (thinking, mode, topP) in [(false, "no thinking", 0.8), (true, "thinking", 0.95)] {
+                try window.click(window.element(identifier: "thinking-toggle"))
+                window.tick(); window.tick()
+                #expect(f.app.modelSettings(for: model).thinking == thinking)
+                #expect(f.app.modelSettings(for: model).custom == [])
+                #expect(text(window, "sampling-source") == "Recommended for Qwen3.6 (\(mode))")
+                #expect(near(number(window, "top-p"), topP))
+            }
+            #expect(f.app.loadHistory.isEmpty)
+        }
+    }
+
+    /// The terminal and the phone set it on the chat (`/thinking on|off`): an open panel shows that.
+    @Test func aThinkingChangeFromTheChatShowsInTheOpenPanel() async throws {
+        try await with { f, model, window in
+            await f.app.select(model: model)
+            window.tick(); window.tick()
+            let session = try #require(f.app.current)
+            let before = try window.element(identifier: "thinking-toggle").value
+            session.thinking = false
+            window.tick(); window.tick()
+            #expect(try window.element(identifier: "thinking-toggle").value != before)
+            #expect(text(window, "sampling-source") == "Recommended for Qwen3.6 (no thinking)")
+            // It is for the next reply: no reload.
+            await f.app.select(model: model)
+            #expect(f.app.loadHistory.count == 1)
+        }
+    }
+
+    @Test func thinkingToggleForMLXToo() async throws {
+        try await withPanel(mtp: nil, format: .mlx) { _, _, window in
+            #expect(has(window, "thinking-toggle"))
         }
     }
 
@@ -96,7 +234,7 @@ import Testing
     }
 
     @Test func useRecommendedDisabledWhenNothingCustom() async throws {
-        try await with { f, model, window in
+        try await with { _, _, window in
             let before = try window.element(identifier: "use-recommended").isEnabled
             #expect(!before)
             try stepDown(window, "temperature")

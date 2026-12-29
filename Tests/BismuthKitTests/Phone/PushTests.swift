@@ -260,7 +260,7 @@ private struct Rig {
     @Test func payloadHasNoChatContent() async throws {
         let rig = Rig()
         defer { rig.cleanUp() }
-        try await withPhoneChat(rig, tool: "marker_tool") { f, client, session, _ in
+        try await withPhoneChat(rig, tool: "marker_tool") { _, client, session, _ in
             _ = await client.request(.send(text: "MARKER-9431 please", imagePaths: []))
             let event = await client.waitForEvent { if case .approvalNeeded = $0 { true } else { false } }
             guard case .approvalNeeded(let blockID, _, _)? = event else { Issue.record("no approval"); return }

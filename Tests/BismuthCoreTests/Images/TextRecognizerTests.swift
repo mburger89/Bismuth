@@ -93,9 +93,9 @@ import UniformTypeIdentifiers
         #expect(await TextRecognizer.recognize(url) == "")
     }
 
-    @Test func missingFileIsEmpty() async {
+    @Test func aMissingFileCannotBeRead() async {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("nope-\(UUID().uuidString).png")
-        #expect(await TextRecognizer.recognize(url) == "")
+        #expect(await TextRecognizer.recognize(url) == nil)
     }
 
     @Test func keepsCodeAsWritten() async throws {
@@ -193,9 +193,9 @@ import UniformTypeIdentifiers
         let url = try Self.writeTextImage(["let x = foo_bar(42)"], width: 1100, fontSize: 28)
         defer { try? FileManager.default.removeItem(at: url) }
         await TextRecognizer.gate.resetPeak()
-        let results = await withTaskGroup(of: String.self) { group in
+        let results = await withTaskGroup(of: String?.self) { group in
             for _ in 0..<8 { group.addTask { await TextRecognizer.recognize(url) } }
-            return await group.reduce(into: [String]()) { $0.append($1) }
+            return await group.reduce(into: [String?]()) { $0.append($1) }
         }
         #expect(results.count == 8)
         #expect(results.allSatisfy { $0 == "let x = foo_bar(42)" })
@@ -214,8 +214,8 @@ import UniformTypeIdentifiers
             defer { try? FileManager.default.removeItem(at: url) }
             let clock = ContinuousClock()
             var text = ""
-            let first = await clock.measure { text = await TextRecognizer.recognize(url) }
-            let second = await clock.measure { text = await TextRecognizer.recognize(url) }
+            let first = await clock.measure { text = await TextRecognizer.recognize(url) ?? "" }
+            let second = await clock.measure { text = await TextRecognizer.recognize(url) ?? "" }
             let exact = text == lines.joined(separator: "\n")
             print("PERF 5K OCR (5120x2880, \(Int(14 * scale)) px glyphs): first \(first), second \(second), exact=\(exact)")
             if scale == 3 { #expect(exact) }

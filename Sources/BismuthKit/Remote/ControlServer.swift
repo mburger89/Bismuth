@@ -71,6 +71,10 @@ public final class ControlServer {
     private var clients: [Int: Client] = [:]
     private var feeds: [UUID: ChatFeed] = [:]
     private var started = false
+    /// Tests change the chat here, after a send's pictures came in and before it checks the chat again.
+    var beforeSendGuard: (@MainActor () async -> Void)?
+    /// The same for a phone's model pick.
+    var beforePickGuard: (@MainActor () async -> Void)?
     /// The ordered path to the terminals for everything but request replies; made by `start()`.
     private var pump: EventPump?
 
@@ -244,7 +248,16 @@ public final class ControlServer {
         let phone = client.isPhone
         switch message.request {
         case .hello, .pair, .helloPhone: break
-        case .chats: reply(client, id, .chats(chatRows(await app.allChats(), currentID: phone ? ownChat(client)?.id : app.current?.id)))
+        case .chats:
+            // A terminal waiting for a reply to end learns how its last save went. Nothing suspends between this and the
+            // states read for the answer.
+            let chats = if !phone, let chat = app.current { await app.allChats(afterSaving: chat) } else { await app.allChats() }
+            if !phone {
+                // A quit cut this reply off: no answer, so the terminal sees the connection go instead.
+                if client.attached, app.current?.lastStopOrigin == .shutdown { return }
+                if observing { publishChanges() }  // and gets the flags first
+            }
+            reply(client, id, .chats(chatRows(chats, currentID: phone ? ownChat(client)?.id : app.current?.id)))
         case .models: reply(client, id, .models(modelRows()))
         case .open(let chatID):
             if phone {
@@ -280,7 +293,14 @@ public final class ControlServer {
         case .quit where phone:
             reply(client, id, .refused("Not supported."))
         case .quit:
+            let unsaved = await app.saveFailedChatsAgain()
+            guard unsaved == 0 else {
+                reply(client, id, .refused(AppModel.quitWarning(unsaved)))
+                return
+            }
             finish(client, id: id, .ok)
+            // A quit that still asks in the window has its answer: everything is saved now.
+            app.answerQuit(true)
             await app.shutdown()
             onQuit()
         case .send(let text, let imagePaths): reply(client, id, await send(text, imagePaths: imagePaths, from: client))
@@ -304,24 +324,11 @@ public final class ControlServer {
             reply(client, id, .ok)
         case .approve(let blockID, let always): reply(client, id, answerApproval(client, blockID) { $0.approve(blockID, always: always) })
         case .deny(let blockID): reply(client, id, answerApproval(client, blockID) { $0.deny(blockID) })
-        case .editCard(let edit):
-            session(of: client)?.updateCard { Self.apply(edit, to: &$0) }
-            reply(client, id, .ok)
-        case .clearTask:
-            session(of: client)?.clearTask()
-            reply(client, id, .ok)
-        case .undoClearTask:
-            if let session = session(of: client), session.canUndoClearTask {
-                session.undoClearTask()
-                reply(client, id, .ok)
-            } else {
-                reply(client, id, .line("Nothing to undo."))
-            }
-        case .thinking(let on):
-            session(of: client)?.thinking = on
-            reply(client, id, .ok)
+        case .editCard, .clearTask, .undoClearTask, .thinking:
+            reply(client, id, changeRequest(client, message.request))
         case .model(let name):
-            if phone, case let count = await runningRepliesStopped(by: name), count > 0 {
+            // An agent chat's pick is refused below, so there is nothing to ask about first.
+            if phone, ownChat(client)?.agent == nil, case let count = await runningRepliesStopped(by: name), count > 0 {
                 reply(client, id, .wouldStop(count: count))
             } else {
                 reply(client, id, runCommand("model", argument: name, in: session(of: client), for: client))
@@ -449,7 +456,9 @@ public final class ControlServer {
     /// A new chat for this phone only (an empty one it already has is reused).
     /// With `announce` the phone is told it moved (`chatSwitched`), for a `/new` typed in its composer.
     private func phoneNewChat(_ client: Client, announce: Bool = false) {
-        if let chat = ownChat(client), chat.log.blocks.isEmpty, !chat.isGenerating { return }
+        // A phone's new chat is a local one, so an empty agent chat is not reused.
+        if let chat = ownChat(client), chat.log.blocks.isEmpty, !chat.isGenerating, chat.agent == nil,
+           !chat.holdsUnsentInput { return }
         let previous = client.chat
         detach(client)
         client.attached = false
@@ -457,7 +466,7 @@ public final class ControlServer {
         client.chat = fresh
         updateObservation()
         if let previous { app.release(previous.id, by: client.holder) }
-        if announce { post(.chatSwitched(chatID: fresh.id, title: title(of: fresh)), to: [client]) }
+        if announce { post(.chatSwitched(chatID: fresh.id, title: fresh.shownTitle), to: [client]) }
     }
 
     private func phoneRequest(_ client: Client, _ request: RemoteRequest) async -> RemoteReply {
@@ -474,7 +483,7 @@ public final class ControlServer {
             app.stopReply(in: chatID)
             return .ok
         case .switchModel(let name, let stopRunning):
-            return await switchModel(name, stopRunning: stopRunning)
+            return await switchModel(name, stopRunning: stopRunning, from: client)
         case .forgetThisPhone:
             guard let device = client.deviceID else { return .refused("Not supported.") }
             // After this reply has been queued: removing the phone closes its connections.
@@ -494,18 +503,19 @@ public final class ControlServer {
         "This stops \(count) running \(count == 1 ? "reply" : "replies"). Switch from the model picker."
     }
 
-    /// How many running replies picking `query` would stop: 0 when nothing runs, the name matches no model, or that model is
-    /// already loaded as it would be.
-    private func runningRepliesStopped(by query: String) async -> Int {
+    /// How many running replies picking `query` would stop: 0 when none of a local model runs, the name matches no model, or
+    /// that model is already loaded as it would be. A pick says nothing to an agent's reply.
+    func runningRepliesStopped(by query: String) async -> Int {
         let name = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, case .model(let model) = RemoteCommandHost.resolveModel(name, in: app) else { return 0 }
-        let running = app.runningChatIDs.count
+        let running = app.liveSessions.filter { $0.isGenerating && $0.agent == nil }.count
         guard running > 0, !(await app.isCurrentlyLoaded(model)) else { return 0 }
         return running
     }
 
     /// A model pick from a phone. It stops every running reply, so with some running it asks first.
-    private func switchModel(_ name: String, stopRunning: Bool) async -> RemoteReply {
+    private func switchModel(_ name: String, stopRunning: Bool, from client: Client) async -> RemoteReply {
+        if let line = ownChat(client)?.localModelRefusal { return .refused(line) }
         let model: ModelEntry
         switch RemoteCommandHost.resolveModel(name, in: app) {
         case .model(let found): model = found
@@ -515,6 +525,9 @@ public final class ControlServer {
             let count = await runningRepliesStopped(by: name)
             if count > 0 { return .wouldStop(count: count) }
         }
+        await beforePickGuard?()
+        // The window can have given this chat to an agent while the count was read.
+        if let line = ownChat(client)?.localModelRefusal { return .refused(line) }
         Task { await app.select(model: model) }
         return .ok
     }
@@ -530,11 +543,14 @@ public final class ControlServer {
     private func send(_ draft: String, imagePaths: [String], uploads: [ImageUpload] = [],
                       from client: Client) async -> RemoteReply {
         guard let session = session(of: client) else { return .refused("No chat is open.") }
+        // Whose chat it was when this was sent: an empty one can change that in place while pictures come in.
+        let side = session.agent?.kind
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         var message = text
         switch SlashParse.parse(text, registry: .standard) {
         case .command(let name, let argument):
-            if client.isPhone, name == "model", let argument, case let count = await runningRepliesStopped(by: argument), count > 0 {
+            if client.isPhone, name == "model", session.agent == nil, let argument,
+               case let count = await runningRepliesStopped(by: argument), count > 0 {
                 return .refused(Self.stopsRunning(count))
             }
             return runCommand(name, argument: argument, in: session, for: client)
@@ -552,7 +568,8 @@ public final class ControlServer {
             for upload in uploads {
                 switch await ComposerModel.intake(upload.data, typeHint: upload.typeHint, name: nil, target: target) {
                 case .success(var image):
-                    image.recognizedText = await Self.recognizedText(in: target.store.url(chatID: target.chatID, file: image.file))
+                    let file = target.store.url(chatID: target.chatID, file: image.file)
+                    await Self.boundedRead(into: &image) { await TextRecognizer.recognize(file) }
                     images.append(image)
                 case .failure(let reason):
                     for image in images { ComposerModel.discard(image, target: target) }
@@ -572,7 +589,8 @@ public final class ControlServer {
                 }
             }
         }
-        guard self.session(of: client) === session else {
+        await beforeSendGuard?()
+        guard self.session(of: client) === session, session.agent?.kind == side else {
             if let target = session.attachmentTarget { for image in images { ComposerModel.discard(image, target: target) } }
             return .refused("The chat changed; send again.")
         }
@@ -592,6 +610,23 @@ public final class ControlServer {
         if let refusal = session.send(message, images: images, by: client.holder) {
             if let target = session.attachmentTarget { for image in images { ComposerModel.discard(image, target: target) } }
             return .refused(refusal)
+        }
+        return .ok
+    }
+
+    /// The task card's requests and `/thinking`: an agent chat has neither.
+    /// A phone gets it as a refusal: the released app shows only those, and turns its thinking switch over on anything else.
+    private func changeRequest(_ client: Client, _ request: RemoteRequest) -> RemoteReply {
+        let session = session(of: client)
+        if let line = session?.unavailableLine { return client.isPhone ? .refused(line) : .line(line) }
+        switch request {
+        case .editCard(let edit): session?.updateCard { Self.apply(edit, to: &$0) }
+        case .clearTask: session?.clearTask()
+        case .undoClearTask:
+            guard let session, session.canUndoClearTask else { return .line("Nothing to undo.") }
+            session.undoClearTask()
+        case .thinking(let on): session?.thinking = on
+        default: return .refused("Not supported.")
         }
         return .ok
     }
@@ -668,13 +703,13 @@ public final class ControlServer {
         switch await ComposerModel.intake(file: url, target: target, readsText: false) {
         case .failure(let error): return .failure(AttachError(error.userMessage))
         case .success(var image):
-            // Text is read for at most 3 s, for a video from its frames as for a picture; nil when not read by then.
+            // Text is read for at most 3 s, for a video from its frames as for a picture.
             if let clip = image.clip {
                 let chatID = target.chatID, store = target.store
-                image.recognizedText = await Self.boundedRead { (try? await VideoIntake.readText(clip, chatID: chatID, store: store)) ?? "" }
+                await Self.boundedRead(into: &image) { try? await VideoIntake.readText(clip, chatID: chatID, store: store) }
             } else {
                 let file = target.store.url(chatID: target.chatID, file: image.file)
-                image.recognizedText = await Self.boundedRead { await TextRecognizer.recognize(file) }
+                await Self.boundedRead(into: &image) { await TextRecognizer.recognize(file) }
             }
             return .success(image)
         }
@@ -685,28 +720,25 @@ public final class ControlServer {
         init(_ description: String) { self.description = description }
     }
 
-    /// The text in an image, waiting at most 3 s like the composer; nil when it is not read by then.
-    private static func recognizedText(in url: URL) async -> String? {
-        await boundedRead { await TextRecognizer.recognize(url) }
-    }
-
-    /// The result of `read`, waiting at most 3 s; the read is cancelled and nil returned when it is not done by then.
-    private static func boundedRead(_ read: @escaping @Sendable () async -> String) async -> String? {
+    /// Keeps the result of `read` on `image`, waiting at most 3 s like the composer; a read not done by then is
+    /// cancelled and leaves the image as not read.
+    private static func boundedRead(into image: inout ImageAttachment, _ read: @escaping @Sendable () async -> String?) async {
         let box = RecognitionBox()
         let reading = Task { box.finish(await read()) }
         let deadline = ContinuousClock.now + .seconds(3)
         while !box.isDone, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+        // Taken before the cancel: a cancelled read gives nil, which is not a failed one.
+        let result = box.result
         reading.cancel()
-        return box.text
+        if let result { image.keepText(result) }
     }
 
     private final class RecognitionBox: @unchecked Sendable {
         private let lock = NSLock()
-        private var value: String?
-        private var done = false
-        var isDone: Bool { lock.withLock { done } }
-        var text: String? { lock.withLock { value } }
-        func finish(_ text: String) { lock.withLock { value = text; done = true } }
+        private var value: String??
+        var isDone: Bool { lock.withLock { value != nil } }
+        var result: String?? { lock.withLock { value } }
+        func finish(_ text: String?) { lock.withLock { value = .some(text) } }
     }
 
     /// Answers an approval the first time only: the window or another terminal may have answered already.
@@ -801,21 +833,18 @@ public final class ControlServer {
     // MARK: - Snapshots and block fetches
 
     private func flags(of session: ChatSession) -> RemoteFlags {
-        RemoteFlags(generating: session.isGenerating, stopping: session.isStopping, compacting: session.isCompacting,
-                    thinking: session.thinking,
-                    compactionProgress: session.isCompacting ? Self.quantized(session.compactionProgress ?? 0) : nil,
-                    modelName: app.currentModel?.displayName, contextPercent: session.contextPercent,
-                    tokensPerSecond: session.replySpeed, pausedNoticeID: session.pausedNoticeID)
+        // An agent chat's status names the agent and has no figures; the local model's thinking is not its either.
+        let status = session.status
+        return RemoteFlags(generating: session.isGenerating, stopping: session.isStopping, compacting: session.isCompacting,
+                           thinking: session.agent == nil && session.thinking,
+                           compactionProgress: session.isCompacting ? Self.quantized(session.compactionProgress ?? 0) : nil,
+                           modelName: status.modelName, contextPercent: status.contextPercent,
+                           tokensPerSecond: status.tokensPerSecond, pausedNoticeID: session.pausedNoticeID)
     }
 
     /// Progress rounded down to a multiple of 0.05, so the phones hear of it in 5% steps.
     static func quantized(_ progress: Double) -> Double {
         (progress * 20 + 1e-9).rounded(.down) / 20
-    }
-
-    private func title(of session: ChatSession) -> String {
-        let first = session.log.blocks.first { if case .user = $0 { true } else { false } }
-        return ChatRecord.title(from: first.map { [StoredBlock($0)] } ?? [])
     }
 
     private func attach(_ client: Client, to session: ChatSession?, lastBlocks: Int) -> RemoteSnapshot? {
@@ -837,7 +866,7 @@ public final class ControlServer {
         let blocks = session.log.blocks
         let count = max(0, min(lastBlocks, blocks.count))
         let tail = blocks.suffix(count).map { remoteBlock($0, in: session) }
-        return RemoteSnapshot(chatID: session.id, title: title(of: session), modelName: app.currentModel?.displayName,
+        return RemoteSnapshot(chatID: session.id, title: session.shownTitle, modelName: session.status.modelName,
                               card: session.cardState.current, blocks: tail, hasMoreBefore: blocks.count > count,
                               flags: flags(of: session), permissionLevel: session.permissionLevel ?? app.permissionSettings.level,
                               loadLine: loadLine, sandboxOff: app.permissionSettings.scopes.sandbox ? nil : true,
@@ -966,6 +995,7 @@ public final class ControlServer {
             _ = app.awaitingApprovalChatIDs
             _ = app.currentModel
             for feed in phoneFeeds {
+                _ = feed.session.agent
                 _ = feed.session.isGenerating
                 _ = feed.session.isStopping
                 _ = feed.session.isCompacting
@@ -978,6 +1008,7 @@ public final class ControlServer {
                 _ = feed.session.cardState
             }
             if let session = app.current {
+                _ = session.agent
                 _ = session.isGenerating
                 _ = session.isStopping
                 _ = session.isCompacting
@@ -1021,7 +1052,7 @@ public final class ControlServer {
             lastCard = session?.cardState.current ?? TaskCard()
             // The clients' journals follow the window's chat only when they attach again (the snapshot comes with it).
             if let session {
-                let event = RemoteEvent.chatSwitched(chatID: session.id, title: title(of: session))
+                let event = RemoteEvent.chatSwitched(chatID: session.id, title: session.shownTitle)
                 let switched = attachedClients
                 post(event, to: switched)
                 for client in switched { detach(client) }

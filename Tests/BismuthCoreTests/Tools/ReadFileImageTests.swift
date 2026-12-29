@@ -28,7 +28,7 @@ import Foundation
     final class Saves: @unchecked Sendable {
         let lock = NSLock()
         var files: [URL] = []
-        var count: Int { lock.lock(); defer { lock.unlock() }; return files.count }
+        var isEmpty: Bool { lock.lock(); defer { lock.unlock() }; return files.isEmpty }
     }
 
     func images(canSee: Bool, saves: Saves = Saves(), fails: Bool = false) -> ToolImages {
@@ -154,7 +154,7 @@ import Foundation
         let out = try await read(file.path, context(images(canSee: true, saves: saves)))
         #expect(out.isError)
         #expect(out.imageForModel == nil)
-        #expect(saves.count == 0)
+        #expect(saves.isEmpty)
     }
 
     @Test func fakeImageExtensionReadsAsBefore() async throws {
@@ -166,7 +166,7 @@ import Foundation
         let bytes = Data([1, 0, 2, 0, 3])
         try bytes.write(to: notes.appendingPathComponent("x.jpg"))
         #expect(try await read(notes.appendingPathComponent("x.jpg").path, ctx).text == "Binary file, 5 bytes. Not shown.")
-        #expect(saves.count == 0)
+        #expect(saves.isEmpty)
     }
 
     @Test func imageOverIntakeLimitGetsBinaryNote() async throws {
@@ -179,7 +179,7 @@ import Foundation
         let saves = Saves()
         let out = try await read(file.path, context(images(canSee: true, saves: saves)))
         #expect(out.text == "Binary file, \(big.count) bytes. Not shown.")
-        #expect(saves.count == 0)
+        #expect(saves.isEmpty)
     }
 
     @Test func textOnlyContentMatchesAttachedImages() {

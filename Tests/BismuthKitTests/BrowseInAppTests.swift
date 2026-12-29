@@ -55,8 +55,8 @@ private func tinyJPEG() -> Data {
     return data as Data
 }
 
-private func openCall(_ url: String = "https://example.com/") -> String {
-    let data = try! JSONSerialization.data(withJSONObject: ["name": "web_open", "arguments": ["url": url]])
+private func openCall(_ url: String = "https://example.com/") throws -> String {
+    let data = try JSONSerialization.data(withJSONObject: ["name": "web_open", "arguments": ["url": url]])
     return "<tool_call>\n\(String(decoding: data, as: UTF8.self))\n</tool_call>"
 }
 
@@ -119,9 +119,9 @@ private func openCall(_ url: String = "https://example.com/") -> String {
         #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent(file).path))
         let saved = try await f.chats.load(session.id)
         #expect(saved.blocks.contains { if case .tool(_, let r) = $0 { r.snapshotFile == file } else { false } })
-        // The block stays collapsed: the thumbnail and the button show under the header all the same.
+        // The block stays collapsed: the thumbnail shows under the header all the same, the button in the opened step.
         try await window.runUntil { present(window, id: "snapshot-\(id)") }
-        #expect(present(window, id: "open-in-safari-\(id)"))
+        #expect(!present(window, id: "open-in-safari-\(id)"))
         #expect(!present(window, id: "tool-result-\(id)"), "the result text stays in the expanded body")
         // The decode lands off the main actor; the placeholder gives way to the image, and a click opens the sheet.
         try await window.runUntil { (try? window.element(label: "Page snapshot")) != nil }
@@ -160,8 +160,10 @@ private func openCall(_ url: String = "https://example.com/") -> String {
         _ = await waitUntil { !session.isGenerating }
         let (id, record) = try #require(records(session).first)
         #expect(record.status == .blocked)
-        try await window.runUntil { present(window, id: "open-in-safari-\(id)") }
+        try await window.runUntil { present(window, id: "block-header-\(id)") }
         #expect(!present(window, id: "snapshot-\(id)"))
+        try window.click(window.element(identifier: "block-header-\(id)"))
+        try await window.runUntil { present(window, id: "open-in-safari-\(id)") }
         await f.tearDown()
     }
 

@@ -8,7 +8,7 @@ public enum GGUFError: Error, Equatable {
 }
 
 /// Reads GGUF metadata (header and key/value section only) in pure Swift. Tensor data is never read; tensor infos are
-/// read only by ``lazyTensorBytes(url:architecture:)``.
+/// read only by ``lazyTensorBytes(url:architecture:)`` and ``hasTensor(suffix:url:)``.
 public enum GGUFReader {
     public static func read(url: URL) throws -> GGUFInfo {
         let (values, size) = try readValues(url: url, stopAt: nil)
@@ -66,12 +66,7 @@ public enum GGUFReader {
         var nextOffset: UInt64?  // the smallest offset above the marked tensor's, once it is known
         var offsets: [UInt64] = []  // offsets seen before the marked tensor, until it is found
         for _ in 0..<tensorCount {
-            let name = try input.string()
-            let dimensions = try input.uint32()
-            guard dimensions <= 8 else { throw GGUFError.truncated }
-            for _ in 0..<dimensions { _ = try input.uint64() }
-            _ = try input.uint32()  // type
-            let offset = try input.uint64()
+            let (name, offset) = try tensorInfo(&input)
             if let marked = markedOffset {
                 if offset > marked, offset < (nextOffset ?? .max) { nextOffset = offset }
             } else if name == lazyTensorName {
@@ -89,6 +84,32 @@ public enum GGUFReader {
         guard next > marked else { return 0 }
         let bytes = Int64(clamping: next - marked)
         return bytes > lazyMinimumBytes ? bytes : 0
+    }
+
+    /// Whether this file (one shard) has a tensor whose name ends in `suffix`.
+    public static func hasTensor(suffix: String, url: URL) throws -> Bool {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let size = try handle.seekToEnd()
+        try handle.seek(toOffset: 0)
+        var input = BufferedInput(handle: handle, fileSize: size)
+        let (tensorCount, _) = try parse(input: &input, stopAt: nil)
+        var remaining = tensorCount  // a corrupt count ends in `truncated` when the file runs out
+        while remaining > 0 {
+            if try tensorInfo(&input).name.hasSuffix(suffix) { return true }
+            remaining -= 1
+        }
+        return false
+    }
+
+    /// The next tensor info's name and data offset.
+    private static func tensorInfo(_ input: inout BufferedInput) throws -> (name: String, offset: UInt64) {
+        let name = try input.string()
+        let dimensions = try input.uint32()
+        guard dimensions <= 8 else { throw GGUFError.truncated }
+        for _ in 0..<dimensions { _ = try input.uint64() }
+        _ = try input.uint32()  // type
+        return (name, try input.uint64())
     }
 
     private static func readValues(url: URL, stopAt: String?) throws -> ([String: Value], UInt64) {

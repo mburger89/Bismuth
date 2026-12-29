@@ -91,28 +91,38 @@ struct ImageThumbnail: Component {
     let attachment: ImageAttachment
     let ui: ChatUIState
     @Environment(\.displayScale) var displayScale
+    private func thumbnail(_ bitmap: ImageBitmap?) -> some ElementGroup {
+        let attachment = attachment, ui = ui
+        let read = Self.help(attachment)
+        return Button { ui.imageSheet = ImageSheetItem(attachment: attachment) } label: {
+            if let bitmap {
+                let factor = Float(max(bitmap.width, bitmap.height)) / ImageThumbnails.thumbnailSide
+                Image(bitmap, scale: factor, label: Text(attachment.shownName))
+                    .frame(width: Pixels(Float(bitmap.width) / factor), height: Pixels(Float(bitmap.height) / factor))
+                    .clipped()
+            } else {
+                Color.markdownCodeFill
+                    .frame(width: Pixels(ImageThumbnails.thumbnailSide), height: Pixels(ImageThumbnails.thumbnailSide))
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(attachment.shownName)
+        .accessibilityIdentifier("image-thumb-\(attachment.id.uuidString)")
+        .help(read)
+    }
+
+    /// The text read from the picture, or that it couldn't be read.
+    static func help(_ attachment: ImageAttachment) -> String {
+        attachment.textUnreadable == true ? "The text in this picture couldn't be read." : attachment.recognizedText ?? ""
+    }
 
     var content: some ElementGroup {
         let attachment = attachment, ui = ui, scale = displayScale
         let key = attachment.id.uuidString
         let bitmap = ui.images.bitmaps[attachment.id]
         VStack(alignment: .leading, spacing: Pixels(2)) {
-            Button { ui.imageSheet = ImageSheetItem(attachment: attachment) } label: {
-                if let bitmap {
-                    let factor = Float(max(bitmap.width, bitmap.height)) / ImageThumbnails.thumbnailSide
-                    Image(bitmap, scale: factor, label: Text(attachment.name))
-                        .frame(width: Pixels(Float(bitmap.width) / factor), height: Pixels(Float(bitmap.height) / factor))
-                        .clipped()
-                } else {
-                    Color.markdownCodeFill
-                        .frame(width: Pixels(ImageThumbnails.thumbnailSide), height: Pixels(ImageThumbnails.thumbnailSide))
-                }
-            }
-            .buttonStyle(.plain)
-            .help(attachment.recognizedText ?? "")
-            .accessibilityLabel(attachment.name)
-            .accessibilityIdentifier("image-thumb-\(key)")
-            .onAppear { ui.images.loadThumbnail(attachment, scale: scale) }
+            thumbnail(bitmap)
+                .onAppear { ui.images.loadThumbnail(attachment, scale: scale) }
             if let sent = attachment.sentAsImage {
                 Text(verbatim: sent ? "seen" : "text only").font(size: 11).foregroundColor(.mutedInk)
                     .accessibilityIdentifier("image-badge-\(key)")
@@ -135,15 +145,18 @@ struct ImageSheet: Component {
             if let full {
                 // 960 px at 480 points: sharp on a 2x display.
                 let factor = Float(max(full.width, full.height)) / Self.width
-                Image(full, scale: factor, label: Text(attachment.name))
+                Image(full, scale: factor, label: Text(attachment.shownName))
                     .accessibilityIdentifier("image-full-\(attachment.id.uuidString)")
             } else {
                 Color.markdownCodeFill.frame(width: Pixels(Self.width), height: Pixels(300))
             }
-            Text(verbatim: attachment.name).font(size: 12).foregroundColor(.mutedInk).lineLimit(1)
-            Button("Close") { ui.imageSheet = nil }
-                .keyboardShortcut(.cancelAction)
-                .accessibilityIdentifier("image-sheet-close")
+            HStack(spacing: Pixels(8)) {
+                Text(verbatim: attachment.shownName).font(size: 12).foregroundColor(.mutedInk).lineLimit(1)
+                Spacer()
+                // Escape closes the sheet by itself, which does the same.
+                IconButton(.close, id: "image-sheet-close") { ui.imageSheet = nil }
+            }
+            .frame(width: Pixels(Self.width))
         }
         .padding(inset(16, 16))
         .onAppear { ui.images.loadFull(attachment) }

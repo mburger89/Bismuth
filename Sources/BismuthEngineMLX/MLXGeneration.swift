@@ -119,7 +119,10 @@ extension MLXGeneration {
                 try TokenIterator(input: input, model: context.model,
                                   parameters: MLXSampling.parameters(sampling), components: components)
             }
-            guard var iterator = prefilled.value else { return prefilled.stopped! }
+            guard var iterator = prefilled.value else {
+                guard let stopped = prefilled.stopped else { preconditionFailure("prefill gives a value or the stopped result") }
+                return stopped
+            }
             var decoder = MLXStreamDecoder(tokenizer: context.tokenizer, keepSpecialTokens: inkling)
             var translator = inkling ? InklingStreamTranslator() : nil
             var result = try run(
@@ -129,18 +132,14 @@ extension MLXGeneration {
                 finishDecode: { decoder.finish() },
                 isCancelled: isCancelled,
                 emit: { text in
-                    if translator != nil {
-                        let out = translator!.feed(text)
+                    if let out = translator?.feed(text) {
                         if !out.isEmpty { emit(out) }
                     } else {
                         emit(text)
                     }
                 },
                 start: started)
-            if translator != nil {
-                let rest = translator!.finish()
-                if !rest.isEmpty { emit(rest) }
-            }
+            if let rest = translator?.finish(), !rest.isEmpty { emit(rest) }
             result.imageTokens = imageTokens
             result.momentTokens = momentTokens
             return result

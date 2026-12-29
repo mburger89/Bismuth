@@ -77,7 +77,7 @@ private let notes = "## 0.2.0\n\n- Faster **startup**\n- Fixes a crash"
     // MARK: Views (a fixture app with the update model set)
 
     private func settingsWindow(_ f: AppFixture) throws -> TestWindow {
-        let w = try TestWindow(size: Size(width: Pixels(600), height: Pixels(800))) {
+        let w = try TestWindow(size: Size(width: SettingsWindowController.windowSize.width, height: Pixels(800))) {
             settingsWindowElement(SettingsWindowRoot(app: f.app, close: {}, gone: {}))
         }
         w.tick(); w.tick()
@@ -144,6 +144,40 @@ private let notes = "## 0.2.0\n\n- Faster **startup**\n- Fixes a crash"
             try window.click(window.element(identifier: "update-notes-close"))
             for _ in 0..<3 { window.tick() }
             #expect(!has(window, "update-notes"))
+        }
+    }
+
+    @Test func noUpdateTakesNoRoomAboveTheChatList() async throws {
+        try await withFixture { f in
+            let chat = ChatSummary(id: UUID(), title: "chat", updatedAt: Date())
+            @MainActor func rowTop() throws -> Float {
+                let window = try mainWindow(f)
+                f.app.chatList = [chat]
+                for _ in 0..<3 { window.tick() }
+                return try window.element(identifier: "chat-row-\(chat.id)").frame.minY.value
+            }
+            let without = try rowTop()
+            f.app.updates = started().1
+            #expect(try rowTop() == without)
+        }
+    }
+
+    @Test func theChatListStartsBelowTheBanner() async throws {
+        try await withFixture { f in
+            let (controller, model, _) = started()
+            f.app.updates = model
+            controller.readyToInstall(version: "0.2.0")
+            let window = try mainWindow(f)
+            f.app.chatList = (0..<60).map { ChatSummary(id: UUID(), title: "chat \($0)", updatedAt: Date()) }
+            for _ in 0..<3 { window.tick() }
+            let bottom = try window.element(identifier: "update-banner").frame.maxY.value
+            window.scroll(at: Point(x: Pixels(160), y: Pixels(400)), byDeltaX: 0, deltaY: -230)
+            for _ in 0..<3 { window.tick() }
+            let rows = try window.elements { $0.identifier?.hasPrefix("chat-row-") == true && $0.visibleFrame.size.height.value > 0 }
+            let cut = rows.filter { $0.visibleFrame.size.height.value < $0.frame.size.height.value - 1 }
+            #expect(!cut.isEmpty, "scrolled")
+            let top = try #require(rows.map(\.visibleFrame.minY.value).min())
+            #expect(top >= bottom - 0.5, "rows from \(top), banner to \(bottom)")
         }
     }
 

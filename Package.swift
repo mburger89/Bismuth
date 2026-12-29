@@ -10,6 +10,7 @@ let package = Package(
         .executable(name: "bismuth-engine-mlx", targets: ["bismuth-engine-mlx"]),
         .executable(name: "BismuthFakeEngine", targets: ["BismuthFakeEngine"]),
         .executable(name: "BismuthFakeMCP", targets: ["BismuthFakeMCP"]),
+        .executable(name: "BismuthFakeAgent", targets: ["BismuthFakeAgent"]),
         .executable(name: "bismuth-bench", targets: ["bismuth-bench"]),
         .executable(name: "bismuth-cli", targets: ["bismuth-cli"]),
     ],
@@ -55,11 +56,15 @@ let package = Package(
         .executableTarget(name: "bismuth-engine-mlx", dependencies: ["BismuthEngineMLX"]),
         .executableTarget(name: "BismuthFakeEngine", dependencies: ["BismuthCore"]),
         .executableTarget(name: "BismuthFakeMCP", dependencies: ["BismuthCore"]),
+        // Chats with Claude and Codex: starts the programs the user installed and reads their answers. No interface code.
+        .target(name: "BismuthAgents", dependencies: ["BismuthCore"]),
+        .executableTarget(name: "BismuthFakeAgent", dependencies: ["BismuthCore"]),
         .target(
             name: "BismuthKit",
             dependencies: [
                 "BismuthCore",
                 "BismuthBrowse",
+                "BismuthAgents",
                 .product(name: "MetalUI", package: "MetalUI"),
                 .product(name: "MetalUIMarkdown", package: "MetalUI"),
                 .product(name: "Sparkle", package: "Sparkle"),
@@ -74,7 +79,8 @@ let package = Package(
         .target(name: "BismuthTerminal", dependencies: ["BismuthCore"]),
         .executableTarget(name: "bismuth-cli", dependencies: ["BismuthTerminal", "BismuthCore"]),
         .executableTarget(name: "bismuth-bench", dependencies: ["BismuthCore", "BismuthBrowse"]),
-        .testTarget(name: "BismuthCoreTests", dependencies: ["BismuthCore"], exclude: ["Serve/Fixtures"]),
+        .testTarget(name: "BismuthCoreTests", dependencies: ["BismuthCore"], exclude: ["Serve/Fixtures", "Chat/Fixtures"]),
+        .testTarget(name: "BismuthAgentsTests", dependencies: ["BismuthAgents"], exclude: ["Scripts"]),
         .testTarget(name: "BismuthTerminalTests", dependencies: ["BismuthTerminal"]),
         .testTarget(name: "BismuthEngineCommonTests", dependencies: ["BismuthEngineCommon"]),
         .testTarget(name: "BismuthEngineMLXTests", dependencies: ["BismuthEngineMLX"]),
@@ -88,6 +94,7 @@ let package = Package(
             name: "BismuthKitTests",
             dependencies: [
                 "BismuthKit",
+                "BismuthAgents",
                 "BismuthTerminal",
                 .product(name: "MetalUITesting", package: "MetalUI"),
             ]

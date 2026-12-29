@@ -39,3 +39,10 @@ import Testing
         #expect(name("   ") == "An app")
     }
 }
+
+@Suite struct ServeClientNameSafetyTests {
+    @Test func aClientsOwnNameIsSpelledAndCut() {
+        #expect(ServeClientName.from(userAgent: "ev\u{202E}il/1.0", originator: nil) == "ev\\u{202E}il")
+        #expect(ServeClientName.from(userAgent: String(repeating: "x", count: 4_000), originator: nil).count == 40)
+    }
+}

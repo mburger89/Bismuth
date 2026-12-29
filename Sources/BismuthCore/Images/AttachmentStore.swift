@@ -64,6 +64,21 @@ public struct AttachmentStore: Sendable {
         }
     }
 
+    /// Moves the named files, and the scaled copies of each, into another chat's folder.
+    public func move(_ files: some Sequence<String>, from old: UUID, to new: UUID) throws {
+        let fm = FileManager.default
+        let source = directory(chatID: old), target = directory(chatID: new)
+        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        let names = (try? fm.contentsOfDirectory(atPath: source.path)) ?? []
+        // A clip's first frame is also its attachment's file, so a name may come twice.
+        for file in Set(files) {
+            try fm.moveItem(at: source.appendingPathComponent(file), to: target.appendingPathComponent(file))
+            for copy in names where copy.hasPrefix(file + ".model") {
+                try? fm.moveItem(at: source.appendingPathComponent(copy), to: target.appendingPathComponent(copy))
+            }
+        }
+    }
+
     /// The chats that have a folder here.
     public func chatIDs() -> [UUID] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []

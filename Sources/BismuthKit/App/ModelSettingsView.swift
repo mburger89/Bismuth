@@ -1,11 +1,13 @@
 import BismuthCore
 import MetalUI
 
-/// One model's settings, in a popover from the top bar. Context length and KV cache apply the next time the model loads; sampling and
-/// the system prompt apply to the next reply. The fit badge follows the edits.
+/// One model's settings, in a popover from the top bar. Context length, KV cache and the MTP switch apply the next time the model loads; Thinking,
+/// sampling and the system prompt apply to the next reply. The fit badge follows the edits.
 struct ModelSettingsView: Component {
     let app: AppModel
     let model: ModelEntry
+    /// The x: it closes whichever popover holds the panel.
+    let onClose: @MainActor () -> Void
 
     /// The context lengths offered: the common steps up to the model's own maximum, plus the current value.
     static func contextOptions(for model: ModelEntry, current: Int) -> [Int] {
@@ -17,6 +19,18 @@ struct ModelSettingsView: Component {
 
     static func contextLabel(_ tokens: Int) -> String {
         tokens >= 1024 && tokens % 1024 == 0 ? "\(tokens / 1024)K" : "\(tokens)"
+    }
+
+    /// Which settings wait for the next load.
+    private static func loadNote(format: ModelFormat, showsMTP: Bool) -> String {
+        let what = if format == .mlx {
+            "Context length applies"
+        } else if showsMTP {
+            "Context length, KV cache and faster replies apply"
+        } else {
+            "Context length and KV cache apply"
+        }
+        return "\(what) the next time the model loads. Choose the model again to reload it."
     }
 
     /// `field` marks the setting custom when it is changed by hand.
@@ -58,14 +72,21 @@ struct ModelSettingsView: Component {
                 next.custom = (next.custom ?? []).union([.presencePenalty])
                 app.updateSettings(next, for: model)
             })
+        let mtp = binding(\.mtp), dflash = binding(\.dflash), thinking = binding(\.thinking)
+        let showsMTP = model.format == .gguf && model.mtp != nil
+        let showsDFlash = KnownDrafter.matching(model) != nil
         let sourceLabel = RecommendedSettings.label(app.samplingSource(for: model), thinking: settings.thinking && app.canThink(for: model))
         let anyCustom = settings.custom?.isEmpty == false
+        let close = onClose
         ScrollView {
             VStack(alignment: .leading, spacing: Pixels(12)) {
                 HStack(spacing: Pixels(8)) {
-                    Text(verbatim: model.displayName).font(size: 14).lineLimit(1)
+                    Text(verbatim: model.shownName).font(size: 15).lineLimit(1).truncationMode(.middle)
+                        .help(model.shownName)
+                        .accessibilityIdentifier("model-settings-name")
                     Spacer()
                     if let badge = row.badge { FitBadge(kind: badge).equatable() }
+                    CloseButton(label: "Close model settings", id: "model-settings-close", action: close)
                 }
                 if let failure = app.settingsSaveError {
                     Text(verbatim: "Couldn\u{2019}t save these settings: \(failure)").font(size: 12).foregroundColor(.errorInk)
@@ -79,7 +100,7 @@ struct ModelSettingsView: Component {
                         .accessibilityIdentifier("memory-estimate")
                 }
                 // The title has its own line: beside seven segments it was squeezed until it broke mid-word.
-                Text(verbatim: "Context length").font(size: 12)
+                Text(verbatim: "Context length").font(size: 13)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("context-length-title")
                 Picker("Context length", selection: context) {
@@ -89,16 +110,31 @@ struct ModelSettingsView: Component {
                 .labelsHidden()
                 .accessibilityIdentifier("context-length")
                 if model.format != .mlx {
-                    Picker("KV cache", selection: kv) {
-                        ForEach(KVCacheType.allCases, id: \.self) { type in Text(verbatim: type.rawValue).tag(type) }
+                    HStack(spacing: Pixels(8)) {
+                        Text(verbatim: "KV cache").font(size: 13)
+                        Spacer()
+                        Picker("KV cache", selection: kv) {
+                            ForEach(KVCacheType.allCases, id: \.self) { type in Text(verbatim: type.rawValue).tag(type) }
+                        }
+                        .pickerStyle(.segmented)
+                        .accessibilityIdentifier("kv-cache")
+                        .labelsHidden()
                     }
-                    .pickerStyle(.segmented)
-                    .accessibilityIdentifier("kv-cache")
                 }
-                Text(verbatim: model.format == .mlx
-                     ? "Context length applies the next time the model loads. Choose the model again to reload it."
-                     : "Context length and KV cache apply the next time the model loads. Choose the model again to reload it.")
-                    .font(size: 11).foregroundColor(.mutedInk)
+                if showsMTP {
+                    VStack(alignment: .leading, spacing: Pixels(4)) {
+                        SettingsRow(title: "Faster replies (MTP)", isOn: mtp, id: "mtp-toggle", compact: true)
+                        Text(verbatim: "Guesses a few words ahead. Uses a little more memory.")
+                            .font(size: 12).foregroundColor(.mutedInk)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if showsDFlash { DFlashRow(app: app, model: model, isOn: dflash, fasterRepliesOn: settings.mtp) }
+                Text(verbatim: Self.loadNote(format: model.format, showsMTP: showsMTP || showsDFlash))
+                    .font(size: 12).foregroundColor(.mutedInk)
+                Color.markdownRule.frame(maxWidth: .infinity).frame(height: Pixels(1))
+                // Above the label: it changes which sampling values are recommended. It applies to the next reply.
+                SettingsRow(title: "Thinking", isOn: thinking, id: "thinking-toggle", compact: true)
                 HStack(spacing: Pixels(8)) {
                     // The label takes all the width the button leaves, and the row is as high as two lines of it, so the
                     // sliders below stay put when the label changes between one line and two.
@@ -110,6 +146,8 @@ struct ModelSettingsView: Component {
                         Spacer()
                     }
                     Button("Use recommended") { app.useRecommended(for: model) }
+                        .buttonStyle(CardButtonStyle())
+                        .cornerRadius(Pixels(8))
                         .disabled(!anyCustom)
                         .accessibilityIdentifier("use-recommended")
                 }
@@ -120,30 +158,30 @@ struct ModelSettingsView: Component {
                 sliderRow("Presence penalty", value: presence, range: 0...2, step: 0.05, id: "presence-penalty")
                 Stepper("Top K: \(settings.sampling.topK)", value: topK, in: 0...200)
                     .accessibilityIdentifier("top-k")
-                Text(verbatim: "System prompt").font(size: 12).foregroundColor(.mutedInk)
+                Text(verbatim: "System prompt").font(size: 13)
+                // The field draws its own edge, which the popover's white needs in light: no box behind it.
                 TextField("System prompt", text: prompt, axis: .vertical)
                     .lineLimit(2...6)
-                    .padding(inset(8, 6))
-                    .background(Color.chatFill)
-                    .cornerRadius(Pixels(6))
                     .accessibilityIdentifier("system-prompt")
             }
-            .padding(Pixels(14))
+            .padding(Pixels(8))   // with the popover's own 12, the drawing's 20
         }
         .frame(maxHeight: Pixels(520))
-        .frame(width: Pixels(400))
+        .frame(width: Pixels(376))
+        .presentationCornerRadius(Pixels(12))
         .accessibilityIdentifier("model-settings-panel")
+        .lineSpacing(TextSpacing.note)
     }
 
     @ElementBuilder
     private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double, id: String) -> some ElementGroup {
-        VStack(alignment: .leading, spacing: Pixels(2)) {
-            HStack {
-                Text(verbatim: title).font(size: 12)
-                Spacer()
-                Text(verbatim: String(format: "%.2f", value.wrappedValue)).font(size: 12).foregroundColor(.mutedInk)
-            }
-            Slider(value: value, in: range, step: step).accessibilityIdentifier(id)
+        HStack(spacing: Pixels(8)) {
+            Text(verbatim: title).font(size: 13).frame(width: Pixels(110), alignment: .leading)
+            Slider(value: value, in: range, step: step)
+                .accessibilityLabel(title)
+                .accessibilityIdentifier(id)
+            Text(verbatim: String(format: "%.2f", value.wrappedValue)).font(size: 12).foregroundColor(.mutedInk)
+                .frame(width: Pixels(36), alignment: .trailing)
         }
     }
 
@@ -168,10 +206,14 @@ struct ImageSupportRow: Component {
                     ProgressView(value: fraction)
                         .accessibilityIdentifier("image-support-progress")
                     Button("Cancel") { app.cancelImageSupport(for: model) }
+                        .buttonStyle(CardButtonStyle())
+                        .cornerRadius(Pixels(8))
                         .accessibilityIdentifier("cancel-image-support")
                 }
             default:
                 Button("Get image support") { app.getImageSupport(for: model) }
+                    .buttonStyle(CardButtonStyle())
+                    .cornerRadius(Pixels(8))
                     .accessibilityIdentifier("get-image-support")
                 if state == .failed {
                     Text(verbatim: "Download failed. Try again.").font(size: 12).foregroundColor(.errorInk)
@@ -179,5 +221,69 @@ struct ImageSupportRow: Component {
                 }
             }
         }
+    }
+}
+
+/// "Even faster" with DFlash 2, under the MTP switch, for a model the drafter fits: getting the file, then the switch and
+/// the file's delete button.
+struct DFlashRow: Component {
+    let app: AppModel
+    let model: ModelEntry
+    let isOn: Binding<Bool>
+    /// The MTP switch: with it off this one is greyed out and keeps its value.
+    let fasterRepliesOn: Bool
+
+    private static let title = "Even faster in English and code (DFlash 2)"
+
+    var content: some ElementGroup {
+        let app = app, model = model, isOn = isOn
+        let state = app.dflashState
+        let downloading = if case .downloading? = state { true } else { false }
+        let showsSwitch = app.dflashFilePresent && !downloading
+        VStack(alignment: .leading, spacing: Pixels(4)) {
+            // The file has to be there for a switch; until then the title stands alone over the button that gets it.
+            if showsSwitch {
+                SettingsRow(title: Self.title, isOn: isOn, id: "dflash-toggle", compact: true)
+                    .disabled(!fasterRepliesOn)
+            } else {
+                Text(verbatim: Self.title).font(size: 13)
+            }
+            // Visible, not help: it is what a person weighs before turning it on.
+            Text(verbatim: "Slower in some languages, such as German, Japanese and Chinese. Uses about 2 GB more memory.")
+                .font(size: 12).foregroundColor(.mutedInk)
+            if case .downloading(let fraction)? = state {
+                HStack(spacing: Pixels(8)) {
+                    ProgressView(value: fraction)
+                        .accessibilityIdentifier("dflash-progress")
+                    Button("Cancel") { app.cancelDFlashDrafter() }
+                        .buttonStyle(CardButtonStyle())
+                        .cornerRadius(Pixels(8))
+                        .accessibilityIdentifier("cancel-dflash")
+                }
+            } else if showsSwitch {
+                Button("Delete file") { app.deleteDFlashDrafter() }
+                    .buttonStyle(CardButtonStyle())
+                    .cornerRadius(Pixels(8))
+                    .disabled(app.dflashFileInUse)
+                    .accessibilityIdentifier("delete-dflash")
+                if let status = app.dflashStatus(for: model) { statusLine(status, color: .mutedInk) }
+            } else {
+                Button("Get it (\(Self.size))") { app.getDFlashDrafter(for: model) }
+                    .buttonStyle(CardButtonStyle())
+                    .cornerRadius(Pixels(8))
+                    .accessibilityIdentifier("get-dflash")
+                if state == .failed { statusLine("Download failed. Try again.", color: .errorInk) }
+                if state == .noSpace { statusLine("Not enough disk space.", color: .errorInk) }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The file's size in decimal gigabytes, as Finder shows it.
+    private static var size: String { String(format: "%.1f GB", Double(KnownDrafter.qwen38_27B.bytes) / 1e9) }
+
+    private func statusLine(_ line: String, color: Color) -> some ElementGroup {
+        Text(verbatim: line).font(size: 12).foregroundColor(color)
+            .accessibilityIdentifier("dflash-status")
     }
 }

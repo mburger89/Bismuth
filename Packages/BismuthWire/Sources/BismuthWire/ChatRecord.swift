@@ -126,12 +126,21 @@ public struct ChatRecord: Codable, Identifiable, Sendable, Equatable {
     public var taskCard: TaskCardState?
     /// Ids of user messages that were sent while the turn ran; nil in older files.
     public var steeredUserIDs: [String]?
+    /// When each sent message and each piece of a reply arrived, by block id; nil when no block has a time.
+    public var times: [String: Date]?
+    /// How long each thinking block took, in seconds, by block id; nil when none was measured.
+    public var thinkingSeconds: [String: Double]?
     /// True when the user collapsed this chat's tool pictures; nil otherwise.
     public var hidesToolPictures: Bool?
-    /// File format version; a file without one is version 1.
+    /// Set when this chat belongs to Claude or Codex; nil for a local chat.
+    public var agent: ChatAgent?
+    /// File format version; a file without one is version 1. A chat with an agent writes `agentVersion` in its place.
     public var version = ChatRecord.currentVersion
 
     public static let currentVersion = 1
+    /// The `version` of an agent chat's file. It is not a number, so a build that only knows numbers cannot load the file:
+    /// it skips it and leaves it alone, where it would otherwise continue the chat with a local model.
+    private static let agentVersion = "agent-2"
     public static let emptyTitle = "New Chat"
 
     public init(id: UUID = UUID(), title: String? = nil, createdAt: Date = Date(), updatedAt: Date? = nil,
@@ -178,7 +187,7 @@ public struct ChatRecord: Codable, Identifiable, Sendable, Equatable {
     /// Keys inside known blocks that this build does not know, by block id, written back unchanged.
     public var blockExtras: [String: [String: RawJSON]] = [:]
 
-    private enum CodingKeys: String, CodingKey { case id, title, createdAt, updatedAt, modelID, blocks, version, permissionLevel, taskCard, steeredUserIDs, hidesToolPictures }
+    private enum CodingKeys: String, CodingKey { case id, title, createdAt, updatedAt, modelID, blocks, version, permissionLevel, taskCard, steeredUserIDs, hidesToolPictures, agent, times, thinkingSeconds }
 
     private struct AnyKey: CodingKey {
         var stringValue: String
@@ -188,7 +197,7 @@ public struct ChatRecord: Codable, Identifiable, Sendable, Equatable {
         init?(intValue: Int) { nil }
     }
 
-    private static let knownTopKeys: Set<String> = ["id", "title", "createdAt", "updatedAt", "modelID", "blocks", "version", "permissionLevel", "taskCard", "steeredUserIDs", "hidesToolPictures"]
+    private static let knownTopKeys: Set<String> = ["id", "title", "createdAt", "updatedAt", "modelID", "blocks", "version", "permissionLevel", "taskCard", "steeredUserIDs", "hidesToolPictures", "agent", "times", "thinkingSeconds"]
     private static let knownBlockKeys: Set<String> = ["kind", "id", "text", "modelName", "noticeKind", "record", "images"]
 
     private enum Slot: Decodable {
@@ -219,11 +228,21 @@ public struct ChatRecord: Codable, Identifiable, Sendable, Equatable {
         createdAt = try c.decode(Date.self, forKey: .createdAt)
         updatedAt = try c.decode(Date.self, forKey: .updatedAt)
         modelID = try c.decodeIfPresent(String.self, forKey: .modelID)
-        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        if let text = try? c.decode(String.self, forKey: .version) {
+            guard text == Self.agentVersion else {
+                throw DecodingError.dataCorruptedError(forKey: .version, in: c, debugDescription: "newer file format")
+            }
+            version = Self.currentVersion
+        } else {
+            version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        }
+        agent = try c.decodeIfPresent(ChatAgent.self, forKey: .agent)
         permissionLevel = try c.decodeIfPresent(PermissionLevel.self, forKey: .permissionLevel)
         taskCard = try c.decodeIfPresent(TaskCardState.self, forKey: .taskCard)
         steeredUserIDs = try c.decodeIfPresent([String].self, forKey: .steeredUserIDs)
         hidesToolPictures = try c.decodeIfPresent(Bool.self, forKey: .hidesToolPictures)
+        times = try c.decodeIfPresent([String: Date].self, forKey: .times)
+        thinkingSeconds = try c.decodeIfPresent([String: Double].self, forKey: .thinkingSeconds)
         if case .object(let fields) = try RawJSON(from: decoder) {
             extraFields = fields.filter { !Self.knownTopKeys.contains($0.key) }
         }
@@ -246,11 +265,18 @@ public struct ChatRecord: Codable, Identifiable, Sendable, Equatable {
         try c.encode(createdAt, forKey: AnyKey("createdAt"))
         try c.encode(updatedAt, forKey: AnyKey("updatedAt"))
         try c.encodeIfPresent(modelID, forKey: AnyKey("modelID"))
-        try c.encode(max(version, 1), forKey: AnyKey("version"))
+        if let agent {
+            try c.encode(Self.agentVersion, forKey: AnyKey("version"))
+            try c.encode(agent, forKey: AnyKey("agent"))
+        } else {
+            try c.encode(max(version, 1), forKey: AnyKey("version"))
+        }
         try c.encodeIfPresent(permissionLevel, forKey: AnyKey("permissionLevel"))
         try c.encodeIfPresent(taskCard, forKey: AnyKey("taskCard"))
         try c.encodeIfPresent(steeredUserIDs, forKey: AnyKey("steeredUserIDs"))
         try c.encodeIfPresent(hidesToolPictures, forKey: AnyKey("hidesToolPictures"))
+        if let times, !times.isEmpty { try c.encode(times, forKey: AnyKey("times")) }
+        if let thinkingSeconds, !thinkingSeconds.isEmpty { try c.encode(thinkingSeconds, forKey: AnyKey("thinkingSeconds")) }
         for (key, value) in extraFields where !Self.knownTopKeys.contains(key) {
             try c.encode(value, forKey: AnyKey(key))
         }
@@ -270,7 +296,8 @@ public struct ChatRecord: Codable, Identifiable, Sendable, Equatable {
 extension ChatRecord {
     /// A block's own fields with the unknown ones written back in (the block's fields win).
     fileprivate static func merged(_ block: StoredBlock, _ extras: [String: RawJSON]) throws -> RawJSON {
-        let own = try JSONDecoder().decode(RawJSON.self, from: JSONEncoder().encode(block))
+        // The file's own encoder: a date in the block must be written as the reader takes it.
+        let own = try JSONDecoder().decode(RawJSON.self, from: ChatDates.encoder().encode(block))
         guard case .object(var fields) = own else { return own }
         fields.merge(extras) { mine, _ in mine }
         return .object(fields)
@@ -328,6 +355,17 @@ public enum ChatDates {
         fractional ? fractionalFormatter : wholeFormatter
     }
 
+    private static let writtenStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+
+    /// A date as a file holds it, or nil. The form the encoder writes takes a parser that is over 100 times as fast as the
+    /// formatter (a chat has a time for each message); rounded to the millisecond it gives the formatter's very value.
+    static func date(from text: String) -> Date? {
+        if text.utf8.count == 24, text.utf8.last == UInt8(ascii: "Z"), let date = try? writtenStyle.parse(text) {
+            return Date(timeIntervalSince1970: (date.timeIntervalSince1970 * 1000).rounded() / 1000)
+        }
+        return formatter(fractional: true).date(from: text) ?? formatter(fractional: false).date(from: text)
+    }
+
     /// The encoder chat files use: ISO-8601 dates with fractional seconds.
     public static func encoder() -> JSONEncoder {
         let e = JSONEncoder()
@@ -344,9 +382,7 @@ public enum ChatDates {
         let d = JSONDecoder()
         d.dateDecodingStrategy = .custom { decoder in
             let text = try decoder.singleValueContainer().decode(String.self)
-            if let date = formatter(fractional: true).date(from: text) ?? formatter(fractional: false).date(from: text) {
-                return date
-            }
+            if let date = date(from: text) { return date }
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "bad date"))
         }
         return d
@@ -357,10 +393,31 @@ public struct ChatSummary: Identifiable, Sendable, Equatable {
     public var id: UUID
     public var title: String
     public var updatedAt: Date
+    /// Whose chat it is; nil for a local one.
+    public var agent: AgentKind?
+    /// The last words of the chat: one line, without Markdown marks.
+    public var preview: String
+    /// The words around what a search found in a message; nil outside a search and when only the title matched.
+    public var match: SearchMatch?
 
-    public init(id: UUID, title: String, updatedAt: Date) {
+    public init(id: UUID, title: String, updatedAt: Date, agent: AgentKind? = nil, preview: String = "",
+                match: SearchMatch? = nil) {
+        self.preview = preview
+        self.match = match
         self.id = id
         self.title = title
         self.updatedAt = updatedAt
+        self.agent = agent
+    }
+}
+
+/// A piece of a message around a search hit; `range` counts the characters of `text` that matched.
+public struct SearchMatch: Sendable, Equatable {
+    public var text: String
+    public var range: Range<Int>
+
+    public init(text: String, range: Range<Int>) {
+        self.text = text
+        self.range = range
     }
 }

@@ -1,7 +1,7 @@
+import BismuthAgents
 import BismuthBrowse
 import BismuthCore
 import Foundation
-import Metal
 import Observation
 
 public enum LoadState: Equatable, Sendable {
@@ -38,11 +38,7 @@ public typealias ProjectorFetcher = @Sendable (KnownProjector, ModelEntry, @esca
 
 /// This Mac's memory limits, read from the system. The GPU working-set figure follows `iogpu.wired_limit_mb`, so asking again after the
 /// user raises the limit gives the new one.
-public func makeMemoryBudget() -> MemoryBudget {
-    let physical = ProcessInfo.processInfo.physicalMemory
-    let gpu = MTLCreateSystemDefaultDevice().map { UInt64($0.recommendedMaxWorkingSetSize) } ?? physical / 2
-    return MemoryBudget(physicalBytes: physical, gpuWorkingSetBytes: gpu)
-}
+public func makeMemoryBudget() -> MemoryBudget { .current() }
 
 /// The window's model: models and the loaded one, the chat list, and the open chat. The sidebar and top bar read this; only the chat
 /// column reads the streaming log (through `ChatSession`), so a streaming reply redraws the transcript and nothing else.
@@ -54,6 +50,10 @@ public final class AppModel {
     static let log = BismuthLog.logger(.ui)
     /// How often the partial text of a streaming reply is saved.
     @ObservationIgnored var autosaveInterval: Duration = .seconds(2)
+    /// A test holds or fails a chat's save here.
+    @ObservationIgnored var beforeSave: (@Sendable (ChatRecord) async throws -> Void)?
+    /// How many saves of each chat have ended, failed or not.
+    @ObservationIgnored private var savesEnded: [UUID: Int] = [:]
 
     /// The window's look. `glass` follows the Glass setting (read from the settings file in `start()`) and is forced off by
     /// `BISMUTH_GLASS=0`; everything else is Alloy's default style.
@@ -62,18 +62,24 @@ public final class AppModel {
                                      controlOpacity: AppearanceStyle.defaults.controlOpacity,
                                      controlBlur: AppearanceStyle.defaults.controlBlur,
                                      pillButtons: AppearanceStyle.defaults.pillButtons,
-                                     glass: AppearanceStyle.glassEnabledAtLaunch)
+                                     glass: false)
 
     public private(set) var models: [ModelEntry] = [] { didSet { familyCache = [:]; projectorSizes = [:] } }
     public private(set) var loadedModelID: String?
     /// The API client that loaded `loadedModelID` while the window had another model picked; nil after any chat load.
     public internal(set) var loadedForClient: String?
-    public private(set) var loadState: LoadState = .idle
-    public private(set) var chatList: [ChatSummary] = []
+    public internal(set) var loadState: LoadState = .idle
+    public internal(set) var chatList: [ChatSummary] = []
+    @ObservationIgnored let shownChats = ShownChats()
+    /// The search `chatList` was loaded for: headings and grouping follow it, not the text being typed.
+    private(set) var listQuery = ""
+    /// When each chat's current (or last) reply started: what orders Working and Needs you.
+    var replyStartTimes: [UUID: Date] = [:]
+    @ObservationIgnored let chatListMemo = ChatListMemo()
     /// Counts changes to the saved chats (a save, a delete, a rename), whatever the sidebar's search shows. The terminal
     /// watches this, not `chatList`, which a search filters.
     public private(set) var chatsRevision = 0
-    public private(set) var current: ChatSession?
+    public internal(set) var current: ChatSession?
     public private(set) var selectedModelID: String? {
         didSet { if selectedModelID != oldValue { clearStatusFigures() } }
     }
@@ -88,14 +94,117 @@ public final class AppModel {
     }
     public var pickerOpen = false {
         // The user may have raised the GPU limit since the last look: read the system's limits when the picker opens.
-        didSet { if pickerOpen && !oldValue { recheckBudget() } }
+        didSet {
+            guard pickerOpen && !oldValue else { return }
+            recheckBudget()
+            if agentsOn { Task { await refreshAgents() } }
+        }
     }
+    /// The picker dismissed by Escape or a press outside it.
+    func dismissPicker() {
+        pickerOpen = false
+    }
+
+    /// The search field at the top of the chat list. Closing it also ends the search.
+    private(set) var searchOpen = false
+    /// Counts closed searches: the chat list then starts at its top again.
+    private(set) var searchesClosed = 0
+    /// Counts requests to type in the search field, so ⌘F focuses it again while it is open.
+    private(set) var searchFocusRequest = 0
+
+    func openSearch() {
+        searchOpen = true
+        searchFocusRequest += 1
+    }
+
+    /// The keyboard goes back to the message box, unless it is in another field: closed by the mouse from outside the
+    /// search field, a task card's line or a message being edited keeps it.
+    func closeSearch(fromSearchField: Bool = false) {
+        searchOpen = false
+        searchesClosed += 1
+        searchText = ""
+        guard let ui = current?.ui, fromSearchField || (ui.cardTyping == nil && ui.editingID == nil) else { return }
+        ui.composer.requestFocus()
+    }
+
+    /// The chat list's width on screen: the title bar's buttons end where it does.
+    var sidebarWidth: Float = 320
+    /// Counts new days and changes of clock, time zone or locale: the list's "10:46" and "Sun" are written again then, with no timer.
+    private(set) var listDay = 0
+    @ObservationIgnored private let dayObservers = NotificationTokens()
+
+    /// Writes the list's times and limits again.
+    func refreshListTimes() { listDay += 1 }
+
+    private func observeDayChanges() {
+        for name in [Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange, .NSSystemClockDidChange,
+                     NSLocale.currentLocaleDidChangeNotification] {
+            dayObservers.observe(name) { [weak self] _ in
+                MainActor.assumeIsolated { self?.listDay += 1 }
+            }
+        }
+    }
+
     public var settingsOpen = false
     public var limitPrompt: LimitPrompt?
 
     @ObservationIgnored let engine: EngineClient
     /// The MLX helper, nil when this build doesn't include it.
     @ObservationIgnored let mlxEngine: URL?
+    // MARK: Claude and Codex (see `AppModel+Agents.swift`)
+
+    /// The switch; changed with `setAgentsOn`, read from the settings file in `start()`.
+    var agentsOn = false
+    var agentWebSearch = true
+    var codexModels: [AgentModel] = []
+    /// The file of the user's own notes that Codex sends, as of the last status check; nil when there is none.
+    var codexNotesFile: String?
+    /// Where each offered agent's program stands; empty with the switch off.
+    var agentStatus: [AgentKind: AgentStatus] = [:]
+    /// The usage limits each agent's program last reported (read with `limits(of:)`), and when it did.
+    var agentLimits: [AgentKind: [AgentLimit]] = [:]
+    /// When a full report last came; partial ones don't count.
+    var agentLimitsChecked: [AgentKind: Date] = [:]
+    /// When each limit's figure was last reported, by its name.
+    var agentLimitsReported: [AgentKind: [String: Date]] = [:]
+    var isCheckingCodexLimits = false
+    var isCheckingClaudeLimits = false
+    /// The installed Claude Code can be asked for its limits, as far as the last status check saw.
+    var claudeReportsUsage = false
+    /// The question about its version has had an answer.
+    var claudeVersionAnswered = false
+    /// A check's message reached a model: none is run again until Bismuth is restarted.
+    var claudeUsageBlocked = false
+    /// What the chat's ring and reached line read as now (tests move it).
+    @ObservationIgnored var limitClock: @Sendable () -> Date = { Date() }
+    /// The limit that turned down a chat's last reply (read with `limitReached(of:)`). Kept here, as an idle chat's session
+    /// is dropped; not saved.
+    var agentLimitsReached: [UUID: ReachedLimit] = [:]
+    @ObservationIgnored var codexLimitsCheck: Task<Void, Never>?
+    @ObservationIgnored var claudeLimitsCheck: Task<Void, Never>?
+    @ObservationIgnored var claudeVersionCheck: Task<Void, Never>?
+    /// When Claude was last asked, whatever came of it, and Codex when it last could not tell.
+    @ObservationIgnored var limitsAttempted: [AgentKind: Date] = [:]
+    /// The agents the picker, Settings and the status check know about.
+    @ObservationIgnored var offeredAgents = AgentKind.allCases
+    /// Makes the launcher, on first need. Under a test runner there is none unless the test gives one, so no test can find
+    /// or start a program installed on this Mac.
+    @ObservationIgnored var makeLauncher: @MainActor () -> AgentLauncher? = { nil }
+    @ObservationIgnored var launcher: AgentLauncher?
+    /// Makes a chat's connection to its agent; tests replace it.
+    @ObservationIgnored lazy var makeConversation: MakeConversation = { [weak self] agent, resume in
+        self?.programConversation(agent, resume: resume) ?? UnavailableConversation()
+    }
+    /// The status check running now, which later callers join, and a count that outdates it.
+    @ObservationIgnored var agentCheck: Task<Void, Never>?
+    @ObservationIgnored var agentCheckGeneration = 0
+    /// Conversations being closed, until their programs are gone.
+    @ObservationIgnored var closingConversations: [UUID: Task<Void, Never>] = [:]
+    /// How many conversations of a chat are still closing.
+    @ObservationIgnored var closingAgentChats: [UUID: Int] = [:]
+    /// Every chat that is live, for the agents' switch.
+    var liveSessions: [ChatSession] { registry.sessions }
+
     /// The terminal client's socket; nil until `start()` opens it.
     @ObservationIgnored private var controlServer: ControlServer?
     /// Tests turn it off so a started model leaves no socket behind.
@@ -108,6 +217,8 @@ public final class AppModel {
     public internal(set) var serveSettings = ServeSettings()
     /// Set when writing `serve.json` failed; the Serve tab shows it.
     public internal(set) var serveSaveError: String?
+    /// Counts the keys made, so that a copy of an old one no longer shows as copied.
+    var serveKeyRevision = 0
     /// Registers the app as a login item for "Open at login". Tests replace it with a fake.
     /// Whether the local server is listening now; closing the window keeps the app while it is.
     public var isServing: Bool {
@@ -194,7 +305,7 @@ public final class AppModel {
     @ObservationIgnored private var familyCache: [String: (family: ModelFamily?, canThink: Bool)] = [:]
     /// How many templates were scanned for `canThink` (a test reads it).
     @ObservationIgnored private(set) var templateScans = 0
-    @ObservationIgnored private var persistChain: Task<Void, Never>?
+    @ObservationIgnored var persistChain: Task<Void, Never>?
     @ObservationIgnored private var dirtySettings: [String: ModelSettings] = [:]
     @ObservationIgnored private var settingsDebounce: Task<Void, Never>?
     /// Low Power Mode and the thermal state, read when a read-ahead is considered (tests replace them).
@@ -207,8 +318,17 @@ public final class AppModel {
     @ObservationIgnored var powerObserver: (any NSObjectProtocol)?
     /// How long after the last settings edit the file is written (sliders and fields change many times a second).
     @ObservationIgnored var settingsDebounceDelay: Duration = .milliseconds(500)
+    /// What the loaded model was loaded with: the params, the MTP switch they were built with, and whether DFlash 2 was
+    /// wanted (both switches on and the file there).
+    @ObservationIgnored private var loadedWith: (params: LoadParams, mtpSwitch: Bool, dflashWanted: Bool)? {
+        didSet { if loadedWith == nil, loadedDrafting != nil { loadedDrafting = nil } }
+    }
+    /// What drafting the loaded model got; the settings panel reads it. Set after `loadedWith`, cleared with it.
+    private(set) var loadedDrafting: LoadedDrafting?
+    /// The load under way was given the drafter's file.
+    private(set) var loadingWithDFlash = false
     /// The params the loaded model was loaded with; a settings change that alters them makes choosing the model reload it.
-    @ObservationIgnored private(set) var loadedParams: LoadParams?
+    var loadedParams: LoadParams? { loadedWith?.params }
     @ObservationIgnored var queuedLoad: LoadRequest?
     @ObservationIgnored private var inFlightLoad: LoadRequest?
     @ObservationIgnored var draining = false
@@ -223,7 +343,7 @@ public final class AppModel {
     /// `model` is loaded with the settings it would load with now, and no load is running or waiting.
     func isLoadedWithCurrentSettings(_ model: ModelEntry) async -> Bool {
         guard loadedModelID == model.id, loadState == .idle, !isLoadingOrQueued else { return false }
-        return loadedParams == (await loadParams(for: model))
+        return await matchesLoadedParams(model)
     }
     @ObservationIgnored private var idleWaiters: [CheckedContinuation<Void, Never>] = []
     /// The models `performLoad` ran for, in order (tests count loads with it).
@@ -232,8 +352,18 @@ public final class AppModel {
     /// Per chat: the newest snapshot waiting to be written, and the one writer task that drains them in order.
     @ObservationIgnored private var queuedRecords: [UUID: ChatRecord] = [:]
     @ObservationIgnored private var writers: [UUID: Task<Void, Never>] = [:]
+    /// Chats whose last save failed: what was to be written, and the task that tries again while there is any.
+    @ObservationIgnored private var failedRecords: [UUID: ChatRecord] = [:]
+    @ObservationIgnored private(set) var saveRetry: Task<Void, Never>?
+    @ObservationIgnored var saveRetryInterval: Duration = .seconds(30)
+    /// The window's rows for chats with nothing sent but something in them (`AppModel+Drafts.swift`). In memory only.
+    var draftRows: [DraftRow] = []
+    /// What a quit asks while a chat can't be saved, and who waits for the answer (`AppModel+Quit.swift`).
+    var quitQuestion: String?
+    @ObservationIgnored public var presentQuitQuestion: (@MainActor (_ closingOthers: Bool) -> Bool)?
+    @ObservationIgnored var quitAnswers: [CheckedContinuation<Bool, Never>] = []
     /// Chats deleted this run: nothing may write them again.
-    @ObservationIgnored private var discarded: Set<UUID> = []
+    @ObservationIgnored private(set) var discarded: Set<UUID> = []
     /// Every chat that is open anywhere (the window, a phone) or running: one live session each.
     @ObservationIgnored private let registry = SessionRegistry()
     /// Chats with a reply running, and those among them waiting for a tool approval. The lists show these.
@@ -244,6 +374,8 @@ public final class AppModel {
     let turnLine = EngineTurnLine()
     /// The turn-line id of the window model pick that is waiting for the turn.
     private var pendingPick: UUID?
+    /// The turn the last pick got.
+    @ObservationIgnored private var pickHolds: UUID?
     /// The user's permission settings (`permissions.json`).
     @ObservationIgnored let permissions: PermissionsStore
     /// The Settings window's copy of the permission settings. Edits change it at once and reach the store behind
@@ -367,6 +499,7 @@ public final class AppModel {
             if session.contextPercent != nil { session.contextPercent = nil }
             if session.replySpeed != nil { session.replySpeed = nil }
             session.contextUsed = nil
+            session.contextFigure = nil
             session.contextMarks.reset()
         }
     }
@@ -395,6 +528,16 @@ public final class AppModel {
     /// How a projector is fetched. Replaced in tests; never touches the network there.
     @ObservationIgnored var projectorFetcher: ProjectorFetcher
     @ObservationIgnored let projectorsDirectory: URL
+    /// The DFlash 2 drafter's download, running or failed. It belongs to the file, not to one model (see `AppModel+DFlash.swift`).
+    var dflashState: DFlashFetchState?
+    /// Whether the drafter's file is there, whole. Kept here so a redraw never looks at the disk.
+    var dflashFilePresent = false
+    @ObservationIgnored var dflashTask: Task<Void, Never>?
+    /// Which download is the current one; a finished or cancelled older task must not touch the newer one's state.
+    @ObservationIgnored var dflashToken: UUID?
+    /// How the drafter is fetched. Replaced in tests; never touches the network there.
+    @ObservationIgnored var dflashFetcher: DFlashFetcher
+    @ObservationIgnored let draftersDirectory: URL
 
     /// True under `swift test`. XCTest sets `XCTestConfigurationFilePath` or `XCTestBundlePath`; Swift Testing runs in
     /// `swiftpm-testing-helper`, which sets neither (checked), so the process name counts too.
@@ -453,6 +596,9 @@ public final class AppModel {
         browseSession = session
         let data = dataDirectory ?? BismuthPaths.dataDirectory()
         self.dataDirectory = data
+        let drafters = BismuthPaths.draftersDirectory(environment: ["BISMUTH_DATA_DIR": data.path])
+        draftersDirectory = drafters
+        dflashFetcher = Self.dflashDownload(into: drafters)
         locationStore = ModelLocationStore(file: BismuthPaths.modelLocationsFile(environment: ["BISMUTH_DATA_DIR": data.path]))
         let snapshots = SnapshotStore(root: BismuthPaths.snapshotsDirectory(
             chatID: UUID(), environment: ["BISMUTH_DATA_DIR": data.path]).deletingLastPathComponent())
@@ -463,6 +609,7 @@ public final class AppModel {
         let home = toolHome ?? FileManager.default.homeDirectoryForCurrentUser
         self.toolHome = home
         answerImageLoader = AnswerImageLoader(store: attachmentStore, home: home, dataDirectory: data)
+        if !underTest { makeLauncher = { AgentLauncher(dataDirectory: data, home: home) } }
         mcpStore = MCPStore(file: BismuthPaths.mcpFile(environment: ["BISMUTH_DATA_DIR": data.path]))
         let secretStore = secrets ?? KeychainSecretStore()
         self.secrets = secretStore
@@ -481,6 +628,7 @@ public final class AppModel {
         let first = ChatSession(app: self)
         registry.add(first, heldBy: .window)
         current = first
+        observeDayChanges()
         session.onWait = { [weak self] chatID in
             Task { @MainActor in self?.sessionFor(chatID)?.browserWaiting(true) }
         }
@@ -516,6 +664,13 @@ public final class AppModel {
     public func start() async {
         appearance.glass = await settings.glass && AppearanceStyle.glassEnabledAtLaunch
         hideToolPicturesInNewChats = await settings.hideToolPicturesInNewChats
+        keepReadChats = await settings.keepReadChats
+        // Only the choices are read: no program is looked for until the picker, Settings or an agent chat opens.
+        agentsOn = await settings.agentsOn
+        agentWebSearch = await settings.agentWebSearch
+        codexModels = await settings.codexModels
+        // An app killed between the switch and the delete left files behind. The launch does not wait for them.
+        if !keepReadChats { Task { await clearSavedChats() } }
         await reloadPermissions()
         // The saved servers, with their cached tool lists. No server is started.
         await prepareMCP()
@@ -547,15 +702,28 @@ public final class AppModel {
         await select(model: model)
     }
 
-    /// Launch housekeeping, off the main thread: partial projector downloads, and attachment folders of chats that were
-    /// never saved (an image pasted into a chat that was then dropped).
+    /// Launch housekeeping, off the main thread: partial projector and drafter downloads, and attachment folders of chats
+    /// that were never saved (an image pasted into a chat that was then dropped).
     func sweepLeftovers() {
         let projectors = projectorsDirectory
-        Task.detached(priority: .utility) { ProjectorDownload.removeLeftovers(in: projectors) }
+        let drafters = draftersDirectory
+        Task.detached(priority: .utility) {
+            VerifiedDownload.removeLeftovers(in: projectors)
+            VerifiedDownload.removeLeftovers(in: drafters)
+        }
         // Image folders of API requests that a crash left behind. Only old ones: another Bismuth may be serving.
         let serveImages = FileManager.default.temporaryDirectory.appendingPathComponent("bismuth-serve", isDirectory: true)
         Task.detached(priority: .utility) { AppModel.sweepServeImages(root: serveImages) }
         Task { await sweepOrphanAttachments() }
+        // With the switch off `start()` deletes every save.
+        if keepReadChats { Task { await sweepSavedChats() } }
+    }
+
+    /// The chats that are saved, open or still being written; nil when the saved ones can't be listed, which must not read
+    /// as none. Decided on the main actor, after the awaits, so a chat opened meanwhile is in it.
+    func savedOrOpenChatIDs() async -> Set<UUID>? {
+        let saved = await store().fileIDs()
+        return saved?.union(writers.keys).union(queuedRecords.keys).union(registry.ids)
     }
 
     /// Deletes `Attachments/<id>` folders whose id is neither a saved chat nor a chat that is open or still being written.
@@ -600,28 +768,49 @@ public final class AppModel {
         await shutdownTask?.value
     }
 
+    /// How long a quit gives running replies to end before the helper is stopped.
+    static let replyStopLimit: Duration = .milliseconds(2500)
+    /// How long a quit waits for agents' programs to close, from its start.
+    static let agentCloseLimit: Duration = .milliseconds(2500)
+
     private func runShutdown() async {
         shutdownRuns += 1
+        // What the helper gets, over both stops below, for the saved chats.
+        var savingTime: Duration = .seconds(5)
         stopReadAhead()   // a read of the next prompt never delays the quit; the helper stop below ends it if it will not
         // Chats stop first: an API turn that ends must not hand the engine to a chat that is still waiting.
         let running = registry.sessions.filter(\.isGenerating)
         for session in running { session.stop(origin: .shutdown) }
+        // Agents' programs end alongside the replies, within the same limit.
+        let agentsDeadline = ContinuousClock.now + Self.agentCloseLimit
+        endAgentCheck()
+        // What an agent has written is queued for saving before its program is ended.
+        for session in running where session.agent != nil { persist(session) }
+        for session in registry.sessions { session.closeConversation() }
         let serving = serveHost
         stopServing()
         phoneHost.stop()
         await serving?.waitUntilIdle(within: .milliseconds(1000))
-        if await !waitForReplies(within: .milliseconds(2500)) {
-            for session in running { persist(session) }   // the partial text is queued before the helper is cut off
-            await engine.stop()
+        if await !waitForReplies(within: Self.replyStopLimit) {
+            for session in running {
+                session.placeHeldSteers()
+                persist(session)   // the partial text is queued before the helper is cut off
+            }
+            savingTime = await stopSavingHelper(within: savingTime)
             _ = await waitForReplies(within: .milliseconds(1000))
         }
+        updateSaveRetry()
+        await finishWrites()
+        for id in failedRecords.keys { retrySave(id) }
         await flushSaves()
         controlServer?.stop()
         controlServer = nil
         browseSession.release()
         stopFoundServers()
         await mcp.stopAll()
-        await engine.stop()
+        _ = await stopSavingHelper(within: savingTime)
+        await finishSavedChats()
+        await waitForClosedConversations(until: agentsDeadline)
         await readAhead?.task?.value   // the helper is gone, so a read ends at once
     }
 
@@ -709,6 +898,7 @@ public final class AppModel {
         }
         guard added == addedLocations else { return false }
         models = result.entries
+        refreshDFlashFile()
         locationStatus = result.locations
         return true
     }
@@ -814,6 +1004,40 @@ public final class AppModel {
         }
     }
 
+    /// Whether what a model has read of each chat is kept on disk (read in `start()`; see `AppModel+SavedChats.swift`).
+    var keepReadChats = true
+    /// The size of what is kept, as last read.
+    var savedChatsBytes: Int64 = 0
+    @ObservationIgnored var savedChats = SavedChatsWork()
+
+    /// Saves one setting behind the other settings writes, so a quit waits for it.
+    func saveSetting(_ write: @escaping @Sendable (SettingsStore) async throws -> Void) {
+        let previous = persistChain
+        let store = settings
+        persistChain = Task { @MainActor [weak self] in
+            await previous?.value
+            do { try await write(store) } catch {
+                Self.log.error("setting save failed")
+                self?.settingsSaveError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Saves the switch behind the other settings writes, so a quit waits for it.
+    func saveKeepReadChats(_ on: Bool) -> Task<Void, Never> {
+        let previous = persistChain
+        let store = settings
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            do { try await store.setKeepReadChats(on) } catch {
+                Self.log.error("saved-chats setting save failed")
+                self?.settingsSaveError = error.localizedDescription
+            }
+        }
+        persistChain = task
+        return task
+    }
+
     /// Chains one write of whatever is dirty after the previous write, so writes stay in order.
     private func enqueueSettingsWrite() {
         let previous = persistChain
@@ -848,11 +1072,11 @@ public final class AppModel {
         return FitEstimator.verdict(fitEstimate(info, model, s), budget: budget)
     }
 
-    private func fitEstimate(_ info: GGUFInfo, _ model: ModelEntry, _ s: ModelSettings) -> MemoryEstimate {
+    func fitEstimate(_ info: GGUFInfo, _ model: ModelEntry, _ s: ModelSettings) -> MemoryEstimate {
         var estimate = model.format == .mlx ? FitEstimator.estimateMLX(info, contextLength: s.contextLength)
             : FitEstimator.estimate(info, contextLength: s.contextLength, kvCache: s.kvCache)
         let projector = projectorFileBytes(model)
-        if projector > 0 { estimate.computeBytes += FitEstimator.projectorBytes(fileBytes: projector) }
+        estimate.addProjector(fileBytes: projector)
         return estimate
     }
 
@@ -860,7 +1084,7 @@ public final class AppModel {
     func projectorFileBytes(_ model: ModelEntry) -> UInt64 {
         guard let url = model.projectorURL else { return 0 }
         if let known = projectorSizes[url] { return known }
-        let size = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.uint64Value ?? 0
+        let size = ModelCatalog.fileBytes(at: url)
         projectorSizes[url] = size
         return size
     }
@@ -875,6 +1099,16 @@ public final class AppModel {
         guard let info = model.info else { return nil }
         let s = modelSettings(for: model)
         return fitEstimate(info, model, s)
+    }
+
+    /// The memory the loaded model takes, from what it was loaded with; its settings may have changed since.
+    var loadedEstimate: MemoryEstimate? {
+        guard let params = loadedParams, let model = models.first(where: { $0.id == loadedModelID }),
+              let info = model.info else { return nil }
+        var settings = modelSettings(for: model)
+        settings.contextLength = params.contextLength
+        settings.kvCache = params.kvCache
+        return fitEstimate(info, model, settings)
     }
 
     /// Why a model cannot be chosen or used right now, nil when it can: offline, or a part of a split model is missing.
@@ -910,6 +1144,7 @@ public final class AppModel {
             limitPrompt = LimitPrompt(model: model, requiredMB: mb)
             return
         }
+        leaveAgentChat()
         await select(model: model)
     }
 
@@ -923,7 +1158,7 @@ public final class AppModel {
         activeSwitches -= 1
         // The run stops of the switches held back the queues; once the last one is over, loaded or not, they send.
         guard activeSwitches == 0 else { return }
-        for session in registry.sessions { session.drainAfterModelSwitch() }
+        for session in registry.sessions where session.agent == nil { session.drainAfterModelSwitch() }
     }
 
     /// Model picks that have not finished yet (a newer pick may supersede an older one while it waits).
@@ -933,7 +1168,7 @@ public final class AppModel {
         guard row(for: model).disabledReason == nil else { return }
         selectedModelID = model.id
         // Already loaded with the settings it would load with now, and nothing pending: nothing to do (and a reply that is
-        // generating keeps going). Changed context length or KV cache reload it.
+        // generating keeps going). A changed context length, KV cache or MTP switch reloads it.
         if await isCurrentlyLoaded(model) { return }
         await stopAllRunning(origin: .modelSwitch)
         // The window's load waits for the engine turn, so it never cuts off an API request that is generating or loading.
@@ -946,13 +1181,22 @@ public final class AppModel {
         let got = await turnLine.take(holder, atFront: true)
         if pendingPick == holder.id { pendingPick = nil }
         guard got else { return }
+        pickHolds = holder.id
         defer { turnLine.release(holder.id) }
         // The wait can be long: a quit may have started (no load while the app exits), a newer pick may have superseded this
         // one, and an API load may have loaded it already.
         guard !isShuttingDown else { return }
         guard selectedModelID == model.id else { return }
         if await isCurrentlyLoaded(model) { return }
-        _ = await runLoad(model, notify: current, remember: true)
+        // What a load has to say is about the local model: not for an agent chat, which a phone's pick can find on the window.
+        _ = await runLoad(model, notify: current?.agent == nil ? current : nil, remember: true)
+    }
+
+    /// The name of the model a window pick is loading while it holds the engine; nil otherwise. A chat that waits behind it
+    /// says so.
+    var pickLoadingName: String? {
+        guard let pickHolds, turnLine.current?.id == pickHolds, case .loading(let name) = loadState else { return nil }
+        return name
     }
 
     /// The client a window model pick waits behind (its request holds the engine); nil when no pick waits. The top bar shows
@@ -966,8 +1210,30 @@ public final class AppModel {
     func isCurrentlyLoaded(_ model: ModelEntry) async -> Bool {
         if loadedModelID == model.id { await adoptLoadedModel(model.id) }
         guard loadedModelID == model.id, loadState == .idle, !draining, queuedLoad == nil else { return false }
-        return loadedParams == (await loadParams(for: model))
+        return await matchesLoadedParams(model)
     }
+
+    /// Whether `model` would load now as what is loaded was. Whether MTP or DFlash 2 is asked for counts only once its
+    /// switch has been changed (for DFlash 2 also once its file has come or gone): on its own it follows the memory limit,
+    /// which moves by itself, and a reload would stop a running reply.
+    private func matchesLoadedParams(_ model: ModelEntry) async -> Bool {
+        guard let loadedWith else { return false }
+        let s = modelSettings(for: model)
+        var wanted = params(for: model, with: s)
+        var loaded = loadedWith.params
+        if s.mtp != loadedWith.mtpSwitch, (wanted.mtp == nil) != (loaded.mtp == nil) { return false }
+        if dflashWanted(s) != loadedWith.dflashWanted, (wanted.dflash == nil) != (loaded.dflash == nil) { return false }
+        // The switch for read chats reaches a loaded model by message (`chats.saving`), never by a reload.
+        wanted.savedChats = nil
+        loaded.savedChats = nil
+        wanted.mtp = nil
+        loaded.mtp = nil
+        wanted.dflash = nil
+        loaded.dflash = nil
+        return loaded == wanted
+    }
+
+    private func dflashWanted(_ s: ModelSettings) -> Bool { s.mtp && s.dflash && dflashFilePresent }
 
     /// The model must be loaded before a reply: waits out a load in progress, then reloads the selected model after a crash or a
     /// failed load. Nil on success, else the message.
@@ -990,11 +1256,22 @@ public final class AppModel {
         }
     }
 
-    /// The params `model.load` is sent with: the model's settings.
+    /// The params `model.load` is sent with: the model's settings, and MTP when it fits too.
     func loadParams(for model: ModelEntry) async -> LoadParams {
-        let s = modelSettings(for: model)
-        return LoadParams(path: model.fileURL.path, contextLength: s.contextLength, kvCache: s.kvCache, gpuLayers: -1,
-                          projectorPath: model.projectorURL?.path)
+        params(for: model, with: modelSettings(for: model))
+    }
+
+    private func params(for model: ModelEntry, with s: ModelSettings) -> LoadParams {
+        LoadParams(path: model.fileURL.path, contextLength: s.contextLength, kvCache: s.kvCache, gpuLayers: -1,
+                          projectorPath: model.projectorURL?.path, mtp: mtpParams(for: model, s),
+                          dflash: dflashParams(for: model, s), savedChats: savedChatsParams(for: model))
+    }
+
+    /// MTP is asked for only when its switch is on and it fits beside the settings already chosen without it (`FitEstimator.mtpParams`).
+    func mtpParams(for model: ModelEntry, _ s: ModelSettings) -> MTPParams? {
+        guard s.mtp, model.format == .gguf, let source = model.mtp, let info = model.info else { return nil }
+        return FitEstimator.mtpParams(info, source: source, beside: fitEstimate(info, model, s), contextLength: s.contextLength,
+                                      kvCache: s.kvCache, budget: budget)
     }
 
     // MARK: - Image support
@@ -1049,7 +1326,7 @@ public final class AppModel {
         projectorTasks[id] = nil
         projectorStates[id] = nil
         guard selectedModelID == id, models.first(where: { $0.id == id })?.projectorURL != nil else { return }
-        while !runningChatIDs.isEmpty {
+        while registry.sessions.contains(where: { $0.isGenerating && $0.agent == nil }) {
             if Task.isCancelled { return }
             try? await Task.sleep(for: .milliseconds(50))
         }
@@ -1143,22 +1420,30 @@ public final class AppModel {
             if await engine.currentExecutable != helper {
                 await engine.setExecutable(helper)   // the other helper and its model are gone
                 loadedModelID = nil
-                loadedParams = nil
+                loadedWith = nil
             }
             let wasReady = await engine.state == .ready
             _ = try await engine.start()
             if wasReady, loadedModelID != nil { try await engine.unload() }
             loadedModelID = nil
-            loadedParams = nil
+            loadedWith = nil
             loadedImageMinTokens = 0
             loadedImageMaxTokens = Int.max
             loadedImageTokenPixels = ImagePolicy.defaultTokenPixels
             loadedMergesVideoFrames = nil
             imageCosts = [:]
-            let params = await loadParams(for: model)
+            // Read once: the switch can change while the load runs.
+            let chosen = modelSettings(for: model)
+            let params = params(for: model, with: chosen)
+            let wantsDFlash = dflashWanted(chosen)
+            loadingWithDFlash = params.dflash != nil
+            defer { loadingWithDFlash = false }
             let result = try await engine.load(params)
+            if model.format == .gguf { await savedChatsLoaded(params) }
             loadedModelID = model.id
-            loadedParams = params
+            loadedWith = (params, chosen.mtp, wantsDFlash)
+            loadedDrafting = LoadedDrafting(givenDFlash: params.dflash != nil, dflashActive: result.dflashActive,
+                                            mtpActive: result.mtpActive)
             loadedToolFormat = result.toolFormat
             loadedContextLength = result.contextLength
             loadedCanSeeImages = result.canSeeImages
@@ -1180,7 +1465,7 @@ public final class AppModel {
             return nil
         } catch {
             loadedModelID = nil
-            loadedParams = nil
+            loadedWith = nil
             loadedCanSeeImages = false
             loadedImageMinTokens = 0
             loadedImageMaxTokens = Int.max
@@ -1211,7 +1496,7 @@ public final class AppModel {
         imageCosts = [:]
         loadedForClient = nil
         loadedModelID = nil
-        loadedParams = nil
+        loadedWith = nil
         loadState = .idle
     }
 
@@ -1281,18 +1566,24 @@ public final class AppModel {
         let found = query.isEmpty ? await store.list() : await store.search(query)
         let unreadable = await store.unreadableCount
         if generation == listGeneration {
-            chatList = found
+            chatList = found.map(shownChats.shown)
+            listQuery = query
             unreadableChatCount = unreadable
         }
     }
 
     /// Every saved chat, newest first, whatever the sidebar's search shows (the terminal lists all of them).
-    func allChats() async -> [ChatSummary] { await store().list() }
+    func allChats() async -> [ChatSummary] { await store().list().map(shownChats.shown) }
 
     /// A fresh chat for the window; an open chat with nothing in it is reused. The chat it replaces keeps running if it
     /// has a reply going.
     public func newChat() {
-        if let current, current.log.blocks.isEmpty, !current.isGenerating { return }
+        if let current, current.log.blocks.isEmpty, !current.isGenerating, !current.holdsUnsentInput {
+            current.setAgent(nil)   // a new chat is always a local one, at the default level
+            current.permissionLevel = nil
+            draftRows.removeAll { $0.id == current.id }   // its words are gone
+            return
+        }
         let previous = current
         current = newSession(by: .window)
         if let previous { release(previous.id, by: .window) }
@@ -1300,6 +1591,7 @@ public final class AppModel {
 
     /// Opens a saved chat in the window. A chat that is live (running, or open on a phone) is the same session.
     public func open(_ id: UUID) async {
+        retrySave(id)
         guard current?.id != id else { return }
         guard let session = await holdSession(id, by: .window) else { return }
         // Another open may have landed during the wait.
@@ -1307,11 +1599,13 @@ public final class AppModel {
         let previous = current
         current = session
         if let previous { release(previous.id, by: .window) }
+        if session.agent != nil { Task { await refreshAgents() } }
     }
 
     /// The live session of a chat for `holder` (it is kept open until released), else the chat loaded from the store. Nil
     /// when the chat is not saved.
     func holdSession(_ id: UUID, by holder: SessionHolder) async -> ChatSession? {
+        retrySave(id)
         if let live = registry.hold(id, by: holder) { return live }
         // A save of this chat still being written must land before it is read back.
         await writers[id]?.value
@@ -1355,10 +1649,16 @@ public final class AppModel {
         }
     }
 
-    /// A session nobody holds and that is not generating is dropped; a chat with nothing sent leaves nothing behind.
+    /// A session nobody holds and that is not generating ends its agent's program. It is then dropped, unless it has
+    /// something that is nowhere else: a save that is not done or failed, or input not sent. A chat with nothing sent
+    /// leaves nothing behind.
     private func dropIfUnneeded(_ session: ChatSession) {
+        guard registry.session(session.id) === session else { return }
+        noteDraftRow(session)
         // A queue with messages in it keeps the session live: it still has them to send.
-        guard !registry.isHeld(session.id), !session.isGenerating, session.queue.isEmpty, registry.session(session.id) === session else { return }
+        guard !registry.isHeld(session.id), !session.isGenerating, session.queue.isEmpty else { return }
+        session.closeConversation()
+        guard writers[session.id] == nil, failedRecords[session.id] == nil, !session.holdsUnsentInput else { return }
         registry.remove(session.id)
         discardIfUnsaved(session)
     }
@@ -1372,12 +1672,40 @@ public final class AppModel {
     /// Stops every running reply and waits for each to end. A run stopped by a model switch writes its own "Stopped: the
     /// model changed." notice as it ends, while its session is still live.
     private func stopAllRunning(origin: ChatSession.StopOrigin) async {
-        let running = registry.sessions.filter(\.isGenerating)
+        // Another local model says nothing to an agent's reply.
+        let running = registry.sessions.filter { $0.isGenerating && (origin != .modelSwitch || $0.agent == nil) }
         for session in running { session.stop(origin: origin) }
         for session in running { await session.stopAndWait(origin: origin) }
     }
 
     static let modelChangedNotice = "Stopped: the model changed."
+
+    /// What a live chat's row says, with the name of who it waits for.
+    func rowActivity(_ session: ChatSession) -> ChatActivity {
+        var activity = session.activity
+        // The model's own words.
+        activity.step = activity.step.map(VisibleText.label)
+        // Read now, not from the stored value: the wait turns into a model's load without the chat hearing of it.
+        if let working = session.working {
+            activity.waits = working.wait == .otherChat
+            activity.doing = working.words
+            if case .loading = working.wait { activity.step = nil }
+        }
+        if activity.waits { activity.waitsFor = nameAhead(of: session) }
+        return activity
+    }
+
+    /// Whoever is directly ahead of the chat in the engine's line.
+    private func nameAhead(of session: ChatSession) -> String? {
+        let ahead: EngineTurnLine.Holder?
+        if let place = turnLine.waiting.firstIndex(where: { $0.id == session.turnID }) {
+            ahead = place > 0 ? turnLine.waiting[place - 1] : turnLine.current
+        } else {
+            ahead = turnLine.current?.id == session.turnID ? nil : turnLine.current
+        }
+        guard let ahead else { return nil }
+        return ahead.isChat ? registry.sessions.first { $0.turnID == ahead.id }?.shownTitle : ahead.label
+    }
 
     /// How a chat shows in the list.
     func rowState(for id: UUID) -> ChatRowState {
@@ -1396,16 +1724,26 @@ public final class AppModel {
     public func delete(_ id: UUID) async {
         discarded.insert(id)
         queuedRecords[id] = nil
+        failedRecords[id] = nil
+        updateSaveRetry()
+        draftRows.removeAll { $0.id == id }
+        // At once, and by itself: a hung helper may never let the reply end.
+        let forgetting = startForgetting(id)
         let running = registry.session(id)
         // Nothing waiting in the queue may send as the stopped reply ends.
         running?.dropQueue()
+        running?.ui.composer.cancelSend()
         if current?.id == id { current = newSession(by: .window) }
+        let closing = running?.closeConversation()
         await running?.stopAndWait()
         // A video still being added would save its frames again after the folder is gone.
         await running?.ui.composer.cancelAllPending()
         registry.remove(id)
+        replyStartTimes[id] = nil
+        setReached(nil, of: id)
         await writers[id]?.value
         do { try await store().delete(id) } catch { Self.log.error("chat delete failed") }
+        shownChats.forget(id)
         let snapshots = snapshotStore
         let attachments = attachmentStore
         let work = BismuthPaths.workDirectory(chatID: id, environment: ["BISMUTH_DATA_DIR": dataDirectory.path])
@@ -1415,7 +1753,9 @@ public final class AppModel {
             try? FileManager.default.removeItem(at: work)
         }.value
         saveFailedChatIDs.remove(id)
-        await refreshChatList()
+        await refreshChatList()   // the row goes without waiting for the helper
+        await closing?.value
+        await forgetting.value
     }
 
     /// Remembers what the engine counted for the images of a chat generate; ignored unless there is one count per path.
@@ -1452,9 +1792,16 @@ public final class AppModel {
 
     // MARK: - Sessions
 
+    /// Tells the helper that the chat's turn is over, so it can be saved.
+    func endTurn(chatID: UUID) async {
+        guard !discarded.contains(chatID) else { return }
+        await engine.turnEnded(chatID: chatID)
+    }
+
     func replyStarted(_ id: UUID) {
         activeReplies += 1
         sleepGuard.runStarted()
+        replyStartTimes[id] = Date()
         runningChatIDs.insert(id)
     }
 
@@ -1495,49 +1842,139 @@ public final class AppModel {
 
     /// Saves a chat: the snapshot is taken now, encoded and written by the store off the main actor. Saves of one chat are written
     /// in order, and only the newest waiting snapshot is written (a burst coalesces). Called on send, about every 2 s during a
-    /// reply, and when a reply ends; never per token.
-    func persist(_ session: ChatSession) {
+    /// reply, and when a reply ends; never per token. `updatedAt` is given when a failed save is tried again.
+    func persist(_ session: ChatSession, updatedAt: Date = Date()) {
         guard !discarded.contains(session.id),
               session.log.blocks.contains(where: { if case .user = $0 { true } else { false } }) else { return }
-        var record = ChatRecord(id: session.id, createdAt: session.createdAt, updatedAt: Date(),
-                                modelID: session.lastReplyModelID, blocks: session.log.blocks.map(StoredBlock.init))
+        var record = ChatRecord(id: session.id, createdAt: session.createdAt, updatedAt: updatedAt,
+                                modelID: session.lastReplyModelID,
+                                // A save that works makes its notice untrue, so none is ever written.
+                                blocks: session.log.blocks.filter { !ChatSession.isSaveNotice($0) }.map(StoredBlock.init))
         record.permissionLevel = session.permissionLevel
+        record.agent = session.agent
         // A chat that never had a card writes none, so older builds see the same file as before.
         record.taskCard = session.cardState.history.isEmpty ? nil : session.cardState
         record.steeredUserIDs = session.log.steeredUserIDs.isEmpty ? nil : session.log.steeredUserIDs.sorted()
         record.hidesToolPictures = session.toolPicturesStartHidden == true ? true : nil
-        queuedRecords[session.id] = record
-        guard writers[session.id] == nil else { return }
-        let id = session.id
+        record.times = session.log.times.isEmpty ? nil : session.log.times
+        record.thinkingSeconds = session.log.thinkingSeconds.isEmpty ? nil : session.log.thinkingSeconds
+        enqueue(record)
+    }
+
+    private func enqueue(_ record: ChatRecord) {
+        let id = record.id
+        queuedRecords[id] = record
+        guard writers[id] == nil else { return }
         writers[id] = Task { [weak self] in
             await self?.drainWrites(for: id)
         }
     }
 
+    /// Writes a chat whose last save failed again, unless something newer waits or is being written: a retry has the old
+    /// time.
+    private func retrySave(_ id: UUID) {
+        guard let record = failedRecords[id], queuedRecords[id] == nil, writers[id] == nil else { return }
+        if let session = registry.session(id) {
+            persist(session, updatedAt: record.updatedAt)
+        } else {
+            enqueue(record)
+        }
+    }
+
+    /// One task while any chat is unsaved, none otherwise. A running reply saves itself.
+    private func updateSaveRetry() {
+        guard !failedRecords.isEmpty, !isShuttingDown else {
+            saveRetry?.cancel()
+            saveRetry = nil
+            return
+        }
+        guard saveRetry == nil else { return }
+        saveRetry = Task { [weak self] in
+            while let interval = self?.saveRetryInterval {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self else { return }
+                for id in failedRecords.keys where registry.session(id)?.isGenerating != true { retrySave(id) }
+            }
+        }
+    }
+
     private func drainWrites(for id: UUID) async {
+        // A retry that fails again leaves the list as it was.
+        var changed = false
         while let record = queuedRecords.removeValue(forKey: id) {
             guard !discarded.contains(id) else { break }
             let store = await store()
             do {
+                try await beforeSave?(record)
                 try await store.save(record)
+                changed = true
+                failedRecords[id] = nil
                 noteSaved(id)
             } catch {
+                guard !discarded.contains(id) else { break }
+                changed = changed || failedRecords[id]?.updatedAt != record.updatedAt
+                failedRecords[id] = record
                 noteSaveFailed(id, error)
             }
+            savesEnded[id, default: 0] += 1
+            updateSaveRetry()
         }
         writers[id] = nil
-        await refreshChatList()
+        if let session = registry.session(id) { dropIfUnneeded(session) }
+        if changed || discarded.contains(id) { await refreshChatList() }
+        if chatList.contains(where: { $0.id == id }) { draftRows.removeAll { $0.id == id } }
+    }
+
+    /// Whether quitting now would lose something that could not be written.
+    public var hasUnsavedChats: Bool { !failedRecords.isEmpty }
+
+    /// Tries the failed saves once more and says how many chats still can't be saved.
+    func saveFailedChatsAgain() async -> Int {
+        guard hasUnsavedChats else { return 0 }
+        await finishWrites()
+        for id in failedRecords.keys { retrySave(id) }
+        await finishWrites()
+        return failedRecords.count
+    }
+
+    private func finishWrites() async {
+        while let writer = writers.values.first { await writer.value }
+    }
+
+    /// Waits for the saves of one chat that are pending now: not for later ones, and no longer once a reply is running.
+    func finishSaving(_ session: ChatSession) async {
+        let id = session.id
+        // The one being written and the one queued behind it, at most.
+        let last = savesEnded[id, default: 0] + (queuedRecords[id] == nil ? 1 : 2)
+        while writers[id] != nil, savesEnded[id, default: 0] < last, !session.isGenerating {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    /// The chats, with every save of `session` that was pending when they were asked for. A save that ends or begins while
+    /// the list is read means reading it again, a few times at most.
+    func allChats(afterSaving session: ChatSession) async -> [ChatSummary] {
+        let id = session.id
+        var chats: [ChatSummary] = []
+        for _ in 0..<3 {
+            await finishSaving(session)
+            let ended = savesEnded[id]
+            chats = await allChats()
+            if session.isGenerating || (writers[id] == nil && savesEnded[id] == ended) { break }
+        }
+        return chats
     }
 
     private func noteSaved(_ id: UUID) {
-        saveFailedChatIDs.remove(id)
+        if saveFailedChatIDs.contains(id) { saveFailedChatIDs.remove(id) }
         sessionFor(id)?.saveSucceeded()
     }
 
     func noteSaveFailed(_ id: UUID, _ error: any Error) {
         Self.log.error("chat save failed")
-        saveFailedChatIDs.insert(id)
-        sessionFor(id)?.saveFailed(reason: error.localizedDescription)
+        // Written only on a change: the list is drawn again for each write.
+        if !saveFailedChatIDs.contains(id) { saveFailedChatIDs.insert(id) }
+        sessionFor(id)?.saveFailed(reason: error.localizedDescription, newerWaits: queuedRecords[id] != nil)
     }
 
     /// The live session of a chat (open anywhere, or running), if any.
@@ -1545,7 +1982,7 @@ public final class AppModel {
 
     /// Waits for every save started so far, chats and settings (tests, and quit).
     public func flushSaves() async {
-        while let writer = writers.values.first { await writer.value }
+        await finishWrites()
         settingsDebounce?.cancel()
         settingsDebounce = nil
         await flushPermissionWrites()

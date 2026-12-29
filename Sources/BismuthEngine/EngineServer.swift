@@ -29,15 +29,45 @@ actor EngineState: EngineBackend {
         var imageTokenPixels: Int?
         /// Whether the projector merges a video moment's two frames into one chunk (from its header, so known at load).
         var mergesVideoFrames = false
+        /// Why DFlash 2 was asked for and does not run.
+        var dflashFailure: String?
+        /// What it was loaded with, to open a store when saving is switched on later.
+        var params: LoadParams?
+        /// Where this load's chats are kept; nil for one that keeps none.
+        var savedChats: SavedChats?
+    }
+
+    /// What one load saves with.
+    struct SavedChats: Sendable {
+        var store: SavedChatStore
+        var key: SaveKey
+        var limitBytes: Int
     }
 
     private nonisolated let cancels = CancelFlags()
-    private let queue = DispatchQueue(label: "bismuth.engine.generate", qos: .userInitiated)
+    private let queue: DispatchQueue
+    private let saver: ChatSaver
     private var loaded: Loaded?
     private var running: String?
     /// The user-facing message of the decode failure that dropped the load; requests answer with it until the next load.
     private var needsReload: String?
     private var idle: [CheckedContinuation<Void, Never>] = []
+
+    init() {
+        let queue = DispatchQueue(label: "bismuth.engine.generate", qos: .userInitiated)
+        let writer = DispatchQueue(label: "bismuth.engine.save", qos: .utility)
+        self.queue = queue
+        saver = ChatSaver(ChatSaver.Environment(
+            onGeneration: { work in queue.async(execute: work) },
+            background: { work in writer.async(execute: work) },
+            after: { delay, action in
+                // Cancelling is safe from any thread.
+                nonisolated(unsafe) let item = DispatchWorkItem(block: action)
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay.seconds, execute: item)
+                return { item.cancel() }
+            },
+            hasMemory: { ChatSaver.hasMemory($0) }))
+    }
 
     nonisolated func requestCancel(_ id: String) { cancels.cancel(id) }
     /// Called before the generate request is handed to the actor, so a cancel that follows right behind it is not lost.
@@ -62,6 +92,20 @@ actor EngineState: EngineBackend {
                 return .failure(EngineReply.badParams)
             }
             return await generate(p, connection: connection)
+        case EngineMethod.turnEnded, EngineMethod.forget:
+            guard let note: ChatNote = EngineReply.decode(params) else { return .failure(EngineReply.badParams) }
+            if method == EngineMethod.forget { saver.forget(note.chatID) } else { saver.turnEnded(note.chatID) }
+            return .success(.null)
+        case EngineMethod.flush:
+            await flushSaves(within: nil)
+            return .success(.null)
+        case EngineMethod.saving:
+            guard let p: SavingParams = EngineReply.decode(params) else { return .failure(EngineReply.badParams) }
+            if let loaded, loaded.savedChats == nil, let folder = Self.storeToOpen(p) { openSavedChats(folder) }
+            let gate = OneShotGate()
+            saver.setOn(p.on) { gate.open() }
+            await gate.wait()
+            return .success(.null)
         default:
             return .failure(JSONRPCError(code: JSONRPCError.methodNotFoundCode, message: "Method not found: \(method)"))
         }
@@ -75,6 +119,17 @@ actor EngineState: EngineBackend {
         await waitUntilIdle()
         loaded = nil
         needsReload = nil
+        // The chat in memory is saved before its model goes; what takes longer is dropped.
+        await flushSaves(within: 5)
+        saver.load(nil)
+    }
+
+    /// Saves what is due and waits for it to be written.
+    private func flushSaves(within seconds: Double?) async {
+        let gate = OneShotGate()
+        saver.flush { gate.open() }
+        if let seconds { DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { gate.open() } }
+        await gate.wait()
     }
 
     private func load(_ p: LoadParams) async -> Result<JSONValue, JSONRPCError> {
@@ -85,8 +140,22 @@ actor EngineState: EngineBackend {
             queue.async {
                 do {
                     LlamaRuntime.beginLoad()
-                    let model = try LlamaModel(path: p.path, gpuLayers: p.gpuLayers)
-                    let generation = try LlamaGeneration(model: model, contextLength: p.contextLength, kvCache: p.kvCache)
+                    let environment = ProcessInfo.processInfo.environment
+                    let dflash = Self.dflashRequest(p.dflash, environment: environment)
+                    let (model, generation, failure) = try Self.loadDrafting(
+                        path: p.path, mtp: Self.mtpRequest(p.mtp, environment: environment), dflash: dflash.params?.path,
+                        load: { try LlamaModel(path: $0, gpuLayers: p.gpuLayers, loadMTP: $1) },
+                        make: { model, setup in
+                            var (wantsMTP, mtpFile, draft) = (false, LlamaModel?.none, LlamaModel?.none)
+                            switch setup {
+                            case .none: break
+                            case .mtp(let file): (wantsMTP, mtpFile) = (true, file)
+                            case .dflash(let model): draft = model
+                            }
+                            let generation = try LlamaGeneration(model: model, contextLength: p.contextLength, kvCache: p.kvCache,
+                                                                 wantsMTP: wantsMTP, mtpFile: mtpFile, dflashModel: draft)
+                            return (generation, generation.dflashFailure)
+                        })
                     // The projector itself loads on the first image request; here only its header is checked.
                     var projector: LazyLoad<VisionSupport>?
                     var imageMinTokens: Int?
@@ -107,7 +176,8 @@ actor EngineState: EngineBackend {
                                                                    prompts: PromptBuilder(template: model.chatTemplate, bosToken: model.bosToken,
                                                                                           eosToken: model.eosToken), path: p.path,
                                                                    projector: projector, imageMinTokens: imageMinTokens,
-                                                                   imageTokenPixels: imageTokenPixels, mergesVideoFrames: mergesVideo)))
+                                                                   imageTokenPixels: imageTokenPixels, mergesVideoFrames: mergesVideo,
+                                                                   dflashFailure: failure ?? dflash.reason)))
                 } catch {
                     continuation.resume(returning: .failure(error))
                 }
@@ -121,15 +191,144 @@ actor EngineState: EngineBackend {
             // Only a template Jinja renders (plain and tool turns) can speak its own tool format; the rest use `.generic`.
             let (fallback, format, opensThinking) = new.prompts.probe()
             new.toolFormat = format
+            new.params = p
             loaded = new
+            openSavedChats(p.savedChats)
             let ms = started.duration(to: .now).seconds * 1000
-            Self.diagnostic("loaded in \(Int(ms)) ms, context \(new.generation.contextLength), template fallback \(fallback)")
+            let mtpActive = p.mtp.map { _ in new.generation.mtp != nil }
+            Self.diagnostic("loaded in \(Int(ms)) ms, context \(new.generation.contextLength), template fallback \(fallback)"
+                + (mtpActive == true ? ", MTP on" : "") + (new.generation.dflash != nil ? ", DFlash 2 on" : ""))
             return .success(EngineReply.encode(LoadResult(loadMilliseconds: ms, contextLength: new.generation.contextLength,
                                                    chatTemplateFallback: fallback,
                                                    toolFormat: format.appFormat, canSeeImages: new.projector != nil,
                                                    opensThinking: opensThinking, imageMinTokens: new.imageMinTokens,
                                                    imageTokenPixels: new.imageTokenPixels,
-                                                   mergesVideoFrames: new.projector == nil ? nil : new.mergesVideoFrames)))
+                                                   mergesVideoFrames: new.projector == nil ? nil : new.mergesVideoFrames,
+                                                   mtpActive: mtpActive,
+                                                   dflashActive: p.dflash.map { _ in new.generation.dflash != nil },
+                                                   dflashFailure: p.dflash == nil ? nil : new.dflashFailure)))
+        }
+    }
+
+    /// The store a `chats.saving` asks for, for a model that has none yet.
+    static func storeToOpen(_ p: SavingParams) -> SavedChatsParams? { p.on ? p.savedChats : nil }
+
+    /// Opens the loaded model's store where `params` says and gives the saver its model.
+    private func openSavedChats(_ params: SavedChatsParams?) {
+        let saved = loaded.flatMap { loaded in
+            params.flatMap { Self.savedChats($0, loaded: loaded) }
+        }
+        loaded?.savedChats = saved
+        saver.load(saved.flatMap { saved in loaded.map { Self.source(saved, generation: $0.generation) } })
+    }
+
+    /// Where this load keeps chats; nil when its state can't be cut.
+    private static func savedChats(_ params: SavedChatsParams, loaded: Loaded) -> SavedChats? {
+        let (model, generation) = (loaded.model, loaded.generation)
+        guard let p = loaded.params, !model.hasSlidingWindow else { return nil }
+        // The running drafter's file; the model's own for a layer in it.
+        let drafter = generation.dflash != nil ? p.dflash?.path : generation.mtp != nil ? p.mtp?.path ?? p.path : nil
+        // The library names only its version, not its build, so the pinned build is in the key too.
+        let build = "b\(SeqState.supportedBuild) \(LlamaRuntime.buildInfo)"
+        guard let key = try? SaveKey.make(model: URL(fileURLWithPath: p.path), kvCache: p.kvCache, build: build,
+                                          drafter: drafter.map { URL(fileURLWithPath: $0) },
+                                          projector: loaded.projector == nil ? nil : p.projectorPath.map { URL(fileURLWithPath: $0) },
+                                          contextLength: model.scalesWithContext ? generation.contextLength : nil) else { return nil }
+        let folder = URL(fileURLWithPath: params.folder, isDirectory: true)
+        let store = SavedChatStore(folder: folder, limitBytes: params.limitBytes) { freeSpace(of: folder) }
+        return SavedChats(store: store, key: key, limitBytes: Int(clamping: params.limitBytes))
+    }
+
+    /// The free space on `folder`'s volume, read anew each time: a URL keeps the values it was once asked for.
+    static func freeSpace(of folder: URL) -> Int64 {
+        // The folder may not be there yet; its volume is its parent's.
+        var url = URL(fileURLWithPath: folder.path)
+        while url.path != "/", !FileManager.default.fileExists(atPath: url.path) { url.deleteLastPathComponent() }
+        url.removeAllCachedResourceValues()
+        return (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage ?? 0
+    }
+
+    private static func source(_ saved: SavedChats, generation: LlamaGeneration) -> ChatSaver.Source {
+        let (store, key) = (saved.store, saved.key)
+        return ChatSaver.Source(checkpoints: generation.needsCheckpoints, limitBytes: saved.limitBytes,
+                                offer: { kept, chat in generation.saveOffer(kept, chat: chat, key: key) },
+                                drop: { generation.dropHeldPoints() },
+                                store: { try store.save($0, chat: $1, key: key) },
+                                onDisk: { store.hasSave(chat: $0, key: key) })
+    }
+
+    /// The MTP layer to start: what the app asked for, or none when `BISMUTH_ENGINE_MTP=0` (1 to 7 fix how far it
+    /// guesses: `DraftPlanner.fixedCount`).
+    static func mtpRequest(_ asked: MTPParams?, environment: [String: String]) -> MTPParams? {
+        environment["BISMUTH_ENGINE_MTP"] == "0" ? nil : asked
+    }
+
+    /// DFlash 2 as asked, or none and why when `BISMUTH_ENGINE_MTP=0` turns both drafters off.
+    static func dflashRequest(_ asked: DFlashParams?, environment: [String: String]) -> (params: DFlashParams?, reason: String?) {
+        guard asked != nil, environment["BISMUTH_ENGINE_MTP"] == "0" else { return (asked, nil) }
+        return (nil, "turned off by BISMUTH_ENGINE_MTP=0")
+    }
+
+    /// What a context is made with.
+    enum DraftSetup<Model> {
+        case none
+        case mtp(file: Model?)
+        case dflash(Model)
+    }
+
+    /// Loads the model and makes its context with at most one drafter: DFlash 2 (`dflash` is its file) if it starts, beside a
+    /// model loaded without its MTP layer; else what `mtp` asks for, which loads the model again; else none. Nothing tried with
+    /// DFlash 2 fails the load, since a Mac may hold the model alone but not beside the drafter: only the attempt without it
+    /// does. `make` returns why a DFlash 2 drafter did not start, its context then having none.
+    static func loadDrafting<Model, Generation>(path: String, mtp: MTPParams?, dflash: String?, load: (String, Bool) throws -> Model,
+                                                make: (Model, DraftSetup<Model>) throws -> (Generation, String?)) throws
+        -> (model: Model, generation: Generation, dflashFailure: String?) {
+        var failure: String?
+        if let dflash {
+            // Everything this attempt loads is local to it, so it is all freed before the model is loaded again.
+            do {
+                let draft = try load(dflash, false)
+                let model = try load(path, false)
+                let (generation, refused) = try make(model, .dflash(draft))
+                if refused == nil || mtp == nil { return (model, generation, refused) }
+                failure = refused
+            } catch {
+                diagnostic("\(BenchDFlash.offPrefix): \(error)")
+                failure = "\(error)"
+            }
+            // What the failed attempt logged must not be read as the cause of a later failure.
+            LlamaRuntime.beginLoad()
+        }
+        let (model, mtpFile, wantsMTP) = try loadModels(path: path, mtp: mtp, load: load)
+        let generation = try make(model, wantsMTP ? .mtp(file: mtpFile) : .none).0
+        return (model, generation, failure)
+    }
+
+    /// The model, and the MTP file's model when `mtp` names one. A failure to load MTP never fails the load: the model
+    /// comes back without it. A built-in layer loads with the model, so then a failed load is tried once more without it.
+    /// `load` takes a path and `loadMTP`.
+    static func loadModels<Model>(path: String, mtp: MTPParams?, load: (String, Bool) throws -> Model) throws
+        -> (model: Model, mtpFile: Model?, wantsMTP: Bool) {
+        guard let mtp else { return (try load(path, false), nil, false) }
+        if let filePath = mtp.path {
+            let file: Model
+            do {
+                file = try load(filePath, true)
+            } catch {
+                diagnostic("\(BenchMTP.offPrefix): \(error)")
+                LlamaRuntime.beginLoad()
+                return (try load(path, false), nil, false)
+            }
+            return (try load(path, false), file, true)
+        }
+        do {
+            return (try load(path, true), nil, true)
+        } catch {
+            LlamaRuntime.beginLoad()
+            let model = try load(path, false)
+            diagnostic("\(BenchMTP.offPrefix): \(error)")  // only now: a model that loads neither way is not an MTP problem
+            return (model, nil, false)
         }
     }
 
@@ -183,6 +382,23 @@ actor EngineState: EngineBackend {
             self.loaded?.loggedFallback = true
             Self.diagnostic("prompt rendered with the ChatML fallback; template of \((loaded.path as NSString).lastPathComponent) failed")
         }
+        let chat = p.chatID
+        let kind: ChatSaver.Prompt = p.prefillOnly == true ? .readAhead : p.messages.last?.role == "user" ? .first : .later
+        var saving: SaveTarget?
+        if let saved = loaded.savedChats, saver.isOn {
+            // A second render, to find where the instructions and tools end: only when the generation asks for it.
+            var probe: (@Sendable () -> String)?
+            if chat != nil, kind != .later, let other = LlamaGeneration.startProbe(sent) {
+                // Never used by two at once: until this request is answered, another generate is refused before it renders,
+                // and a load builds a builder of its own.
+                nonisolated(unsafe) let prompts = loaded.prompts
+                probe = {
+                    prompts.render(other, tools: p.tools, thinking: p.thinking, preserveThinking: p.preserveThinking == true,
+                                   card: p.taskCard).prompt
+                }
+            }
+            saving = SaveTarget(store: saved.store, key: saved.key, chat: chat, limitBytes: saved.limitBytes, startProbe: probe)
+        }
         // Qwen-style XML calls have no JSON grammar; the others get the lazy `<tool_call>` one when the app asks for it.
         let grammar: String? = if p.toolGrammar == true, let tools = p.tools, !tools.isEmpty, loaded.toolFormat != .qwenXML {
             ToolGrammar.gbnf(for: tools, extraNames: p.grammarToolNames ?? [], format: loaded.toolFormat)
@@ -195,8 +411,11 @@ actor EngineState: EngineBackend {
         let cancels = cancels
         let id = p.requestID
         let generation = loaded.generation
+        let saver = saver
+        let target = saving
         let outcome: Result<GenerateResult, Error> = await withCheckedContinuation { continuation in
             queue.async {
+                var reading = false
                 do {
                     // The first image of this load creates the projector here, on the generation queue.
                     var vision: VisionSupport?
@@ -204,12 +423,20 @@ actor EngineState: EngineBackend {
                         vision = projector?.get()
                         if vision == nil { throw ProjectorUnavailable() }
                     }
+                    // Saves another chat first; what a turn's second prompt would replace is noted before it does.
+                    let keepTurnStart = saver.starts(chat, kind)
+                    reading = true
+                    generation.saving = target
+                    if kind == .first { generation.turnStart = nil }
+                    if keepTurnStart { generation.keepTurnStart() }
                     let result = try generation.run(prompt: prompt, sampling: p.sampling, grammar: grammar, grammarTrigger: trigger, translateInkling: inkling, vision: vision, inputs: inputs, stablePrefix: stablePrefix,
-                                                    prefillOnly: p.prefillOnly == true,
+                                                    prefillOnly: p.prefillOnly == true, chat: chat,
                                                     isCancelled: { cancels.isCancelled(id) },
                                                     emit: { sink.yield($0) })
+                    saver.ends(kind, finished: result.stopReason != .cancelled, failed: false)
                     continuation.resume(returning: .success(result))
                 } catch {
+                    if reading { saver.ends(kind, finished: false, failed: true) }
                     continuation.resume(returning: .failure(error))
                 }
             }
@@ -223,6 +450,7 @@ actor EngineState: EngineBackend {
         case .failure(let error as EngineNeedsReload):
             Self.diagnostic("generate failed, model dropped: \(error)")
             self.loaded = nil
+            saver.load(nil)
             needsReload = error.message
             return .failure(JSONRPCError(code: EngineErrorCode.engineNeedsReload, message: error.message))
         case .failure(let error):

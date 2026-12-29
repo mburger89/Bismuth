@@ -176,7 +176,7 @@ enum ImagesBench {
             let url = store.url(chatID: chat, file: attachment.file)
             async let thumb: UInt64 = Task.detached(priority: .utility) { _ = decodeThumbnail(url, maxPixels: 96); return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }.value
             async let text: (UInt64, Int) = Task.detached(priority: .userInitiated) {
-                let read = await TextRecognizer.recognize(url)
+                let read = await TextRecognizer.recognize(url) ?? ""
                 return (clock_gettime_nsec_np(CLOCK_UPTIME_RAW), read.count)
             }.value
             let thumbDone = await thumb
@@ -359,7 +359,7 @@ enum ImagesBench {
             let url = scratch.appendingPathComponent(replica.name + ".png")
             let size = try await ScreenshotFixtures.render(html: replica.html, to: url)
             let start = now()
-            var text = await TextRecognizer.recognize(url)
+            var text = await TextRecognizer.recognize(url) ?? ""
             if o.bands > 1 { text = await recognizeInBands(url, bands: o.bands, scratch: scratch) }
             let elapsed = ms(start, now())
             let rows = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -400,7 +400,7 @@ enum ImagesBench {
             guard let strip = image.cropping(to: CGRect(x: 0, y: y0, width: image.width, height: y1 - y0)) else { continue }
             let file = scratch.appendingPathComponent("band-\(i).png")
             try? ScreenshotFixtures.writePNG(strip, to: file)
-            rows += (await TextRecognizer.recognize(file)).split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            rows += (await TextRecognizer.recognize(file) ?? "").split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             try? FileManager.default.removeItem(at: file)
         }
         return rows.joined(separator: "\n")

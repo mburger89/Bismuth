@@ -100,7 +100,7 @@ public enum ClipPolicy {
             var best: (index: Int, gap: Double)?
             for i in moments.indices where !chosen.contains(i) {
                 let gap = chosen.map { abs(moments[$0].seconds - moments[i].seconds) }.min() ?? 0
-                if best == nil || gap > best!.gap { best = (i, gap) }
+                if best.map({ gap > $0.gap }) ?? true { best = (i, gap) }
             }
             guard let best else { break }
             chosen.append(best.index)

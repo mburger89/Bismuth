@@ -6,16 +6,16 @@ import llama
 /// One llama context over a model: decodes a prompt and streams the sampled reply. Not thread safe; the engine runs one
 /// generation at a time.
 final class LlamaGeneration: @unchecked Sendable {
-    private let model: LlamaModel
-    private let context: OpaquePointer
+    let model: LlamaModel
+    let context: OpaquePointer
     private let batch: OpaquePointer
-    private let batchSize: Int
+    let batchSize: Int
     /// The n_ubatch the context actually runs with. Stage 1 checkpoints (no task card) sit on its boundaries; a card cut is
     /// placed exactly at the cut and the decode is split there.
     private let microBatchSize: Int
     /// Items (text tokens and whole images) whose keys/values are in the KV cache, in order. Empty after a decode error;
     /// a cancel keeps what was decoded.
-    private var cachedItems: [PromptItem] = []
+    var cachedItems: [PromptItem] = []
     /// Recurrent (Mamba-style) and hybrid models cannot drop the tail of their state, so a partial rollback fails.
     /// For them a snapshot of the whole sequence state is taken shortly before the end of each prompt, and the next turn
     /// rolls back to it.
@@ -23,11 +23,25 @@ final class LlamaGeneration: @unchecked Sendable {
     /// The items the checkpoint covers; nil while there is no valid checkpoint. The checkpoint itself is sequence 1 of
     /// the context's memory (a device-side copy of sequence 0's state made with llama_memory_seq_cp), so nothing is
     /// copied through host memory. Generation and decoding only ever use sequence 0.
-    private var checkpointItems: [PromptItem]?
+    private(set) var checkpointItems: [PromptItem]?
+    /// The chat whose content the state is, from where its prompt took the state over; a save of any other has nothing here.
+    private(set) var owner: UUID?
+    var startEnds = StartEnds()
     /// Positions the checkpoint covers and the highest position its sequence holds (they differ after an M-RoPE image).
     private var checkpointPositions = 0
     private var checkpointPosMax: llama_pos = -1
-    private static let checkpointSeq: llama_seq_id = 1
+    /// The drafter's mark at the checkpoint; non-nil only while its cache holds the checkpoint's tokens. The mark for the
+    /// end of the last reply is the drafter itself, which keeps its length and hidden state between replies.
+    var checkpointMark: DraftMark?
+    /// A windowed drafter's cache at the checkpoint, copied while a chat can be saved: it moves on with the reply.
+    private(set) var checkpointDraft: Data?
+    /// What the request in hand can restore from and keep copies for (`LlamaGeneration+Saving`).
+    var saving: SaveTarget?
+    var turnStart: HeldPoint?
+    var start: HeldPoint?
+    /// Positions the last run read from disk; nil when nothing was restored.
+    private var restoredPositions: Int?
+    static let checkpointSeq: llama_seq_id = 1
     private static let checkpointMargin = 32
     private static let checkpointMinimum = 256
     /// Tokens kept back from the end of the stable prefix before a card checkpoint. The card starts in the middle of the
@@ -78,6 +92,14 @@ final class LlamaGeneration: @unchecked Sendable {
             count += 1
         }
         return position >= minimum && position > reusedPositions ? (count, position) : nil
+    }
+
+    /// With a drafter (`hasMTP`) a recurrent or hybrid model's context keeps snapshots, so a prompt that parts from the cache within its
+    /// last few tokens could be rolled back where the same context without MTP goes to the checkpoint. It goes to the
+    /// checkpoint too: a checkpoint is only taken past the reused prefix, so keeping more here would skip one that a later
+    /// turn needs.
+    static func restoresInsteadOfCutting(hasMTP: Bool, needsCheckpoints: Bool, reusedItems: Int, cachedCount: Int) -> Bool {
+        hasMTP && needsCheckpoints && reusedItems < cachedCount
     }
 
     /// The text of a stable prefix after its last image marker (all of it when there is none): the part of the last text
@@ -135,14 +157,48 @@ final class LlamaGeneration: @unchecked Sendable {
     /// The context length llama.cpp actually gave us.
     let contextLength: Int
 
-    init(model: LlamaModel, contextLength: Int, kvCache: KVCacheType) throws {
-        _ = LlamaRuntime.shared
+    /// Snapshots of the recurrent state per sequence, so guessed tokens can be rolled back; only with MTP.
+    private static let rollbackSnapshots = UInt32(DraftPlanner.maximum)
+
+    /// The model's MTP layer; nil when not asked for or when it could not start.
+    private(set) var mtp: MTPDrafter?
+    /// The DFlash 2 drafter; nil when not asked for or when it could not start, and always beside a nil `mtp`.
+    private(set) var dflash: DFlashDrafter?
+    /// Why DFlash 2 was asked for and did not start.
+    private(set) var dflashFailure: String?
+    /// The drafter that runs, if any.
+    var drafter: (any Drafter)? { dflash ?? mtp }
+    /// How far the MTP layer guesses, learnt across replies for as long as the model stays loaded.
+    var draftPlanner = DraftPlanner(fixed: DraftPlanner.fixedCount(environment: ProcessInfo.processInfo.environment))
+    /// For tests: called with each pick and the scores it was made from.
+    var observePick: ((llama_token, UnsafeMutablePointer<Float>) -> Void)?
+    /// For tests: makes a round's rollback fail.
+    var failsRollbacks = false
+    /// For tests: how often a failed rollback made a reply read its chat again.
+    var rereads = 0
+
+    /// The settings the model's context and its MTP context share.
+    static func contextParams(contextLength: UInt32, kvCache: KVCacheType) -> llama_context_params {
         var params = llama_context_default_params()
-        params.n_ctx = Self.contextRequest(contextLength, trained: model.trainedContext)
-        let cacheType = Self.ggmlType(kvCache)
+        params.n_ctx = contextLength
+        let cacheType = ggmlType(kvCache)
         params.type_k = cacheType
         params.type_v = cacheType
         params.flash_attn_type = kvCache == .f16 ? LLAMA_FLASH_ATTN_TYPE_AUTO : LLAMA_FLASH_ATTN_TYPE_ENABLED
+        params.n_threads = LlamaRuntime.threadCount
+        params.n_threads_batch = LlamaRuntime.threadCount
+        params.no_perf = true
+        return params
+    }
+
+    /// `wantsMTP` starts the model's MTP layer, from `mtpFile` when it is in its own file. Failing to is not an error:
+    /// the context is then the same as without it and `mtp` stays nil. `dflashModel` starts DFlash 2 instead, in the same way;
+    /// `dflashFailure` says why it did not.
+    init(model: LlamaModel, contextLength: Int, kvCache: KVCacheType, wantsMTP: Bool = false, mtpFile: LlamaModel? = nil,
+         dflashModel: LlamaModel? = nil) throws {
+        _ = LlamaRuntime.shared
+        var params = Self.contextParams(contextLength: Self.contextRequest(contextLength, trained: model.trainedContext),
+                                        kvCache: kvCache)
         let checkpointed = llama_model_is_recurrent(model.pointer) || llama_model_is_hybrid(model.pointer)
         if checkpointed {
             params.n_seq_max = 2  // sequence 0 generates, sequence 1 holds the checkpoint
@@ -153,13 +209,39 @@ final class LlamaGeneration: @unchecked Sendable {
             micro = Self.microBatch(hasExperts: model.hasExperts)
             params.n_ubatch = UInt32(micro)
         }
-        params.n_threads = LlamaRuntime.threadCount
-        params.n_threads_batch = LlamaRuntime.threadCount
-        params.no_perf = true
-        guard let context = llama_init_from_model(model.pointer, params) else {
+        var created: OpaquePointer?
+        var mtp: MTPDrafter?
+        var dflash: DFlashDrafter?
+        var failure: String?
+        if wantsMTP || dflashModel != nil {
+            var rollback = params
+            rollback.n_rs_seq = Self.rollbackSnapshots
+            if let context = llama_init_from_model(model.pointer, rollback) {
+                if let dflashModel {
+                    do {
+                        dflash = try DFlashDrafter(target: context, targetModel: model, draft: dflashModel)
+                    } catch {
+                        failure = "\(error)"
+                    }
+                } else {
+                    mtp = MTPDrafter(target: context, targetModel: model, file: mtpFile,
+                                     contextLength: Int(llama_n_ctx(context)), kvCache: kvCache)
+                }
+                if mtp != nil || dflash != nil { created = context } else { llama_free(context) }
+            } else {
+                let cause = LlamaRuntime.takeLastError()
+                let reason = "could not create a context that can roll back\(cause.isEmpty ? "" : ": \(cause)")"
+                if dflashModel != nil { failure = reason } else { Self.diagnostic("\(BenchMTP.offPrefix): \(reason)") }
+            }
+            if let failure { Self.diagnostic("\(BenchDFlash.offPrefix): \(failure)") }
+            // What the failed attempt logged must not be read as the cause of a later failure.
+            if mtp == nil, dflash == nil { LlamaRuntime.beginLoad() }
+        }
+        guard let context = created ?? llama_init_from_model(model.pointer, params) else {
             throw LlamaModel.failure("could not create context")
         }
         guard let batch = llama_batch_ext_init(context) else {
+            (mtp, dflash) = (nil, nil)  // they refer to the context
             llama_free(context)
             throw LlamaEngineError(description: "could not create batch")
         }
@@ -167,12 +249,16 @@ final class LlamaGeneration: @unchecked Sendable {
         self.needsCheckpoints = checkpointed
         self.context = context
         self.batch = batch
+        self.mtp = mtp
+        self.dflash = dflash
+        self.dflashFailure = failure
         self.contextLength = Int(llama_n_ctx(context))
         self.microBatchSize = max(1, Int(llama_n_ubatch(context)))
         self.batchSize = max(1, Int(llama_n_batch(context)))
     }
 
     deinit {
+        (mtp, dflash) = (nil, nil)  // a drafter's context refers to this one, so it goes first
         llama_batch_ext_free(batch)
         llama_free(context)
     }
@@ -200,21 +286,24 @@ final class LlamaGeneration: @unchecked Sendable {
     /// text before it is emitted; `grammarTrigger` says what wakes `grammar`.
     func run(prompt: String, sampling: Sampling, grammar: String? = nil, grammarTrigger: GrammarTrigger = .pattern(ToolGrammar.triggerPattern),
              translateInkling: Bool = false, vision: VisionSupport? = nil, inputs: [EngineReply.MediaInput] = [],
-             stablePrefix: String? = nil, prefillOnly: Bool = false, isCancelled: () -> Bool,
+             stablePrefix: String? = nil, prefillOnly: Bool = false, chat: UUID? = nil, isCancelled: () -> Bool,
              emit: (String) -> Void) throws -> GenerateResult {
         do {
             var media: MediaPrompt?
+            restoredPositions = nil
             var result = try runGeneration(prompt: prompt, sampling: sampling, grammar: grammar, grammarTrigger: grammarTrigger,
                                            translateInkling: translateInkling, vision: vision, inputs: inputs,
-                                           stablePrefix: stablePrefix, prefillOnly: prefillOnly, media: &media,
+                                           stablePrefix: stablePrefix, prefillOnly: prefillOnly, chat: chat, media: &media,
                                            isCancelled: isCancelled, emit: emit)
             let split = Self.splitMediaTokens(inputs: inputs, chunkTokens: media?.imageTokenCounts ?? [])
             result.imageTokens = split.images
             result.momentTokens = split.moments
+            result.restoredTokens = restoredPositions
             return result
         } catch {
             // Whatever went wrong, trust neither sequence 0's bookkeeping nor the checkpoint (which pins KV cells).
             cachedItems = []
+            owner = nil
             dropCheckpoint()
             throw error
         }
@@ -222,7 +311,7 @@ final class LlamaGeneration: @unchecked Sendable {
 
     private func runGeneration(prompt: String, sampling: Sampling, grammar: String?, grammarTrigger: GrammarTrigger,
                                translateInkling: Bool, vision: VisionSupport?, inputs: [EngineReply.MediaInput],
-                               stablePrefix: String?, prefillOnly: Bool, media: inout MediaPrompt?, isCancelled: () -> Bool,
+                               stablePrefix: String?, prefillOnly: Bool, chat: UUID?, media: inout MediaPrompt?, isCancelled: () -> Bool,
                                emit: (String) -> Void) throws -> GenerateResult {
         let start = ContinuousClock.now
         imageEvalSeconds = 0
@@ -238,11 +327,20 @@ final class LlamaGeneration: @unchecked Sendable {
             return GenerateResult(stopReason: .contextFull, promptTokens: promptCount, generatedTokens: 0,
                                   timeToFirstTokenMs: 0, tokensPerSecond: 0, promptTokensPerSecond: 0)
         }
+        // From here the state is this prompt's: before, it stays whose it was.
+        owner = chat
         let memory = llama_get_memory(context)
         var reusedItems = Self.commonPrefixLength(cachedItems, items)
-        var reused = Self.positionCount(of: items[0..<reusedItems])
+        let shared = Self.positionCount(of: items[0..<reusedItems])
+        var reused = shared
         // Drop everything after the shared prefix. Recurrent or sliding-window memory cannot do a partial removal.
-        if reusedItems > 0, !llama_memory_seq_rm(memory, 0, llama_pos(reused), -1) { reusedItems = 0; reused = 0 }
+        if reusedItems > 0,
+           Self.restoresInsteadOfCutting(hasMTP: drafter != nil, needsCheckpoints: needsCheckpoints, reusedItems: reusedItems,
+                                         cachedCount: cachedItems.count)
+            || !llama_memory_seq_rm(memory, 0, llama_pos(reused), -1) {
+            reusedItems = 0
+            reused = 0
+        }
         if reusedItems == 0 {
             // Drop sequence 0 only: sequence 1 is the checkpoint.
             llama_memory_seq_rm(memory, 0, -1, -1)
@@ -250,6 +348,16 @@ final class LlamaGeneration: @unchecked Sendable {
             // The checkpoint lives in sequence 1 and holds its cells; an unrelated prompt must not inherit that.
             if reusedItems == 0 { dropCheckpoint() }
         }
+        // The drafter's cache holds the right tokens as far as this.
+        var known = shared
+        if let restored = restoreSaved(items, reused: reused) {
+            (reusedItems, reused) = (restored.items, restored.positions)
+            known = restored.drafter ? reused : 0
+            if reused > 0 { restoredPositions = reused }
+        }
+        alignDrafter(reused: reused, shared: known)
+        var mediaContext: (prompt: MediaPrompt, vision: VisionSupport)?
+        if let media, let vision { mediaContext = (media, vision) }
         cachedItems = []  // trusted again only once this prompt is fully decoded
         let sampler = try makeSampler(sampling, grammar: grammar, trigger: grammarTrigger, items: items)
         defer { llama_sampler_free(sampler) }
@@ -274,6 +382,7 @@ final class LlamaGeneration: @unchecked Sendable {
         }
         let checkpointPlan = needsCheckpoints
             ? Self.checkpointPlan(items: items, reusedItems: reusedItems, microBatch: microBatchSize, end: cardEnd) : nil
+        let startCut = try startCut(items, reused: reused)
         // A read of the next prompt stops at the checkpoint: there is nothing to read past it, and nothing to sample. With no
         // checkpoint to take (the prefix is already cached) there is nothing to do at all.
         if prefillOnly, checkpointPlan == nil {
@@ -290,8 +399,18 @@ final class LlamaGeneration: @unchecked Sendable {
                     return finish(.cancelled, promptCount, 0, start, promptStart, promptStart, nil, (nil, nil), reused: reused)
                 }
                 let chunkStart = ContinuousClock.now
+                // The drafter reads the same embeddings as the model. A picture that ends the prompt is decoded the old
+                // way, so the drafter falls behind and the reply is written without guesses.
+                var onDecoded: ((mtmd_helper_embd_batch) -> Bool)?
+                if let drafter, drafter.covers(position), segment.items.upperBound < items.count,
+                   let chunk = mtmd_input_chunks_get(media.chunks, segmentIndex) {
+                    let start = position
+                    let end = position + Int(mtmd_input_chunk_get_n_pos(chunk))
+                    onDecoded = { drafter.follow(embeddings: $0, chunkStart: start, nextPosition: end) }
+                }
                 let (next, status) = vision.evaluate(chunk: segmentIndex, of: media, context: context, position: position,
-                                                     batchSize: batchSize, logitsLast: segment.items.upperBound == items.count)
+                                                     batchSize: batchSize, logitsLast: segment.items.upperBound == items.count,
+                                                     onDecoded: onDecoded)
                 imageEvalSeconds += chunkStart.duration(to: .now).seconds
                 if Self.debug {
                     let ms = chunkStart.duration(to: .now).seconds * 1000
@@ -307,8 +426,7 @@ final class LlamaGeneration: @unchecked Sendable {
                                           timeToFirstTokenMs: 0, tokensPerSecond: 0, promptTokensPerSecond: 0)
                 case .failed:
                     let cause = LlamaRuntime.takeLastError()
-                    throw LlamaEngineError(description: cause.isEmpty ? "image evaluation failed (\(status))"
-                                                                       : "image evaluation failed: \(cause)")
+                    throw Self.imageFailure(status: status, cause: cause)
                 }
                 position = next
                 itemIndex = segment.items.upperBound
@@ -332,12 +450,15 @@ final class LlamaGeneration: @unchecked Sendable {
                 // A read of the next prompt decodes micro-batch by micro-batch, so a cancel lands within one.
                 var end = min(itemIndex + (prefillOnly ? microBatchSize : batchSize), segment.items.upperBound)
                 if let checkpointPlan, itemIndex < checkpointPlan.items { end = min(end, checkpointPlan.items) }
+                if let startCut, itemIndex < startCut { end = min(end, startCut) }
                 let run = items[itemIndex..<end].map { item -> llama_token in
                     if case .token(let token) = item { return token }
                     return 0  // unreachable: a text segment holds only tokens
                 }
                 do {
                     try decode(run, from: position, logitsOnLast: end == items.count)
+                    // Straight after the decode. A drafter that does not cover what came before refuses, and stays out.
+                    _ = drafter?.follow(tokens: run[...], from: position)
                 } catch DecodeError.noKVSlot {
                     // The prompt does not fit the cache: the same outcome as a prompt longer than the context.
                     cachedItems = []
@@ -347,6 +468,7 @@ final class LlamaGeneration: @unchecked Sendable {
                 }
                 position += end - itemIndex
                 itemIndex = end
+                if itemIndex == startCut { keepStart(items[0..<itemIndex], positions: position) }
                 if let checkpointPlan, itemIndex == checkpointPlan.items {
                     takeCheckpoint(items[0..<itemIndex], positions: position)
                     if prefillOnly {
@@ -370,43 +492,61 @@ final class LlamaGeneration: @unchecked Sendable {
         var reason = StopReason.endOfText
         let limit = sampling.maxTokens ?? Int.max
         var next = position  // position of the next token to decode
-        while true {
-            if isCancelled() { reason = .cancelled; break }
-            if generated >= limit { reason = .maxTokens; break }
-            let token = llama_sampler_sample(sampler, context, -1)
-            if llama_vocab_is_eog(model.vocab, token) { reason = .endOfText; break }
+        var tally = DraftTally()
+        // A drafter that does not cover the whole prompt stays out of this reply.
+        let guesser = drafter.flatMap { $0.covers(position) ? $0 : nil }
+        /// Sends one written token; false once the reply is cancelled.
+        func write(_ token: llama_token) -> Bool {
             generated += 1
             lastSample = .now
             if firstSample == nil { firstSample = lastSample }
             let count = pieceBytes(token, into: &piece, special: translateInkling || model.markerTokens.contains(token))
             var text = assembler.append(piece[0..<count])
-            if inkling != nil { text = inkling!.feed(text) }
+            if let translated = inkling?.feed(text) { text = translated }
             if !text.isEmpty {
                 if firstPiece == nil { firstPiece = .now }
                 emit(text)
             }
-            if next >= contextLength { reason = .contextFull; break }
+            return !isCancelled()
+        }
+        while true {
             if isCancelled() { reason = .cancelled; break }
-            do { try decodeOne(token, at: next) } catch DecodeError.noKVSlot {
+            if generated >= limit { reason = .maxTokens; break }
+            let token = pick(sampler, at: -1)
+            if llama_vocab_is_eog(model.vocab, token) { reason = .endOfText; break }
+            let goesOn = write(token)
+            if next >= contextLength { reason = .contextFull; break }
+            if !goesOn { reason = .cancelled; break }
+            do {
+                if let guesser {
+                    if let stop = try writeAhead(after: token, drafter: guesser, sampler: sampler, media: mediaContext,
+                                                 next: &next, generated: generated, limit: limit, tally: &tally,
+                                                 isCancelled: isCancelled, write: write) {
+                        reason = stop
+                        break
+                    }
+                } else {
+                    try decodeOne(token, at: next)
+                    cachedItems.append(.token(token))
+                    next += 1
+                }
+            } catch DecodeError.noKVSlot {
                 reason = .contextFull
                 break
             } catch {
                 cachedItems = []
                 throw error
             }
-            cachedItems.append(.token(token))
-            next += 1
         }
         _ = assembler.finish()
-        if inkling != nil {
-            let rest = inkling!.finish()
-            if !rest.isEmpty {
-                if firstPiece == nil { firstPiece = .now }
-                emit(rest)
-            }
+        if let rest = inkling?.finish(), !rest.isEmpty {
+            if firstPiece == nil { firstPiece = .now }
+            emit(rest)
         }
         // A cancel lands between tokens, so the cache still matches `cachedItems`; only a decode error clears it.
-        return finish(reason, promptCount, generated, start, promptStart, promptEnd, firstPiece, (firstSample, lastSample), reused: reused)
+        var result = finish(reason, promptCount, generated, start, promptStart, promptEnd, firstPiece, (firstSample, lastSample), reused: reused)
+        if drafter != nil { (result.draftedTokens, result.acceptedTokens) = (tally.drafted, tally.accepted) }
+        return result
     }
 
     /// The result of a read of the next prompt: nothing generated.
@@ -443,6 +583,10 @@ final class LlamaGeneration: @unchecked Sendable {
         }
     }
 
+    static func imageFailure(status: Int32, cause: String) -> LlamaEngineError {
+        LlamaEngineError(description: cause.isEmpty ? "image evaluation failed (\(status))" : "image evaluation failed: \(cause)")
+    }
+
     /// How many leading items of `new` can be taken from a cache holding `cached`. At least one item of `new` is left
     /// to decode, because only a decoded token yields the logits the first reply token is sampled from. An image matches
     /// only whole, by id and size.
@@ -454,10 +598,12 @@ final class LlamaGeneration: @unchecked Sendable {
     }
 
     /// Copies sequence 0 (which holds exactly `prefix`, `positions` positions) to the checkpoint sequence.
-    private func takeCheckpoint(_ prefix: ArraySlice<PromptItem>, positions: Int) {
+    func takeCheckpoint(_ prefix: ArraySlice<PromptItem>, positions: Int) {
         let started = ContinuousClock.now
         let memory = llama_get_memory(context)
         checkpointItems = nil  // invalid until the copy is verified
+        checkpointMark = nil
+        checkpointDraft = nil
         llama_memory_seq_rm(memory, Self.checkpointSeq, -1, -1)
         llama_memory_seq_cp(memory, 0, Self.checkpointSeq, -1, -1)
         // A token ends at position `positions - 1`; after an M-RoPE image the highest position is the image's start, so
@@ -470,6 +616,11 @@ final class LlamaGeneration: @unchecked Sendable {
             checkpointItems = Array(prefix)
             checkpointPositions = positions
             checkpointPosMax = copied
+            // Straight after the follow of the decode that ends here.
+            checkpointMark = drafter.flatMap { $0.covers(positions) ? $0.mark() : nil }
+            if saving?.chat != nil, let drafter, drafter.isWindowed, ChatSaver.hasMemory(0) {
+                checkpointDraft = drafter.copyState(upTo: positions)
+            }
         } else {
             llama_memory_seq_rm(memory, Self.checkpointSeq, -1, -1)
         }
@@ -479,17 +630,19 @@ final class LlamaGeneration: @unchecked Sendable {
         }
     }
 
-    private static let debug = ProcessInfo.processInfo.environment["BISMUTH_ENGINE_DEBUG"] == "1"
+    static let debug = ProcessInfo.processInfo.environment["BISMUTH_ENGINE_DEBUG"] == "1"
 
     /// Forgets the checkpoint and frees the KV/state cells sequence 1 holds.
-    private func dropCheckpoint() {
+    func dropCheckpoint() {
         checkpointItems = nil
+        checkpointDraft = nil
+        checkpointMark = nil
         llama_memory_seq_rm(llama_get_memory(context), Self.checkpointSeq, -1, -1)
     }
 
     /// Copies the checkpoint into the emptied sequence 0 when it is a prefix of `items`; returns the items and positions
     /// it covers.
-    private func restoreCheckpoint(for items: [PromptItem]) -> (items: Int, positions: Int) {
+    func restoreCheckpoint(for items: [PromptItem]) -> (items: Int, positions: Int) {
         guard let checkpointItems else { return (0, 0) }
         let usable = Self.commonPrefixLength(checkpointItems, items)
         guard usable == checkpointItems.count else {
@@ -502,12 +655,13 @@ final class LlamaGeneration: @unchecked Sendable {
             // The copy did not take: start from nothing, and forget the checkpoint.
             llama_memory_clear(memory, false)
             self.checkpointItems = nil
+            checkpointMark = nil
             return (0, 0)
         }
         return (usable, checkpointPositions)
     }
 
-    private static func diagnostic(_ line: String) {
+    static func diagnostic(_ line: String) {
         FileHandle.standardError.write(Data("bismuth-engine: \(line)\n".utf8))
     }
 
@@ -570,9 +724,10 @@ final class LlamaGeneration: @unchecked Sendable {
 
     // MARK: - Decode
 
-    private enum DecodeError: Error { case noKVSlot }
+    enum DecodeError: Error { case noKVSlot }
 
-    private func decode(_ tokens: some Collection<llama_token>, from firstPosition: Int, logitsOnLast: Bool) throws {
+    func decode(_ tokens: some Collection<llama_token>, from firstPosition: Int, logitsOnLast: Bool,
+                logitsOnAll: Bool = false) throws {
         llama_batch_ext_clear(batch)
         var index: Int32 = 0
         let last = Int32(tokens.count) - 1
@@ -582,14 +737,14 @@ final class LlamaGeneration: @unchecked Sendable {
             }
             var position = llama_pos(firstPosition) + index
             llama_batch_ext_set_pos(batch, index, &position)
-            llama_batch_ext_set_output_logits(batch, index, logitsOnLast && index == last)
+            llama_batch_ext_set_output_logits(batch, index, logitsOnAll || (logitsOnLast && index == last))
             index += 1
         }
         try process()
     }
 
     /// One generated token, without building a collection.
-    private func decodeOne(_ token: llama_token, at position: Int) throws {
+    func decodeOne(_ token: llama_token, at position: Int) throws {
         llama_batch_ext_clear(batch)
         guard llama_batch_ext_add_token(batch, 0, token) >= 0 else {
             throw LlamaEngineError(description: "batch rejected a token")
@@ -613,6 +768,15 @@ final class LlamaGeneration: @unchecked Sendable {
 
     // MARK: - Sampling
 
+    /// The chain's choice at batch index `index` (-1: the last one), which it also accepts.
+    func pick(_ sampler: UnsafeMutablePointer<llama_sampler>, at index: Int32) -> llama_token {
+        guard let observePick else { return llama_sampler_sample(sampler, context, index) }
+        let logits = llama_get_logits_ith(context, index)
+        let token = llama_sampler_sample(sampler, context, index)
+        if let logits { observePick(token, logits) }
+        return token
+    }
+
     /// Forbids every end-of-generation token (logit -inf), the llama.cpp way of "ignore EOS".
     private func addEOSBan(to chain: UnsafeMutablePointer<llama_sampler>) {
         let vocabSize = llama_vocab_n_tokens(model.vocab)
@@ -626,7 +790,7 @@ final class LlamaGeneration: @unchecked Sendable {
 
     /// Adds the lazy tool-call grammar, which constrains output only once the model writes `<tool_call>`. If llama
     /// refuses the grammar, one line goes to stderr and generation continues without it.
-    private func addToolGrammar(_ gbnf: String, trigger: GrammarTrigger, to chain: UnsafeMutablePointer<llama_sampler>) {
+    func addToolGrammar(_ gbnf: String, trigger: GrammarTrigger, to chain: UnsafeMutablePointer<llama_sampler>) {
         let sampler: UnsafeMutablePointer<llama_sampler>?
         switch trigger {
         case .pattern(let text):

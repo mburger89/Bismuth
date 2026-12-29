@@ -4,6 +4,8 @@ import Foundation
 /// `host as? SlashCommandHost`, so a host without it has no commands and its drafts go as messages.
 @MainActor
 public protocol SlashCommandHost: AnyObject {
+    /// The line a command answers with in a chat that has nothing for it; nil where it works.
+    var unavailableLine: String? { get }
     /// Compacts the chat now. Returns the line to show when nothing was done, nil when it ran.
     func compact(hint: String?) -> String?
     /// Opens the task card panel.
@@ -13,6 +15,10 @@ public protocol SlashCommandHost: AnyObject {
     /// Switches to the best model matching `name`, or opens the model picker when there is no name. Returns the line to
     /// show when nothing matched, nil otherwise.
     func switchModel(matching name: String?) -> String?
+}
+
+extension SlashCommandHost {
+    public var unavailableLine: String? { nil }
 }
 
 /// One command: its name (without the `/`), its line in the list, and what it does. `run` returns a line to show, or nil.
@@ -52,8 +58,16 @@ public struct SlashCommandRegistry: Sendable {
         SlashCommand(name: "model", help: "Switch model, or open the picker", takesArgument: true) { argument, host in
             host.switchModel(matching: argument)
         },
-        SlashCommand(name: "task", help: "Open the task card") { _, host in host.openTask(); return nil },
-        SlashCommand(name: "clear-task", help: "Empty the task card") { _, host in host.clearTask(); return nil },
+        SlashCommand(name: "task", help: "Open the task card") { _, host in
+            if let line = host.unavailableLine { return line }
+            host.openTask()
+            return nil
+        },
+        SlashCommand(name: "clear-task", help: "Empty the task card") { _, host in
+            if let line = host.unavailableLine { return line }
+            host.clearTask()
+            return nil
+        },
     ])
 }
 

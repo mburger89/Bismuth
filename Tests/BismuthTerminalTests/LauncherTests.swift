@@ -1,4 +1,4 @@
-import BismuthCore
+@testable import BismuthCore
 import Darwin
 import Foundation
 import Testing
@@ -222,5 +222,45 @@ import Testing
         }
         #expect(said.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    /// The app is quitting: it takes the connection and has closed it before the client has set its socket up.
+    @Test func aServerThatHasAlreadyClosedStartsTheApp() async throws {
+        let directory = try scratch()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let socket = directory.appendingPathComponent("s")
+        let marker = directory.appendingPathComponent("spawned")
+        let app = try script("touch '\(marker.path)'\n", in: directory)
+        // A bare listener without the liveness lock, as when the app has let go of it.
+        var address = try SocketAddress.make(socket.path)
+        let listener = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        defer { close(listener) }
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bound == 0 && listen(listener, 4) == 0)
+        var tries = 0
+        var said: [String] = []
+        let client = try await Launcher.ensureRunning(socket: socket, app: app, timeout: .seconds(10), environment: [:], connect: {
+            tries += 1
+            let first = tries == 1
+            return try SocketClient.connect(path: socket, timeout: .zero) { fd in
+                guard first else { return }
+                close(accept(listener, nil, nil))
+                // The end of the stream is there to read: the close has arrived.
+                var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                #expect(poll(&poller, 1, 60_000) == 1)
+            }
+        }) { said.append($0) }
+        client.close()
+        #expect(said == ["Starting Bismuth…"])
+        #expect(tries == 2)
+        let deadline = ContinuousClock.now + .seconds(60)
+        while !FileManager.default.fileExists(atPath: marker.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(FileManager.default.fileExists(atPath: marker.path), "the app was not started")
     }
 }

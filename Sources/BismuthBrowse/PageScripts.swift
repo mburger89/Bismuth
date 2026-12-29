@@ -58,7 +58,8 @@ extension SearchEngine {
         }
         let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
         let encoded = query.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
-        return URL(string: base + encoded)!
+        guard let url = URL(string: base + encoded) else { preconditionFailure("a fixed address and an encoded query make a URL") }
+        return url
     }
 }
 

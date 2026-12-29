@@ -9,10 +9,12 @@ import Observation
 public protocol ChatHost: AnyObject, Observable {
     var log: ChatLog { get }
     var isGenerating: Bool { get }
+    /// What the reply is waiting for while it has nothing to show; nil when there is nothing to say.
+    var working: WorkingState? { get }
+    /// The agent this chat belongs to; nil for a local chat. An agent chat has no task card.
+    var agentKind: AgentKind? { get }
     /// The API client this chat waits behind for the engine; nil when it is not waiting on one.
     var waitingFor: String? { get }
-    /// Whether the model thinks before answering; the composer's Thinking toggle reads and writes it.
-    var thinking: Bool { get set }
     /// True from Stop until the reply has settled; the composer shows "Stopping…".
     var isStopping: Bool { get }
     var ui: ChatUIState { get }
@@ -42,6 +44,8 @@ public protocol ChatHost: AnyObject, Observable {
     func approve(_ blockID: String, always: Bool)
     /// Refuses a tool call that asked first.
     func deny(_ blockID: String)
+    /// Counts new days and changes of time zone or locale: the times in the chat are written again then.
+    var day: Int { get }
     /// Hides or shows a tool block's picture. Display only; a host with no pictures does nothing.
     func setPictureHidden(_ blockID: String, hidden: Bool)
     /// The chat's task card and the snapshots that roll it back.
@@ -61,10 +65,16 @@ public protocol ChatHost: AnyObject, Observable {
     var compactionProgress: Double? { get }
     /// Compacts the chat now (`/compact`). Returns the line to show when nothing was done, nil when it ran.
     func compact(hint: String?) -> String?
-    /// The status line under the prompt box: the chosen model, the window's fill and the reply speed.
+    /// The chosen model, the window's fill and the reply speed.
     var status: ChatStatus { get }
-    /// Opens the model picker (the status line's model item).
-    func openModelPicker()
+    /// The model or agent that can answer right now, by name; nil while it can't.
+    var readyName: String? { get }
+    /// What the message box's ring shows; nil without a figure, which draws no ring.
+    var ring: RingValues? { get }
+    /// The notice that stands for a reached limit, drawn as a bubble with its time; nil without one.
+    var limitNotice: LimitNotice? { get }
+    /// A limit's reset has passed: the ring and the times are written again.
+    func refreshTimes()
     /// The notice block of the loop pause the reply is held in ("The model is repeating itself."); nil while it is not paused.
     var pausedNoticeID: String? { get }
     /// Resumes a paused reply. Does nothing when it is not paused.
@@ -87,6 +97,7 @@ public struct AttachmentTarget {
 }
 
 extension ChatHost {
+    public var day: Int { 0 }
     public func setPictureHidden(_ blockID: String, hidden: Bool) {}
     public func send(_ text: String, images: [ImageAttachment]) -> String? {
         send(text)
@@ -107,6 +118,10 @@ extension ChatHost {
     public func deny(_ blockID: String) {}
     public var isStopping: Bool { false }
     public var waitingFor: String? { nil }
+    public var working: WorkingState? { nil }
+    public var agentKind: AgentKind? { nil }
+    /// Whether a queued message can be marked to steer the running reply.
+    var offersSteer: Bool { agentKind?.offersSteer ?? true }
     public var cardState: TaskCardState { TaskCardState() }
     public var cardFacts: [CardFactRow] { [] }
     public func updateCard(_ change: (inout TaskCard) -> Void) {}
@@ -117,7 +132,10 @@ extension ChatHost {
     public var compactionProgress: Double? { nil }
     public func compact(hint: String?) -> String? { "Nothing to compact yet." }
     public var status: ChatStatus { ChatStatus() }
-    public func openModelPicker() {}
+    public var ring: RingValues? { nil }
+    public var readyName: String? { nil }
+    public var limitNotice: LimitNotice? { nil }
+    public func refreshTimes() {}
     public var pausedNoticeID: String? { nil }
     public func continueReply() {}
 }
@@ -131,6 +149,82 @@ public final class ChatUIState {
     /// The user block being edited, and its editor's text.
     public var editingID: String?
     public var editDraft = ""
+    /// The clock an approval's age is read from.
+    @ObservationIgnored var now: @MainActor () -> Date = { Date() }
+    /// When each approval's buttons last appeared or moved.
+    @ObservationIgnored var approvalSettled: [String: Date] = [:]
+    /// The height of the chat that is not under the composer.
+    var chatHeight: Double = 0
+    /// The height of the transcript's view, the part under the composer included.
+    var transcriptHeight: Double = 0
+    /// Where that part of the chat starts, in the window.
+    @ObservationIgnored var chatTop: Double = 0
+    /// What is typed in a card field and not handed over yet, by field and row: one object each, so that a key redraws
+    /// only its field. Kept here so that the card's row can leave the screen.
+    @ObservationIgnored private var cardDrafts: [String: CardDraft] = [:]
+    /// The fields that have a draft. Changes when one comes or goes, not as it is typed.
+    private(set) var cardDraftKeys: Set<String> = []
+
+    func cardDraft(_ key: String) -> String? { cardDrafts(key).text }
+    /// The draft key of the field that has the keyboard. It stays when that field goes with its line, so that the
+    /// adder knows to take the keyboard; a field that leaves any other way clears it.
+    @ObservationIgnored var cardTyping: String?
+
+    func setCardDraft(_ key: String, _ text: String?) {
+        cardDrafts(key).text = text
+        if text == nil {
+            cardDrafts(key).lost = false
+            if cardDraftKeys.contains(key) { cardDraftKeys.remove(key) }
+        } else if !cardDraftKeys.contains(key) {
+            cardDraftKeys.insert(key)
+        }
+    }
+
+    func clearCardDrafts() {
+        for key in cardDraftKeys { setCardDraft(key, nil) }
+        cardAdding = []
+        cardTyping = nil
+    }
+
+    /// Drafts for rows that are gone, their keys starting with `prefix` and not in `keys`: what was typed is offered in
+    /// the list's adder, `field`.
+    func offerLostDrafts(prefix: String, keys: Set<String>, field: String) {
+        let lost = cardDraftKeys.filter { $0.hasPrefix(prefix) && !keys.contains($0) }.sorted()
+        // The field with the keyboard went with its line, with a draft or without.
+        let typing = cardTyping.map { $0.hasPrefix(prefix) && !keys.contains($0) } == true
+        guard !lost.isEmpty || typing else { return }
+        var words = lost.compactMap { cardDraft($0)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        for key in lost { setCardDraft(key, nil) }
+        // Whoever was typing goes on in the adder.
+        if typing {
+            cardTyping = nil
+            cardDrafts(field).wantsKeyboard = true
+        }
+        if !words.isEmpty {
+            if let there = cardDraft(field), !there.isEmpty { words.insert(there, at: 0) }
+            setCardDraft(field, words.joined(separator: " "))
+            cardDrafts(field).lost = true
+        } else if !typing {
+            return
+        }
+        cardAdding.insert(field)
+    }
+
+    func cardDrafts(_ key: String) -> CardDraft {
+        if let draft = cardDrafts[key] { return draft }
+        let draft = CardDraft()
+        cardDrafts[key] = draft
+        return draft
+    }
+
+    /// The card's adders that show a field.
+    var cardAdding: Set<String> = []
+    /// The card shows its empty fields, adders and lists too.
+    var cardEditing = false
+    /// Counts the times the card was asked for, so the transcript shows it.
+    var cardReveal = 0
+    /// Counts what the user sent from this window, so the transcript goes to its end.
+    var sendReveal = 0
     /// Whether the task card panel is open.
     public var cardExpanded = false
     /// The compaction blocks whose summary the user opened, by block id.
@@ -141,8 +235,19 @@ public final class ChatUIState {
     @ObservationIgnored private(set) var compactionStepsComputed = 0
     /// Tool blocks whose result the user expanded past the first 4,000 characters.
     public var fullResults: Set<String> = []
+    /// The chips of several pages the user opened, by their first block's id.
+    var openPageGroups: Set<String> = []
+    /// The step whose header had the keyboard when a press opened or closed it: the header that takes its place gets it.
+    @ObservationIgnored var refocusStep: String?
+
+    /// Whether the header of step `id`, just appeared, is to take the keyboard.
+    func takesKeyboard(_ id: String) -> Bool {
+        guard refocusStep == id else { return false }
+        refocusStep = nil
+        return true
+    }
     /// The pretty-printed arguments of each tool block, by id; made once per block, on first expand.
-    @ObservationIgnored var prettyArguments: [String: String] = [:]
+    @ObservationIgnored var prettyArguments: [String: (arguments: [String: JSONValue], text: String)] = [:]
     /// The decoded page snapshots of this chat.
     let snapshots = SnapshotThumbnails()
     /// The block whose snapshot the sheet shows.
@@ -170,10 +275,20 @@ public final class ChatUIState {
         return steps
     }
     public let markdownCache: MarkdownCache
-    public let composer: ComposerModel
+    public var composer: ComposerModel
 
     public init() {
         markdownCache = MarkdownCache()
         composer = ComposerModel()
     }
+}
+
+/// One card field's unsaved text.
+@MainActor @Observable
+final class CardDraft {
+    var text: String?
+    /// The field is to take the keyboard, when it shows or at once. It clears this as it does.
+    var wantsKeyboard = false
+    /// The draft holds text of a line that went away: only Return adds it, since it was written for that line.
+    @ObservationIgnored var lost = false
 }

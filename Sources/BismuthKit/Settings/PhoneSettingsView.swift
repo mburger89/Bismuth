@@ -8,7 +8,7 @@ import MetalUI
 struct PhoneSettingsView: Component {
     let app: AppModel
     @Environment(\.clipboard) var clipboard
-    @State private var copied = false
+    @State private var tick: CopyTick?
     @State private var importing = false
 
     /// An APNs key from the Apple developer account: a `.p8` file.
@@ -24,6 +24,10 @@ struct PhoneSettingsView: Component {
         case .failed(let text): return text
         }
     }
+
+    static let scanTitle = "Scan with your iPhone"
+    static let scanHelp = "Scan this with the Bismuth app on your iPhone, or copy the link and paste it there."
+    static let keyHelp = "The key from your Apple developer account is kept in the Keychain; the file is not kept."
 
     static func statusColor(_ status: PhoneStatus) -> Color {
         if case .failed = status { return .errorInk }
@@ -45,7 +49,7 @@ struct PhoneSettingsView: Component {
     }()
 
     static func expiryText(_ date: Date) -> String {
-        "Code works once, until " + timeFormatter.string(from: date)
+        "Works once, until " + timeFormatter.string(from: date)
     }
 
     static func pairedText(_ phone: PairedPhone) -> String {
@@ -59,62 +63,60 @@ struct PhoneSettingsView: Component {
         let statusColor = Self.statusColor(status)
         let phones = host.phones.phones
         let clipboard = clipboard
-        let copied = $copied
+        let tick = $tick
         let importing = Binding(get: { self.importing }, set: { self.importing = $0 })
         ScrollView {
-            VStack(alignment: .leading, spacing: Pixels(12)) {
+            SettingsPage(startsWithCard: true) {
                 if let failure = host.saveError {
                     Text(verbatim: failure).font(size: 12).foregroundColor(.errorInk).accessibilityIdentifier("phone.saveError")
                 }
-                Toggle(isOn: enabled) { Text("Let my iPhone use Bismuth").font(size: 13) }
-                    .accessibilityIdentifier("phone.enabled")
-                if !host.isOn {
-                    Text(verbatim: Self.explanation).font(size: 12).foregroundColor(.mutedInk)
-                        .accessibilityIdentifier("phone.explanation")
-                } else {
-                    HStack(spacing: Pixels(8)) {
-                        Text(verbatim: "\u{25CF}").font(size: 11).foregroundColor(statusColor)
-                        Text(verbatim: Self.statusText(status)).font(size: 11).foregroundColor(statusColor).lineLimit(2)
-                            .accessibilityIdentifier("phone.status")
+                SettingsCard {
+                    SettingsRow(title: "Let my iPhone use Bismuth", status: host.isOn ? Self.statusText(status) : nil,
+                                help: Self.explanation, statusInk: statusColor, statusID: "phone.status",
+                                isOn: enabled, id: "phone.enabled")
+                }
+                if host.isOn {
+                    SettingsHeader("Pair a phone")
+                    SettingsCard {
+                        if let invite = host.invite {
+                            pairing(host: host, invite: invite, clipboard: clipboard, tick: tick)
+                        } else {
+                            SettingsRow(title: "Show a pairing code", help: Self.scanHelp) {
+                                IconButton(.add, help: "Show a pairing code", id: "phone.pair") {
+                                    host.newInvite()
+                                }
+                            }
+                        }
                     }
-                    Text(verbatim: "Pair a phone").font(size: 14)
-                        .padding(Edges(top: Pixels(6), right: Pixels(0), bottom: Pixels(0), left: Pixels(0)))
-                    if let invite = host.invite {
-                        pairing(host: host, invite: invite, clipboard: clipboard, copied: copied)
-                    } else {
-                        Button("Show pairing code") { copied.wrappedValue = false; host.newInvite() }
-                            .accessibilityIdentifier("phone.pair")
+                    SettingsHeader("Paired phones")
+                    SettingsCard {
+                        if phones.isEmpty {
+                            SettingsRow(title: "No phones paired yet.", titleInk: .mutedInk, titleID: "phone.none") { EmptyGroup() }
+                        }
+                        ForEach(phones) { phone in
+                            VStack(alignment: .leading, spacing: Pixels(0)) {
+                                if phone.id != phones.first?.id { SettingsRule() }
+                                phoneRow(host: host, phone: phone)
+                            }
+                        }
                     }
-                    Text(verbatim: "Paired phones").font(size: 14)
-                        .padding(Edges(top: Pixels(6), right: Pixels(0), bottom: Pixels(0), left: Pixels(0)))
-                    if phones.isEmpty {
-                        Text(verbatim: "No phones paired yet.").font(size: 12).foregroundColor(.mutedInk)
-                            .accessibilityIdentifier("phone.none")
-                    }
-                    ForEach(phones) { phone in phoneRow(host: host, phone: phone) }
-                    Text(verbatim: "Push notifications").font(size: 14)
-                        .padding(Edges(top: Pixels(6), right: Pixels(0), bottom: Pixels(0), left: Pixels(0)))
-                    HStack(spacing: Pixels(8)) {
-                        Text(verbatim: "Key ID").font(size: 13)
-                        PhoneTextField(host: host, field: .keyID).frame(width: Pixels(160))
-                        Text(verbatim: "Team ID").font(size: 13)
-                        PhoneTextField(host: host, field: .teamID).frame(width: Pixels(160))
-                    }
-                    HStack(spacing: Pixels(8)) {
-                        Button("Choose key file\u{2026}") { importing.wrappedValue = true }
-                            .accessibilityIdentifier("phone.apns.choose")
-                        Text(verbatim: host.pushText).font(size: 12).foregroundColor(.mutedInk)
-                            .accessibilityIdentifier("phone.apns.status")
+                    SettingsHeader("Push notifications")
+                    SettingsCard {
+                        SettingsRow(title: "Key ID") { PhoneTextField(host: host, field: .keyID).frame(width: Pixels(180)) }
+                        SettingsRule()
+                        SettingsRow(title: "Team ID") { PhoneTextField(host: host, field: .teamID).frame(width: Pixels(180)) }
+                        SettingsRule()
+                        SettingsRow(title: "Key file", status: host.pushText, help: Self.keyHelp, statusID: "phone.apns.status") {
+                            IconButton(.chooseFile, help: "Choose the key file", id: "phone.apns.choose") {
+                                importing.wrappedValue = true
+                            }
+                        }
                     }
                     if let failure = host.apnsImportError {
                         Text(verbatim: failure).font(size: 11).foregroundColor(.errorInk).accessibilityIdentifier("phone.apns.error")
                     }
-                    Text(verbatim: "The key from your Apple developer account is kept in the Keychain; the file is not kept.")
-                        .font(size: 11).foregroundColor(.mutedInk)
                 }
             }
-            .padding(Pixels(16))
-            .frame(maxWidth: .infinity, alignment: .leading)
             .fileImporter(isPresented: importing, allowedContentTypes: [Self.keyFileType],
                           allowsMultipleSelection: false) { result in
                 guard case .success(let urls) = result, let url = urls.first else { return }
@@ -124,59 +126,60 @@ struct PhoneSettingsView: Component {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("settings.phone")
+        .task(id: self.tick) { await CopyTick.expire(tick) }
         .onAppear { host.pairingOpened() }
         .onDisappear { host.endPairing() }
     }
 
     @ElementBuilder
-    private func pairing(host: PhoneHost, invite: PairingInvite, clipboard: Clipboard, copied: Binding<Bool>) -> some ElementGroup {
+    private func pairing(host: PhoneHost, invite: PairingInvite, clipboard: Clipboard, tick: Binding<CopyTick?>) -> some ElementGroup {
         let link = invite.link()
         let bitmap = host.inviteBitmap
-        HStack(alignment: .top, spacing: Pixels(16)) {
+        HStack(alignment: .top, spacing: Pixels(20)) {
             if let bitmap {
-                Image(bitmap, scale: Float(bitmap.width) / 220, label: Text("Pairing code"))
-                    .frame(width: Pixels(220), height: Pixels(220))
+                Image(bitmap, scale: Float(bitmap.width) / 164, label: Text("Pairing code"))
+                    .frame(width: Pixels(164), height: Pixels(164))
+                    .cornerRadius(Pixels(8))
+                    .help(Self.scanHelp)
                     .accessibilityIdentifier("phone.qr")
             }
             VStack(alignment: .leading, spacing: Pixels(8)) {
-                Text(verbatim: "Scan this with the Bismuth app on your iPhone, or copy the link and paste it there.")
-                    .font(size: 12).foregroundColor(.mutedInk).lineLimit(3)
+                Text(verbatim: Self.scanTitle).font(size: 13).help(Self.scanHelp)
                 if let expires = host.inviteExpires {
-                    Text(verbatim: Self.expiryText(expires)).font(size: 11).foregroundColor(.mutedInk)
+                    Text(verbatim: Self.expiryText(expires)).font(size: 12).foregroundColor(.mutedInk)
                         .accessibilityIdentifier("phone.expiry")
                 }
-                Button(copied.wrappedValue ? "Copied" : "Copy pairing link") {
-                    if clipboard.write(link) { copied.wrappedValue = true }
-                }
-                .accessibilityIdentifier("phone.copyLink")
-                HStack(spacing: Pixels(8)) {
-                    Button("New code") { copied.wrappedValue = false; host.newInvite() }
-                        .accessibilityIdentifier("phone.newCode")
-                    Button("Done") { host.endPairing() }.accessibilityIdentifier("phone.pairDone")
+                HStack(spacing: Pixels(4)) {
+                    CopyTick.button(.copyPairingLink, help: HelpIcon.copyPairingLink.words, id: "phone.copyLink", of: invite.code,
+                                    tick: tick, clipboard: clipboard) { link }
+                    IconButton(.again, help: "Make a new code", id: "phone.newCode") { host.newInvite() }
+                    // A word, so that it can't be taken for the copy's tick.
+                    Button("Done") { host.endPairing() }
+                        .buttonStyle(CardButtonStyle(fill: .buttonFill))
+                        .cornerRadius(Pixels(8))
+                        .accessibilityIdentifier("phone.pairDone")
                 }
             }
+            Spacer()
         }
+        .padding(inset(0, 16))
     }
 
     @ElementBuilder
     private func phoneRow(host: PhoneHost, phone: PairedPhone) -> some ElementGroup {
         let id = phone.id
-        HStack(spacing: Pixels(8)) {
-            Text(verbatim: phone.name).font(size: 13).accessibilityIdentifier("phone.row.\(id.uuidString)")
-            Text(verbatim: Self.pairedText(phone)).font(size: 12).foregroundColor(.mutedInk)
-            Spacer()
-            Button("Unpair") { host.unpair(id) }.accessibilityIdentifier("phone.unpair.\(id.uuidString)")
+        SettingsRow(title: phone.name, status: Self.pairedText(phone), titleLines: 1, titleID: "phone.row.\(id.uuidString)") {
+            IconButton(.unpair, id: "phone.unpair.\(id.uuidString)") { host.unpair(id) }
         }
     }
 }
 
-/// A text field for the Key ID or Team ID. Typing stays in a draft; Return or leaving the field saves it.
+/// A text field for the Key ID or Team ID. Typing stays in a draft; Return, leaving the field or closing it saves it.
 struct PhoneTextField: Component {
     enum Field { case keyID, teamID }
     let host: PhoneHost
     let field: Field
     @State private var draft: String?
-    @FocusState private var focused: Bool
 
     var content: some ElementGroup {
         let host = host, field = field
@@ -191,10 +194,14 @@ struct PhoneTextField: Component {
             }
         }
         let binding = Binding<String>(get: { draft.wrappedValue ?? saved }, set: { draft.wrappedValue = $0 })
-        TextField(field == .keyID ? "ABC123DEFG" : "TEAM123456", text: binding)
-            .onSubmit { finish() }
-            .focused($focused)
-            .onChange(of: focused) { _, new in if !new { finish() } }
-            .accessibilityIdentifier(field == .keyID ? "phone.apns.keyID" : "phone.apns.teamID")
+        FilledField(height: 28) { focus in
+            TextField(field == .keyID ? "ABC123DEFG" : "TEAM123456", text: binding)
+                .onSubmit { finish() }
+                .focused(focus)
+                .onChange(of: focus.wrappedValue) { _, new in if !new { finish() } }
+                .onDisappear { finish() }
+                .accessibilityLabel(field == .keyID ? "Key ID" : "Team ID")
+                .accessibilityIdentifier(field == .keyID ? "phone.apns.keyID" : "phone.apns.teamID")
+        }
     }
 }

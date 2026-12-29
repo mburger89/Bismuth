@@ -275,7 +275,7 @@ import Testing
         entries[0].info?.lazyScanVersion = 2
         try JSONEncoder().encode(entries).write(to: temp.appendingPathComponent("cache/catalog.json"))
         #expect(catalog.scan()[0].info?.sampling?.temperature == 0.6)
-        #expect(catalog.scan()[0].info?.lazyScanVersion == 3)
+        #expect(catalog.scan()[0].info?.lazyScanVersion == 4)
     }
 
     @Test func followsSymlinkedRoots() throws {

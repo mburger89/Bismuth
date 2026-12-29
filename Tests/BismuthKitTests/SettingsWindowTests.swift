@@ -15,7 +15,8 @@ private final class Counter: @unchecked Sendable {
 
 @MainActor
 @Suite struct SettingsWindowTests {
-    private func window<R: Element>(_ size: Size<Pixels> = Size(width: Pixels(600), height: Pixels(1800)),
+    /// As wide as Settings opens, so every tab of the strip is in reach.
+    private func window<R: Element>(_ size: Size<Pixels> = Size(width: SettingsWindowController.windowSize.width, height: Pixels(1800)),
                                     _ root: @escaping @MainActor () -> R) throws -> TestWindow {
         let window = try TestWindow(size: size, content: root)
         window.tick()
@@ -25,8 +26,8 @@ private final class Counter: @unchecked Sendable {
 
     private func has(_ window: TestWindow, id: String) -> Bool { (try? window.element(identifier: id)) != nil }
 
-    private func callText(_ name: String) -> String {
-        let data = try! JSONSerialization.data(withJSONObject: ["name": name, "arguments": [String: Any]()])
+    private func callText(_ name: String) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: ["name": name, "arguments": [String: Any]()])
         return "<tool_call>\n\(String(decoding: data, as: UTF8.self))\n</tool_call>"
     }
 
@@ -150,8 +151,8 @@ private final class Counter: @unchecked Sendable {
             let w = try window { settingsWindowElement(SettingsWindowRoot(app: f.app, close: {}, gone: {})) }
             try await w.runUntil { has(w, id: "step-limit") }
             try w.click(w.element(identifier: "step-limit"))
-            #expect(w.presentedMenu?.items.map(\.title) == ["20", "50", "100", "200", "No limit"])
-            try w.chooseMenuItem("100")
+            #expect(w.presentedMenu?.items.map(\.title) == ["20 tool steps", "50 tool steps", "100 tool steps", "200 tool steps", "No limit"])
+            try w.chooseMenuItem("100 tool steps")
             await f.app.flushSaves()
             #expect(await f.permissions.settings.maxToolSteps == 100)
             let text = try String(contentsOf: f.root.appendingPathComponent("permissions.json"), encoding: .utf8)
@@ -241,18 +242,18 @@ private final class Counter: @unchecked Sendable {
             #expect(xs == xs.sorted(), "appearance is the fourth tab")
             try w.click(w.element(identifier: "settings.tab.appearance"))
             try await w.runUntil { has(w, id: "settings-appearance-glass") }
-            #expect(f.app.appearance.glass == AppearanceStyle.glassEnabledAtLaunch)
+            #expect(f.app.appearance.glass == false, "off until chosen")
             #expect(try w.element(identifier: "settings-appearance-glass").isEnabled == AppearanceStyle.glassEnabledAtLaunch)
             if AppearanceStyle.glassEnabledAtLaunch {
-                #expect((try? w.element(label: "Off is lighter on battery and GPU.")) != nil)
-                try w.click(w.element(identifier: "settings-appearance-glass"))
-                try await w.runUntil { !f.app.appearance.glass }
-                await f.app.flushSaves()
-                #expect(await f.settings.glass == false, "saved")
+                #expect(try w.element(identifier: "settings-appearance-glass").hint == "Off is lighter on battery and GPU.")
                 try w.click(w.element(identifier: "settings-appearance-glass"))
                 try await w.runUntil { f.app.appearance.glass }
+                await f.app.flushSaves()
+                #expect(await f.settings.glass, "saved")
+                try w.click(w.element(identifier: "settings-appearance-glass"))
+                try await w.runUntil { !f.app.appearance.glass }
             } else {
-                #expect((try? w.element(label: "Glass is off for this launch (BISMUTH_GLASS=0).")) != nil)
+                #expect(try w.element(identifier: "settings-appearance-glass").hint == "Glass is off for this launch (BISMUTH_GLASS=0).")
             }
         }
     }
@@ -306,7 +307,7 @@ extension SettingsWindowTests {
             try await w.runUntil { (try? w.element(identifier: "settings.permissions.autoLoadImages")) != nil }
             #expect(f.app.permissionSettings.autoLoadImages == false)
             #expect((try? w.element(label: "Load pictures in answers automatically")) != nil)
-            #expect((try? w.element(label: PermissionsSettingsView.autoLoadImagesNote)) != nil)
+            #expect((try? w.element(identifier: "settings.permissions.autoLoadImages"))?.hint == PermissionsSettingsView.autoLoadImagesNote)
             #expect(PermissionsSettingsView.autoLoadImagesNote
                 == "The model picks these addresses, so a web page it read could use one to send out what\u{2019}s in the chat.")
             try w.click(w.element(identifier: "settings.permissions.autoLoadImages"))

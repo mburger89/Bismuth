@@ -242,14 +242,23 @@ struct VideoStrip: Component, @MainActor Equatable {
     let name: String
     let clip: VideoClip
     let ui: ChatUIState
+    var width: Float = VideoStrip.frameWidth
+    var spacing: Float = VideoStrip.gap
+    /// Only as wide as its frames, so the bubble around it is too.
+    var fits = false
     @Environment(\.displayScale) var displayScale
 
     /// Counts `content` runs, so tests can see that a finished strip is not rebuilt.
     @MainActor static var buildCount = 0
     @MainActor private static func noteBuild() { buildCount += 1 }
 
-    static func == (l: VideoStrip, r: VideoStrip) -> Bool { l.key == r.key && l.name == r.name && l.clip == r.clip && l.ui === r.ui }
+    static func == (l: VideoStrip, r: VideoStrip) -> Bool {
+        l.key == r.key && l.name == r.name && l.clip == r.clip && l.ui === r.ui && l.width == r.width && l.spacing == r.spacing && l.fits == r.fits
+    }
 
+    /// A step's frames: eight fit in a bubble that has text margins, or with narrow ones.
+    static let stepFrame: Float = 60
+    static let widestStepFrame: Float = 62
     static let frameWidth: Float = 84
     static let gap: Float = 6
     /// The tallest a frame may be (a tall, narrow video), so a strip stays a strip.
@@ -258,9 +267,9 @@ struct VideoStrip: Component, @MainActor Equatable {
     static let captionHeight: Float = 2 + 16
 
     /// The height a frame is drawn at: the video's own shape at the frame width, never taller than `maxFrameHeight`.
-    static func frameHeight(for clip: VideoClip) -> Float {
-        guard let w = clip.pixelWidth, let h = clip.pixelHeight, w > 0, h > 0 else { return (frameWidth * 9 / 16).rounded() }
-        return min(maxFrameHeight, (frameWidth * Float(h) / Float(w)).rounded())
+    static func frameHeight(for clip: VideoClip, width: Float = VideoStrip.frameWidth) -> Float {
+        guard let w = clip.pixelWidth, let h = clip.pixelHeight, w > 0, h > 0 else { return (width * 9 / 16).rounded() }
+        return min(maxFrameHeight, (width * Float(h) / Float(w)).rounded())
     }
 
     /// The strip's cells: each frame with its place, identified by place and file.
@@ -274,18 +283,23 @@ struct VideoStrip: Component, @MainActor Equatable {
         let strip = ui.clips.strips[key]
         let frames = strip?.frames ?? []
         let id = key.text
-        let height = Self.frameHeight(for: clip) + Self.captionHeight
+        let width = width, spacing = spacing
+        let height = Self.frameHeight(for: clip, width: width) + Self.captionHeight
+        // The stored moments say how many there will be before the frames are worked out; a send may carry fewer.
+        let count = Float(frames.isEmpty ? clip.moments.count : frames.count)
+        // Never wider than a bubble with its 8 pt margins: past that the strip scrolls inside.
+        let wide: Pixels = fits ? Pixels(min(count * width + max(0, count - 1) * spacing, BlockStyle.bubbleWidth - 16)) : .infinity
         ScrollView(.horizontal) {
-            LazyHStack(alignment: .top, spacing: Pixels(Self.gap)) {
+            LazyHStack(alignment: .top, spacing: Pixels(spacing)) {
                 // A cell is its place and its picture: when the sent frames replace the stored ones, the cells are new and
                 // ask for their pictures (a kept cell's `onAppear` would never run again).
                 ForEach(Self.cells(frames), id: \.id) { cell in
                     VideoStripFrame(key: key, name: name, index: cell.index, frame: cell.frame, ui: ui, scale: scale,
-                                    height: Self.frameHeight(for: clip)).equatable()
+                                    height: Self.frameHeight(for: clip, width: width), width: width).equatable()
                 }
             }
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: wide)
         .frame(height: Pixels(height))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(name), \(frames.count) frames of a video, \(ClipPolicy.timeText(clip.seconds))")
@@ -303,16 +317,17 @@ struct VideoStripFrame: Component, @MainActor Equatable {
     let ui: ChatUIState
     let scale: Double
     let height: Float
+    let width: Float
 
     static func == (l: VideoStripFrame, r: VideoStripFrame) -> Bool {
-        l.key == r.key && l.index == r.index && l.frame == r.frame && l.name == r.name && l.ui === r.ui && l.scale == r.scale && l.height == r.height
+        l.key == r.key && l.index == r.index && l.frame == r.frame && l.name == r.name && l.ui === r.ui && l.scale == r.scale && l.height == r.height && l.width == r.width
     }
 
     var content: some ElementGroup {
         let key = key, name = name, index = index, frame = frame, ui = ui, scale = scale, height = height
         let bitmap = ui.clips.bitmaps[frame.url.path]
         let time = ClipPolicy.timeText(frame.seconds)
-        let width = VideoStrip.frameWidth
+        let width = width
         VStack(alignment: .leading, spacing: Pixels(2)) {
             Button { ui.clipSheet = ClipSheetItem(key: key, name: name, index: index) } label: {
                 if let bitmap {
@@ -367,15 +382,13 @@ struct ClipSheet: Component {
                 Color.markdownCodeFill.frame(width: Pixels(Self.width), height: Pixels(270))
             }
             HStack(spacing: Pixels(8)) {
-                Button("Previous") { move(-1) }.disabled(index == 0)
-                    .accessibilityIdentifier("clip-previous")
-                Button("Next") { move(1) }.disabled(index >= frames.count - 1)
-                    .accessibilityIdentifier("clip-next")
+                IconButton(.previous, id: "clip-previous", isDisabled: index == 0) { move(-1) }
+                IconButton(.next, id: "clip-next", isDisabled: index >= frames.count - 1) { move(1) }
                 Text(verbatim: "\(index + 1) of \(frames.count)").font(size: 12).foregroundColor(.mutedInk)
-                Button("Close") { ui.clipSheet = nil }
-                    .keyboardShortcut(.cancelAction)
-                    .accessibilityIdentifier("clip-sheet-close")
+                Spacer()
+                IconButton(.close, id: "clip-sheet-close") { ui.clipSheet = nil }
             }
+            .frame(width: Pixels(Self.width))
         }
         .padding(inset(16, 16))
         .accessibilityElement(children: .contain)
@@ -405,9 +418,9 @@ struct VideoAttachmentView: Component, @MainActor Equatable {
         let attachment = attachment, clip = clip, ui = ui
         let key = attachment.id.uuidString
         VStack(alignment: .leading, spacing: Pixels(4)) {
-            VideoStrip(key: .attachment(attachment.id), name: attachment.name, clip: clip, ui: ui).equatable()
+            VideoStrip(key: .attachment(attachment.id), name: attachment.shownName, clip: clip, ui: ui).equatable()
             HStack(spacing: Pixels(6)) {
-                Text(verbatim: "\u{25B6} \(attachment.name) \u{00B7} \(ClipPolicy.timeText(clip.seconds))")
+                Text(verbatim: "\u{25B6} \(attachment.shownName) \u{00B7} \(ClipPolicy.timeText(clip.seconds))")
                     .font(size: 11).foregroundColor(.mutedInk).lineLimit(1)
                     .accessibilityIdentifier("video-name-\(key)")
                 if let sent = attachment.sentAsImage {

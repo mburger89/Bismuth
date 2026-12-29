@@ -1,6 +1,6 @@
-# SwiftLint configuration for Bismuth (blocking in CI).
+# SwiftLint configuration for Bismuth (violations block publishing).
 # Philosophy: surface real bug classes early, stay silent on the house style.
-# There is no baseline: the tree is clean and `swiftlint lint --strict` must stay at zero.
+# There is no baseline: `swiftlint lint --strict` must be at zero before every merge.
 # Rule choices match MetalUI's .swiftlint.yml so both projects share one house style.
 # Tests/.swiftlint.yml relaxes force_unwrapping for tests only.
 

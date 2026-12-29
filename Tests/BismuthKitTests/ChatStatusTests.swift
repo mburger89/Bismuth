@@ -7,12 +7,12 @@ import Testing
 
 /// Counts how often one observed property of a session announces a change.
 @MainActor private final class Fires {
-    private(set) var count = 0
+    private(set) var calls = 0
     init<T>(_ read: @escaping @MainActor () -> T) { arm(read) }
     private func arm<T>(_ read: @escaping @MainActor () -> T) {
         withObservationTracking { _ = read() } onChange: { [weak self] in
             Task { @MainActor in
-                self?.count += 1
+                self?.calls += 1
                 self?.arm(read)
             }
         }
@@ -71,8 +71,8 @@ import Testing
         let speed = Fires { session.replySpeed }
         await reply(session, "two")
         try await Task.sleep(for: .milliseconds(50))
-        #expect(percent.count == 0)
-        #expect(speed.count == 0)
+        #expect(percent.calls == 0)
+        #expect(speed.calls == 0)
         await f.tearDown()
     }
 
@@ -82,8 +82,8 @@ import Testing
         let speed = Fires { session.replySpeed }
         await reply(session, "one")
         try await Task.sleep(for: .milliseconds(50))
-        #expect(percent.count == 1)
-        #expect(speed.count == 1)
+        #expect(percent.calls == 1)
+        #expect(speed.calls == 1)
         await f.tearDown()
     }
 
@@ -92,14 +92,6 @@ import Testing
         #expect(session.status.modelName == AppFixture.small)
         await reply(session, "hi")
         #expect(session.status == ChatStatus(modelName: AppFixture.small, contextPercent: 42, tokensPerSecond: 38))
-        await f.tearDown()
-    }
-
-    @Test func openModelPickerOpensPicker() async throws {
-        let (f, session) = try await rig(prompts: [4250], speeds: [38])
-        f.app.pickerOpen = false
-        session.openModelPicker()
-        #expect(f.app.pickerOpen)
         await f.tearDown()
     }
 

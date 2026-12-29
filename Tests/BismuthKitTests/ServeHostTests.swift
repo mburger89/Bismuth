@@ -322,7 +322,7 @@ extension ProcessSuites {
         }
 
         @Test func engineNeedsReloadIsAServerErrorAndTheNextRequestReloads() async throws {
-            try await withServe(script: ["tokens": ["a"], "delayMs": 1, "needsReloadAtCall": 0]) { f, host, port in
+            try await withServe(script: ["tokens": ["a"], "delayMs": 1, "needsReloadAtCall": 0]) { f, _, port in
                 let a = try #require(ServeTestClient(port: port))
                 a.send(ServeTestClient.http("POST", "/v1/chat/completions", port: port, body: chatBody(stream: false)))
                 let failed = try #require(await a.response())

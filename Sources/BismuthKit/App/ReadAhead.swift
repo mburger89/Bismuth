@@ -79,20 +79,25 @@ extension ChatSession {
 
 extension AppModel {
     /// Called when a chat's run is over and nothing queued started. Starts a read of the next turn's prompt when the rule says so.
-    func considerReadAhead(_ session: ChatSession) {
-        guard readAhead == nil, !isShuttingDown else { return }
-        guard ReadAheadRule.shouldRead(session.readAheadFacts(app: self)) else { return }
+    /// True when it did: the read then says that the turn is over.
+    @discardableResult
+    func considerReadAhead(_ session: ChatSession) -> Bool {
+        guard readAhead == nil, !isShuttingDown, session.agent == nil else { return false }
+        guard ReadAheadRule.shouldRead(session.readAheadFacts(app: self)) else { return false }
         let id = UUID()
         let holder = EngineTurnLine.Holder(id: id, label: "Read-ahead", isChat: true)
-        guard turnLine.takeBackground(holder, onStop: { [weak self] in self?.stopReadAhead() }) else { return }
+        guard turnLine.takeBackground(holder, onStop: { [weak self] in self?.stopReadAhead() }) else { return false }
+        session.turnOpen = false
+        let chatID = session.id
         readAheadStarted += 1
         let requestID = "\(session.id.uuidString.prefix(8))-read-\(readAheadStarted)"
         readAhead = ReadAheadRun(requestID: requestID, holder: id)
         let tools = session.lastSentTools
         readAhead?.task = Task { @MainActor [weak self, weak session] in
-            await self?.runReadAhead(session: session, tools: tools, requestID: requestID, holder: id)
+            await self?.runReadAhead(session: session, chatID: chatID, tools: tools, requestID: requestID, holder: id)
         }
         watchPowerState()
+        return true
     }
 
     /// Asks the read to stop; it ends by itself within about one micro-batch and gives the turn up. Never waits.
@@ -126,9 +131,14 @@ extension AppModel {
         turnLine.release(holder)
     }
 
-    private func runReadAhead(session: ChatSession?, tools: [ToolSpec], requestID: String, holder: UUID) async {
+    private func runReadAhead(session: ChatSession?, chatID: UUID, tools: [ToolSpec], requestID: String, holder: UUID) async {
         defer { finishReadAhead(holder: holder) }
-        guard let session else { return }
+        if let session { await readNextPrompt(session, tools: tools, requestID: requestID) }
+        // However the read went. Said while the read still holds the engine, so it goes before the next reply's request.
+        await endTurn(chatID: chatID)
+    }
+
+    private func readNextPrompt(_ session: ChatSession, tools: [ToolSpec], requestID: String) async {
         // The same builder as a real next turn, so the engine's checkpoint lands where the next turn will share the text.
         var params = await session.generateParams(requestID: requestID, tools: tools, readOnly: true)
         // A send, a switch or a quit may have come while the request was built (pictures are scaled off the main actor).

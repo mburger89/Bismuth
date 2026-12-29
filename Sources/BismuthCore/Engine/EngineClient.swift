@@ -223,7 +223,9 @@ public actor EngineClient {
         return try await task.value
     }
 
-    public func stop() async {
+    /// Ends the helper. A GGUF helper that is ready is first given `savingFor` at most to write the chat that is due.
+    public func stop(savingFor limit: Duration = .seconds(5)) async {
+        await flush(within: limit)
         generation += 1
         startTask?.cancel()
         let old = session
@@ -240,8 +242,43 @@ public actor EngineClient {
     /// Same URL: nothing. Another URL: `stop()`, then later starts launch `url`. Restart bookkeeping is untouched.
     public func setExecutable(_ url: URL) async {
         guard url != currentExecutable else { return }
+        await flush(within: .seconds(5))   // while the old helper is still the current one
         currentExecutable = url
-        await stop()
+        await stop(savingFor: .zero)
+    }
+
+    // MARK: - Saved chats
+
+    /// The helper that keeps read chats: the GGUF one, while it is ready. The MLX helper keeps none, and a crashed one has
+    /// nothing left to save.
+    private var savingSession: Session? {
+        state == .ready && currentExecutable == defaultExecutable ? session : nil
+    }
+
+    private func flush(within limit: Duration) async {
+        guard limit > .zero, let live = savingSession else { return }
+        _ = try? await live.connection.request(EngineMethod.flush, nil, timeout: limit)
+    }
+
+    /// The chat's turn is over. The answer is not waited for. It is written before later requests, but the helper starts a task
+    /// for each, so it may handle them in another order.
+    public func turnEnded(chatID: UUID) async {
+        guard let live = savingSession, let params = try? Self.encode(ChatNote(chatID: chatID)) else { return }
+        _ = try? await live.connection.requestWithID(EngineMethod.turnEnded, params: params, timeout: .seconds(5))
+    }
+
+    /// The chat is being deleted: the helper drops what it was going to save of it. Waits `limit` at most.
+    public func forget(chatID: UUID, within limit: Duration = .seconds(2)) async {
+        guard let live = savingSession, let params = try? Self.encode(ChatNote(chatID: chatID)) else { return }
+        _ = try? await live.connection.request(EngineMethod.forget, params, timeout: limit)
+    }
+
+    /// Stops or goes on saving with the loaded model; `savedChats` is the folder for one that was loaded without. Waits
+    /// `limit` at most.
+    public func setSaving(_ on: Bool, savedChats: SavedChatsParams? = nil, within limit: Duration = .seconds(5)) async {
+        guard let live = savingSession,
+              let params = try? Self.encode(SavingParams(on: on, savedChats: savedChats)) else { return }
+        _ = try? await live.connection.request(EngineMethod.saving, params, timeout: limit)
     }
 
     public func stateChanges() -> AsyncStream<EngineState> {

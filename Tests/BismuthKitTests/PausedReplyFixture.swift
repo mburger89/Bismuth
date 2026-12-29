@@ -14,17 +14,17 @@ private final class LoopOkTool: BismuthTool, @unchecked Sendable {
     func run(_ call: ToolCall, context: ToolContext) async throws -> ToolOutput { ToolOutput(text: "ok") }
 }
 
-let loopToolCall: String = {
-    let data = try! JSONSerialization.data(withJSONObject: ["name": "stub_tool", "arguments": [String: Any]()])
+func loopToolCall() throws -> String {
+    let data = try JSONSerialization.data(withJSONObject: ["name": "stub_tool", "arguments": [String: Any]()])
     return "<tool_call>\n\(String(decoding: data, as: UTF8.self))\n</tool_call>"
-}()
+}
 
 /// Four identical calls pause the reply; then `rest` answers. Runs `body` with the window showing the pause, or with
 /// `showRow` false showing the same transcript without the row (`pausedNoticeID` cleared before the first draw of the pause).
 @MainActor
 func withPausedReply(rest: [[String]] = [["Done."]], showRow: Bool = true,
                      _ body: (AppFixture, ChatSession, TestWindow) async throws -> Void) async throws {
-    let script: [String: Any] = ["replies": Array(repeating: [loopToolCall], count: 4) + rest, "delayMs": 1]
+    let script: [String: Any] = ["replies": Array(repeating: [try loopToolCall()], count: 4) + rest, "delayMs": 1]
     try await withFixture(script: script, withModels: true, tools: ToolRegistry(tools: [LoopOkTool()])) { f in
         await f.app.refreshModels()
         await f.app.select(model: try f.model(AppFixture.small))

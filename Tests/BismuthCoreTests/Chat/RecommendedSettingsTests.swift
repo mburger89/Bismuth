@@ -86,6 +86,15 @@ private func sampling(_ s: Sampling) -> SamplingSet {
         #expect(r.settings.systemPrompt == "hi" && r.settings.kvCache == .q8_0)
     }
 
+    @Test func followingRecommendedValuesKeepsTheMTPSwitch() {
+        var s = stored(custom: [])
+        s.mtp = false
+        let r = RecommendedSettings.resolve(stored: s, info: fitInfo(), format: .gguf, family: nil, budget: MemoryBudget(
+            physicalBytes: 64 << 30, gpuWorkingSetBytes: 48 << 30))
+        #expect(!r.settings.mtp)
+        #expect(r.settings.custom == [])
+    }
+
     @Test func labels() {
         #expect(RecommendedSettings.label(.family(.qwen4), thinking: true) == "Recommended for Qwen4 (thinking)")
         #expect(RecommendedSettings.label(.family(.qwen4), thinking: false) == "Recommended for Qwen4 (no thinking)")

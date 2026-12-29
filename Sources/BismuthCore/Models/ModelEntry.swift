@@ -4,6 +4,14 @@ public enum ModelSource: String, Codable, Sendable { case lmStudio, hermes, olla
 
 public enum ModelFormat: String, Codable, Sendable { case gguf, mlx }
 
+/// Where a model's MTP layer, which guesses the next tokens, is.
+public enum MTPSource: Codable, Sendable, Equatable {
+    /// In the model file itself.
+    case builtIn
+    /// In an `mtp-*.gguf` beside the model.
+    case file(URL, bytes: UInt64)
+}
+
 public struct ModelEntry: Identifiable, Codable, Sendable, Equatable {
     /// Stable: "lmStudio:<relative path>", "hermes:<file>", "ollama:<name>:<tag>", "folder:<abs path>", "hf:<org>/<repo>".
     public var id: String
@@ -25,12 +33,14 @@ public struct ModelEntry: Identifiable, Codable, Sendable, Equatable {
     public var seesWithoutProjector: Bool
     /// For an MLX entry `fileURL` is the model folder (the snapshot folder in the Hugging Face cache).
     public var format: ModelFormat
+    /// The model's MTP layer; nil when it has none that Bismuth uses.
+    public var mtp: MTPSource?
 
     public init(id: String, displayName: String, source: ModelSource, fileURL: URL,
                 info: GGUFInfo? = nil, isOffline: Bool = false, modifiedAt: Date? = nil,
                 unavailableReason: String? = nil, projectorURL: URL? = nil,
                 knownVisionModel: KnownProjector? = nil, format: ModelFormat = .gguf,
-                seesWithoutProjector: Bool = false) {
+                seesWithoutProjector: Bool = false, mtp: MTPSource? = nil) {
         self.id = id
         self.displayName = displayName
         self.source = source
@@ -43,6 +53,7 @@ public struct ModelEntry: Identifiable, Codable, Sendable, Equatable {
         self.knownVisionModel = knownVisionModel
         self.format = format
         self.seesWithoutProjector = seesWithoutProjector
+        self.mtp = mtp
     }
 
     /// Whether the model can be shown pictures: it has a projector, or its own folder holds the vision weights.
@@ -63,5 +74,6 @@ public struct ModelEntry: Identifiable, Codable, Sendable, Equatable {
         knownVisionModel = try c.decodeIfPresent(KnownProjector.self, forKey: .knownVisionModel)
         format = try c.decodeIfPresent(ModelFormat.self, forKey: .format) ?? .gguf
         seesWithoutProjector = try c.decodeIfPresent(Bool.self, forKey: .seesWithoutProjector) ?? false
+        mtp = try c.decodeIfPresent(MTPSource.self, forKey: .mtp)
     }
 }

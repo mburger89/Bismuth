@@ -40,7 +40,9 @@ final class PushSender {
 
     /// Seconds since the last keyboard, mouse or other input on the Mac.
     nonisolated static func macIdleSeconds() -> TimeInterval {
-        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+        // All ones is CoreGraphics' "any input event".
+        guard let anyInput = CGEventType(rawValue: ~0) else { preconditionFailure("CGEventType takes any raw value") }
+        return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
     }
 
     /// Decides by the rules and, when it is a go, sends to every phone with a token. Nothing is sent without the key, Key ID

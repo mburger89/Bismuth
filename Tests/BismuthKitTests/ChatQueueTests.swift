@@ -140,6 +140,11 @@ private final class RecordingTransport: PushTransport, @unchecked Sendable {
             _ = session.submit("queued", images: [])
             let medium = try f.model(AppFixture.medium), small = try f.model(AppFixture.small)
             async let first: Void = f.app.select(model: medium)
+            // The two have no fixed order of their own: the second pick comes once the first has been made. Yielding, not
+            // sleeping: the first must still be under way, and the fake engine can load it within one poll.
+            let deadline = ContinuousClock.now + .seconds(10)
+            while f.app.selectedModelID != medium.id, ContinuousClock.now < deadline { await Task.yield() }
+            #expect(f.app.selectedModelID == medium.id && f.app.loadedModelID == small.id)
             async let second: Void = f.app.select(model: small)
             _ = await (first, second)
             await settle(session, users: 2)

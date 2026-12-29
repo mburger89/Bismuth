@@ -1,5 +1,6 @@
 // Adapted from Alloy ComposerModel.swift at ff5563e
 // Attachments adapted from Alloy ComposerModel.swift at 2e1647e
+import AppKit
 import BismuthCore
 import Foundation
 import MetalUI
@@ -30,25 +31,67 @@ public struct PendingAttachment: Identifiable, Equatable, Sendable {
     public let isVideo: Bool
 }
 
-/// The model behind the composer: the draft and its keys. Return sends, ⇧Return adds a line, Esc stops a running reply.
+/// Holds back the round button's clicks that are only the rest of a double click: its action changes under the pointer.
+@MainActor struct RoundClicks {
+    var now: @MainActor () -> ContinuousClock.Instant = { .now }
+    var within: Duration = .seconds(NSEvent.doubleClickInterval)
+    private var last: (sends: Bool, at: ContinuousClock.Instant)?
+
+    /// Whether this click counts. Right after another one, a Stop never does, and a Send only after a Send. A click held
+    /// back starts the time again.
+    mutating func allows(sends: Bool) -> Bool {
+        let time = now()
+        if let last, time - last.at < within, last.sends != sends || !sends {
+            self.last = (last.sends, time)
+            return false
+        }
+        last = (sends, time)
+        return true
+    }
+}
+
+/// The model behind the composer: the draft and its keys. Return sends, ⇧Return adds a line, Esc stops a running reply, or with none closes the task card.
 @MainActor @Observable
 public final class ComposerModel {
     public var draft = "" {
-        didSet { if draft != oldValue { slashSelection = 0; slashDismissed = false } }
+        didSet { if draft != oldValue { slashSelection = 0; slashDismissed = false; noteContent() } }
     }
+    /// Whether there is anything to send. Written only when it changes, so the round button re-runs only then.
+    public private(set) var hasContent = false
+    private func noteContent() {
+        let now = !attachments.isEmpty || !pendingAttachments.isEmpty || draft.contains { !$0.isWhitespace }
+        guard now != hasContent else { return }
+        hasContent = now
+        if !now { tellFiles() }
+    }
+    /// Set while an intake lands: it leaves the waiting list before its picture joins the others, and nobody outside may
+    /// see the box empty in between.
+    @ObservationIgnored private var landing = false
+    private func tellFiles() {
+        if !landing { filesChanged?() }
+    }
+    /// Told when pictures or videos come or go, and when there is nothing left to send.
+    @ObservationIgnored var filesChanged: (@MainActor () -> Void)?
+    /// Guards the round button, whose action changes under the pointer.
+    @ObservationIgnored var roundClicks = RoundClicks()
     /// The editor's selection as `Character` offsets into ``draft`` (`TextField(selectedOffsets:)`); empty is the
     /// caret and `nil` is unknown (the end of the draft is used).
     public var caret: Range<Int>?
     /// Whether the message field holds the keyboard focus, kept by the view.
     @ObservationIgnored var hasFocus = false
+    /// Raised to put the keyboard back in the message field, as when Escape closes the task card from one of its fields.
+    private(set) var focusRequests = 0
+    func requestFocus() { focusRequests += 1 }
     /// The chat this composer sends to; set by the column. Weak: the host owns the UI state that owns this model.
     @ObservationIgnored weak var host: (any ChatHost)?
 
     /// The images waiting to be sent with the next message, in the order they were added.
-    public internal(set) var attachments: [ImageAttachment] = []
+    public internal(set) var attachments: [ImageAttachment] = [] { didSet { noteContent(); tellFiles() } }
     /// Pictures and videos whose intake is still running, in the order they were added. The view shows an `attachment-pending`
     /// placeholder for each; `cancelPending` stops one.
-    public internal(set) var pendingAttachments: [PendingAttachment] = []
+    public internal(set) var pendingAttachments: [PendingAttachment] = [] {
+        didSet { noteContent(); tellFiles() }
+    }
     /// How many intakes are still running.
     public var pending: Int { pendingAttachments.count }
     @ObservationIgnored private var intakeTasks: [UUID: Task<Void, Never>] = [:]
@@ -62,15 +105,17 @@ public final class ComposerModel {
     /// Text recognition runs still going.
     @ObservationIgnored private var recognizing = 0
     @ObservationIgnored private var sending = false
+    /// Counts `cancelSend`, so a send that was waiting knows it is off.
+    @ObservationIgnored private var sendGeneration = 0
     @ObservationIgnored private var errorTask: Task<Void, Never>?
     @ObservationIgnored var errorDuration: Duration = .seconds(5)
     /// How long Send waits for text recognition that is still running.
     @ObservationIgnored var recognitionWait: Duration = .seconds(3)
     /// Reads the text in a stored image; tests swap it.
-    @ObservationIgnored var recognizer: @Sendable (URL) async -> String = { await TextRecognizer.recognize($0) }
+    @ObservationIgnored var recognizer: @Sendable (URL) async -> String? = { await TextRecognizer.recognize($0) }
     /// Reads the text in a video's first frames (chosen moments); tests swap it.
-    @ObservationIgnored var clipRecognizer: @Sendable (VideoClip, UUID, AttachmentStore) async -> String = { clip, chatID, store in
-        (try? await VideoIntake.readText(clip, chatID: chatID, store: store)) ?? ""
+    @ObservationIgnored var clipRecognizer: @Sendable (VideoClip, UUID, AttachmentStore) async -> String? = { clip, chatID, store in
+        try? await VideoIntake.readText(clip, chatID: chatID, store: store)
     }
     /// The text reads of videos still going, by attachment id; removing the chip cancels its read.
     @ObservationIgnored private var clipReads: [UUID: Task<Void, Never>] = [:]
@@ -136,8 +181,15 @@ public final class ComposerModel {
             send()
             return .handled
         case .escape:
-            guard let host, host.isGenerating else { return .ignored }
-            host.stop()
+            guard let host else { return .ignored }
+            // The open card comes first, on screen or scrolled out of sight: a second press stops the reply.
+            if host.taskCardShown {
+                host.ui.cardExpanded = false
+            } else if host.isGenerating {
+                host.stop()
+            } else {
+                return .ignored
+            }
             return .handled
         default:
             return .ignored
@@ -188,13 +240,39 @@ public final class ComposerModel {
         guard !text.isEmpty || !attachments.isEmpty || pending > 0 else { return }
         guard isBusy else { dispatch(); return }
         sending = true
-        Task { [weak self] in
+        Task { [weak self, generation = sendGeneration] in
             guard let self else { return }
             while self.pending > 0 { try? await Task.sleep(for: .milliseconds(10)) }
             let deadline = ContinuousClock.now + self.recognitionWait
             while self.recognizing > 0, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+            guard generation == self.sendGeneration else { return }
             self.sending = false
             self.dispatch()
+        }
+    }
+
+    /// Drops a send that is still waiting for pictures; the draft and the chips stay.
+    func cancelSend() {
+        sendGeneration += 1
+        sending = false
+    }
+
+    /// The composer now sends to another chat than `old`: the chips' files move to that chat's folder.
+    func moveFiles(from old: UUID) {
+        guard let target = host?.attachmentTarget, target.chatID != old else { return }
+        attachments = attachments.filter { move($0, from: old, to: target) }
+    }
+
+    private func move(_ attachment: ImageAttachment, from old: UUID, to target: AttachmentTarget) -> Bool {
+        do {
+            try target.store.move(attachment.allFiles, from: old, to: target.chatID)
+            return true
+        } catch {
+            // The chip goes, so nothing would own what is left of it, in either folder.
+            target.store.delete(attachment, chatID: old)
+            target.store.delete(attachment, chatID: target.chatID)
+            showError(ImageIntakeError.unreadable.userMessage)
+            return false
         }
     }
 
@@ -211,6 +289,7 @@ public final class ComposerModel {
             showError(line)
             return
         }
+        host.ui.sendReveal += 1
         replaceDraft("", caret: 0)
         attachments = []
         thumbnails = [:]
@@ -228,6 +307,7 @@ public final class ComposerModel {
             return
         }
         guard let taken = host.takeQueued(id) else { return }
+        requestFocus()
         if !taken.text.isEmpty {
             let text = draft.isEmpty ? taken.text : draft + "\n" + taken.text
             replaceDraft(text, caret: text.count)
@@ -408,7 +488,19 @@ public final class ComposerModel {
             if case .success(let attachment) = result { Self.discard(attachment, target: target) }
             return
         }
+        landing = true
+        // Told once, however this ends.
+        defer {
+            landing = false
+            filesChanged?()
+        }
         endPending(id)
+        var target = target
+        // The draft went to another chat while this was taken in: the files follow.
+        if case .success(let attachment) = result, let now = host?.attachmentTarget, now.chatID != target.chatID {
+            guard move(attachment, from: target.chatID, to: now) else { return }
+            target = now
+        }
         switch result {
         case .failure(.cancelled): break
         case .failure(let failure): showError(failure.userMessage)
@@ -446,7 +538,12 @@ public final class ComposerModel {
             let text = await recognizer(url)
             guard let self else { return }
             self.recognizing -= 1
-            if let index = self.attachments.firstIndex(where: { $0.id == id }) { self.attachments[index].recognizedText = text }
+            // Moved to another chat's folder while it was being read: read it there.
+            if text?.isEmpty ?? true, let now = self.host?.attachmentTarget {
+                let moved = now.store.url(chatID: now.chatID, file: url.lastPathComponent)
+                if moved != url, !FileManager.default.fileExists(atPath: url.path) { return self.recognize(id, moved) }
+            }
+            if let index = self.attachments.firstIndex(where: { $0.id == id }) { self.attachments[index].keepText(text) }
         }
     }
 
@@ -459,8 +556,12 @@ public final class ComposerModel {
             guard let self else { return }
             self.clipReads[id] = nil
             self.recognizing -= 1
+            // The frames moved to another chat's folder while they were read: read them there.
+            if text?.isEmpty ?? true, !Task.isCancelled, let now = self.host?.attachmentTarget, now.chatID != chatID {
+                return self.recognizeClip(id, clip, target: now)
+            }
             if !Task.isCancelled, let index = self.attachments.firstIndex(where: { $0.id == id }) {
-                self.attachments[index].recognizedText = text
+                self.attachments[index].keepText(text)
             }
         }
     }

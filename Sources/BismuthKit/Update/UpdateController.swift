@@ -51,6 +51,8 @@ public final class UpdateController {
     public let model: UpdateModel
     private let driver: UpdateDriving
     private let shutdown: @MainActor () async -> Void
+    /// Asked before a restart stops anything; false leaves the update waiting.
+    private let mayRestart: @MainActor () async -> Bool
     private let now: @MainActor () -> Date
     private let hasBusySessions: @MainActor () -> Int
     public private(set) var started = false
@@ -58,12 +60,14 @@ public final class UpdateController {
 
     public init(driver: UpdateDriving, model: UpdateModel, now: @escaping @MainActor () -> Date = { Date() },
                 busySessions: @escaping @MainActor () -> Int = { 0 },
-                shutdown: @escaping @MainActor () async -> Void = {}) {
+                shutdown: @escaping @MainActor () async -> Void = {},
+                mayRestart: @escaping @MainActor () async -> Bool = { true }) {
         self.hasBusySessions = busySessions
         self.driver = driver
         self.model = model
         self.now = now
         self.shutdown = shutdown
+        self.mayRestart = mayRestart
         model.automaticChecks = driver.automaticChecks
         model.checkIntent = { [weak self] in self?.checkForUpdates() }
         model.restartIntent = { [weak self] in self?.restartToUpdate() }
@@ -129,6 +133,10 @@ public final class UpdateController {
     private func beginRestart() {
         restarting = true
         Task { @MainActor in
+            guard await mayRestart() else {
+                restarting = false
+                return
+            }
             await shutdown()
             driver.installNow()
         }

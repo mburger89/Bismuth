@@ -45,7 +45,7 @@ extension ProcessSuites {
             try await withFixture { f in
                 let host = installHost(f, addresses: ["100.100.1.2"])
                 let w = try await openPhoneTab(f)
-                #expect(has(w, "phone.explanation"))
+                #expect(try w.element(identifier: "phone.enabled").hint == PhoneSettingsView.explanation)
                 for id in ["phone.status", "phone.pair", "phone.apns.choose", "phone.apns.keyID"] { #expect(!has(w, id), "\(id)") }
                 #expect(host.status == .off && !host.isListening && !host.isPolling)
             }
@@ -61,7 +61,6 @@ extension ProcessSuites {
                 #expect(host.isOn && host.isListening)
                 let status = try w.element(identifier: "phone.status")
                 #expect((status.value ?? status.label ?? "").hasPrefix("Listening on "))
-                #expect(!has(w, "phone.explanation"))
                 for id in ["phone.pair", "phone.apns.choose", "phone.apns.keyID", "phone.apns.teamID", "phone.apns.status",
                            "phone.row.\(phone.id.uuidString)", "phone.unpair.\(phone.id.uuidString)"] {
                     #expect(has(w, id), "\(id)")
@@ -105,7 +104,7 @@ extension ProcessSuites {
 
                 // Off again: back to the switch alone, nothing listening.
                 try w.click(w.element(identifier: "phone.enabled"))
-                try await w.runUntil { has(w, "phone.explanation") }
+                try await w.runUntil { !has(w, "phone.status") }
                 #expect(!host.isListening && !host.isPolling)
             }
         }

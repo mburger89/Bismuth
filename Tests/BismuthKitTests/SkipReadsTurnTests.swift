@@ -3,8 +3,8 @@
 import Foundation
 import Testing
 
-private func callText(_ name: String, _ arguments: [String: Any] = [:]) -> String {
-    let data = try! JSONSerialization.data(withJSONObject: ["name": name, "arguments": arguments])
+private func callText(_ name: String, _ arguments: [String: Any] = [:]) throws -> String {
+    let data = try JSONSerialization.data(withJSONObject: ["name": name, "arguments": arguments])
     return "<tool_call>\n\(String(decoding: data, as: UTF8.self))\n</tool_call>"
 }
 
@@ -143,7 +143,7 @@ private func callText(_ name: String, _ arguments: [String: Any] = [:]) -> Strin
     }
 
     @Test func repeatedSkippedReadsStillMeetTheLoopGuard() async throws {
-        let call = callText("read_file", ["path": "image.png"])
+        let call = try callText("read_file", ["path": "image.png"])
         let r = try await rig(replies: [[call], [call], [call], ["done"]])
         defer { await r.finish() }
         r.f.app.current?.send("go")
@@ -195,13 +195,13 @@ private func callText(_ name: String, _ arguments: [String: Any] = [:]) -> Strin
         #expect(r.records.first?.call.arguments["path"] == .string(Self.typedName))
         let sent = r.paramsSent()
         #expect(sent.count == 2)
-        let wire = sent.last.map { String(decoding: try! JSONEncoder().encode($0.messages), as: UTF8.self) } ?? ""
+        let wire = try sent.last.map { String(decoding: try JSONEncoder().encode($0.messages), as: UTF8.self) } ?? ""
         #expect(wire.contains(Self.typedName))
         #expect(!wire.contains("\\u202F") && !wire.contains("\u{202F}") && !wire.contains(NSTemporaryDirectory()))
     }
 
     @Test func aNearNameReadThreeTimesMeetsTheLoopGuardLikeAnExactOne() async throws {
-        let call = callText("read_file", ["path": Self.typedName])
+        let call = try callText("read_file", ["path": Self.typedName])
         let r = try await rig(replies: [[call], [call], [call], ["done"]], level: .fullAccess)
         defer { await r.finish() }
         try plant(r)

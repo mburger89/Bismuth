@@ -23,6 +23,11 @@ public struct ChatStatus: Equatable, Sendable {
     public static let redFrom = 85
     public static let barCells = 7
     public static let separator = " \u{00B7} "
+    /// Ends the model name of a chat whose messages go to Claude or Codex, after `separator`.
+    public static let leavesThisMac = "Leaves this Mac"
+
+    /// Whether a model name marks its chat as one that leaves the Mac.
+    public static func marksLeaving(_ name: String?) -> Bool { name?.hasSuffix(separator + leavesThisMac) == true }
 
     public static func level(percent: Int) -> ContextLevel {
         percent >= redFrom ? .red : percent >= amberFrom ? .amber : .normal
@@ -46,8 +51,4 @@ public struct ChatStatus: Equatable, Sendable {
     public var speedText: String? { tokensPerSecond.map { "\($0) tok/s" } }
 
     public var isMeasured: Bool { contextPercent != nil || tokensPerSecond != nil }
-
-    public func line(modelText: String?) -> String {
-        [modelText, contextText, speedText].compactMap { $0 }.joined(separator: Self.separator)
-    }
 }

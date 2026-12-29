@@ -27,6 +27,24 @@ struct ChatLogPerfTests {
         #expect(times[320_000]! / max(times[160_000]!, 1e-6) < 3.0)
     }
 
+    /// Agent text takes the same append as a local reply, without the watch for repeats: equal pieces stay linear.
+    @Test func agentTextIsLinear() {
+        var times: [Int: Double] = [:]
+        for n in [40_000, 80_000, 160_000, 320_000] {
+            var log = ChatLog()
+            log.journaling = true
+            log.beginAgentReply(modelName: "m")
+            let start = Date()
+            for _ in 0..<n {
+                log.applyAgentText("abcd")
+                _ = log.drainChanges()
+            }
+            times[n] = Date().timeIntervalSince(start)
+            print("PERF agent \(n) \(times[n]!)")
+        }
+        #expect(times[320_000]! / max(times[160_000]!, 1e-6) < 3.0)
+    }
+
     @Test func fourCharPiecesIntoLargeBlock() {
         let a = time(20_000, piece: "abcd", prefill: 200_000)
         let b = time(40_000, piece: "abcd", prefill: 200_000)
@@ -59,13 +77,29 @@ struct ChatLogRepeatPerfTests {
             pieces.append(String(v))
             i += 4
         }
+        /// Microseconds of this thread's CPU time per scalar, which other work on the Mac does not add to.
+        func cost(_ apply: (String) -> Void) -> Double {
+            let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            for p in pieces { apply(p) }
+            return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e3 / Double(scalars.count)
+        }
         var log = ChatLog()
         log.beginReply(modelName: "m")
-        let start = Date()
-        for p in pieces { log.applyPiece(p) }
-        let per = Date().timeIntervalSince(start) / Double(scalars.count) * 1e6
-        print("PERF repeat watch \(per) us per scalar")
+        let per = cost { log.applyPiece($0) }
+        // A yardstick measured here and now: the same text appended with neither the watch nor the splitting off of
+        // thinking (`splitter.feed`). The median of five runs, since each is only a few milliseconds.
+        let plain = (0..<5).map { _ in
+            var unwatched = ChatLog()
+            unwatched.beginAgentReply(modelName: "m")
+            return cost { unwatched.applyAgentText($0) }
+        }.sorted()[2]
+        print("PERF repeat watch \(per) us per scalar, \(plain) without")
         #expect(!log.repeatCut)
+        // The 2 µs is for a release build. A debug build is slower, so there the reply is held to the yardstick (about 70).
+        #if DEBUG
+        #expect(per / plain <= 120)
+        #else
         #expect(per <= 2.0)
+        #endif
     }
 }

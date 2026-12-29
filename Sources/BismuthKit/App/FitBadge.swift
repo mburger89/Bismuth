@@ -8,21 +8,18 @@ public enum FitBadgeKind: String, Equatable, Sendable {
     case offline = "Offline"
 }
 
-/// The small pill beside a model: green when it fits, amber when the GPU limit must be raised, red when it cannot run, grey offline.
+/// The words beside a model: cyan when it fits, orange when the GPU limit must be raised, red when it cannot run, grey offline.
 struct FitBadge: Component, Equatable {
     let kind: FitBadgeKind
 
     var content: some ElementGroup {
-        let (tint, ink): (Color, Color) = switch kind {
-        case .fits: (.okTint, .okInk)
-        case .needsLimit: (.warnTint, .warnInk)
-        case .tooBig: (.errorTint, .errorInk)
-        case .offline: (.sidebarFill, .mutedInk)
+        let ink: Color = switch kind {
+        case .fits: .stepCyan
+        case .needsLimit: .stepOrange
+        case .tooBig: .stepRed
+        case .offline: .mutedInk
         }
-        Text(verbatim: kind.rawValue).font(size: 11).foregroundColor(ink).lineLimit(1)
-            .padding(inset(8, 2))
-            .background(tint)
-            .cornerRadius(Pixels(8))
+        Text(verbatim: kind.rawValue).font(size: 12).foregroundColor(ink).lineLimit(1)
             .accessibilityIdentifier("fit-badge")
     }
 }

@@ -11,7 +11,6 @@ import Testing
 private final class DividerStubHost: ChatHost {
     var log = ChatLog()
     var isGenerating = false
-    var thinking = false
     let ui = ChatUIState()
 
     func send(_ text: String) {}
@@ -55,8 +54,8 @@ private final class DividerStubHost: ChatHost {
         let (host, id) = host(steps: 14)
         let window = try window(host)
         try await window.runUntil { present(window, id: "compaction-\(id)") }
-        #expect(present(window, label: "Compacted · 14 earlier steps kept on the task card"))
-        #expect(present(window, label: "Show summary"))
+        #expect(present(window, label: "Shortened. 14 earlier steps are on the task card."))
+        #expect(present(window, label: "Show the summary"))
         #expect(!present(window, id: "summary-\(id)"))
     }
 
@@ -64,7 +63,32 @@ private final class DividerStubHost: ChatHost {
         let (host, id) = host(steps: 1)
         let window = try window(host)
         try await window.runUntil { present(window, id: "compaction-\(id)") }
-        #expect(present(window, label: "Compacted · 1 earlier step kept on the task card"))
+        #expect(present(window, label: "Shortened. 1 earlier step is on the task card."))
+    }
+
+    /// Help on the words would keep the row from being retained; the step count shows in the opened summary instead.
+    @Test func theLineHasNoHelpAndTheSummaryCountsTheSteps() async throws {
+        let (host, id) = host(steps: 3)
+        host.ui.summariesShown = [id]
+        let window = try window(host)
+        try await window.runUntil { present(window, id: "summary-\(id)") }
+        let line = try window.element(label: "Shortened. 3 earlier steps are on the task card.")
+        #expect(line.hint == nil)
+        #expect(present(window, id: "summary-steps-\(id)"))
+    }
+
+    @Test func noStepsSayNothingAboutSteps() async throws {
+        #expect(CompactionDivider.caption(steps: 0, skipped: false) == "Shortened.")
+        #expect(CompactionDivider.caption(steps: 0, skipped: true) == "Shortened, without a summary.")
+        let host = DividerStubHost()
+        host.log = ChatLog(blocks: [.user(id: "u1", text: "go"), .assistantText(id: "a1", text: "ok", modelName: "m")])
+        let record = CompactionRecord(summary: "Little happened.", summarySkipped: false, covered: [], clipped: [], coveredSteps: 0,
+                                      trigger: .manual, modelName: "m", at: Date())
+        let id = host.log.appendCompaction(record)
+        host.ui.summariesShown = [id]
+        let window = try window(host)
+        try await window.runUntil { present(window, id: "summary-\(id)") }
+        #expect(!present(window, id: "summary-steps-\(id)"))
     }
 
     @Test func showSummaryExpands() async throws {
@@ -73,7 +97,7 @@ private final class DividerStubHost: ChatHost {
         try await window.runUntil { present(window, id: "show-summary-\(id)") }
         try window.click(window.element(identifier: "show-summary-\(id)"))
         try await window.runUntil { present(window, id: "summary-\(id)") }
-        #expect(present(window, label: "Hide summary"))
+        #expect(present(window, label: "Hide the summary"))
         #expect(host.ui.summariesShown == [id])
     }
 
@@ -84,7 +108,7 @@ private final class DividerStubHost: ChatHost {
         try await window.runUntil { present(window, id: "summary-\(id)") }
         try window.click(window.element(identifier: "show-summary-\(id)"))
         try await window.runUntil { !present(window, id: "summary-\(id)") }
-        #expect(present(window, label: "Show summary"))
+        #expect(present(window, label: "Show the summary"))
         #expect(host.ui.summariesShown.isEmpty)
     }
 
@@ -92,7 +116,7 @@ private final class DividerStubHost: ChatHost {
         let (host, id) = host(steps: 4, summary: "Earlier messages are not shown.", skipped: true)
         let window = try window(host)
         try await window.runUntil { present(window, id: "compaction-\(id)") }
-        #expect(present(window, label: "Compacted · summary skipped · 4 earlier steps kept on the task card"))
+        #expect(present(window, label: "Shortened, without a summary. 4 earlier steps are on the task card."))
         #expect(!present(window, id: "show-summary-\(id)"))
         #expect(!present(window, id: "summary-\(id)"))
     }

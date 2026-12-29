@@ -1,5 +1,8 @@
 # Effort Levels Implementation Plan
 
+> **Changed 2026-12-22:** the Thinking toggle moved from the message box to the model's settings. Decide where the Effort menu
+> goes before starting this work.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Real effort levels for models whose template takes `reasoning_effort` (Qwen4, Inkling 2, gpt-oss and any

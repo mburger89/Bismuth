@@ -31,11 +31,11 @@ public enum ProcessSweep {
     static func find(marker: String) -> [Handle] {
         #if os(macOS)
         let needle = Array("\(variable)=\(marker)".utf8)
-        var count = proc_listallpids(nil, 0)
-        guard count > 0 else { return [] }
-        var pids = [pid_t](repeating: 0, count: Int(count) + 64)
-        count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
-        guard count > 0 else { return [] }
+        var listed = proc_listallpids(nil, 0)
+        guard listed > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(listed) + 64)
+        listed = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        guard listed > 0 else { return [] }
         var argMax: Int32 = 0
         var size = MemoryLayout<Int32>.size
         var mib: [Int32] = [CTL_KERN, KERN_ARGMAX]
@@ -43,7 +43,7 @@ public enum ProcessSweep {
         var buffer = [UInt8](repeating: 0, count: Int(argMax))
         let me = getpid()
         var found: [Handle] = []
-        for pid in pids.prefix(Int(count)) where pid > 0 && pid != me {
+        for pid in pids.prefix(Int(listed)) where pid > 0 && pid != me {
             var length = buffer.count
             var args: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
             if sysctl(&args, 3, &buffer, &length, nil, 0) != 0 || length <= 4 { length = 0 }
@@ -62,7 +62,8 @@ public enum ProcessSweep {
         let n = proc_pidfdinfo(pid, markerFD, PROC_PIDFDVNODEPATHINFO, &info, Int32(MemoryLayout<vnode_fdinfowithpath>.size))
         guard n == Int32(MemoryLayout<vnode_fdinfowithpath>.size) else { return false }
         let path = withUnsafeBytes(of: &info.pvip.vip_path) { raw in
-            String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
+            guard let start = raw.baseAddress else { preconditionFailure("vip_path is a fixed, non-empty buffer") }
+            return String(cString: start.assumingMemoryBound(to: CChar.self))
         }
         return path.hasSuffix("/" + markerFileName(marker))
         #else

@@ -10,8 +10,8 @@ import Testing
     static let preserveTemplate = "{% if enable_thinking %}<think>{% endif %}{% if preserve_thinking is defined %}{% endif %}"
         + "{% for m in messages %}{{ m.content }}{% endfor %}"
 
-    private static func callText() -> String {
-        let data = try! JSONSerialization.data(withJSONObject: ["name": "stub_tool", "arguments": [String: Any]()])
+    private static func callText() throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: ["name": "stub_tool", "arguments": [String: Any]()])
         return "<tool_call>\n\(String(decoding: data, as: UTF8.self))\n</tool_call>"
     }
 
@@ -70,7 +70,7 @@ import Testing
 
     @Test func reasoningReachesTheEngine() async throws {
         try await with(name: "Qwen3.6 Test", architecture: "qwen35moe", template: Self.preserveTemplate,
-                       replies: [["<think>plan</think>", Self.callText()], ["done"]]) { f, session, record in
+                       replies: [["<think>plan</think>", Self.callText()], ["done"]]) { f, _, record in
             await f.send("go")
             let sent = params(record)
             #expect(sent.count == 2)

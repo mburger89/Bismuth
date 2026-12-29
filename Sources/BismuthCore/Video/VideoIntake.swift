@@ -41,7 +41,7 @@ public enum VideoIntake {
             var attachment = ImageAttachment(name: name, file: first, pixelWidth: info.width, pixelHeight: info.height,
                                              byteCount: bytes, clip: clip)
             if readsText {
-                attachment.recognizedText = try await readText(clip, chatID: chatID, store: store)
+                attachment.keepText(try await readText(clip, chatID: chatID, store: store))
             }
             try Task.checkCancellation()
             return attachment
@@ -57,16 +57,17 @@ public enum VideoIntake {
         return order.prefix(textMoments).sorted()
     }
 
-    /// The text of the chosen frames, in time order, each line once.
-    public static func readText(_ clip: VideoClip, chatID: UUID, store: AttachmentStore) async throws -> String {
+    /// The text of the chosen frames, in time order, each line once; nil when a frame couldn't be read and the
+    /// others gave no text.
+    public static func readText(_ clip: VideoClip, chatID: UUID, store: AttachmentStore) async throws -> String? {
         let chosen = textMomentIndices(clip.moments)
-        let reads = try await withThrowingTaskGroup(of: (Int, String).self) { group in
+        let reads = try await withThrowingTaskGroup(of: (Int, String?).self) { group in
             for index in chosen {
                 guard let file = clip.moments[index].files.first else { continue }
                 let url = store.url(chatID: chatID, file: file)
                 group.addTask { (index, await TextRecognizer.recognize(url)) }
             }
-            var found: [(Int, String)] = []
+            var found: [(Int, String?)] = []
             for try await read in group { found.append(read) }
             try Task.checkCancellation()
             return found.sorted { $0.0 < $1.0 }
@@ -74,11 +75,12 @@ public enum VideoIntake {
         var seen: Set<String> = []
         var lines: [String] = []
         for (_, text) in reads {
-            for line in text.split(whereSeparator: \.isNewline) {
+            for line in (text ?? "").split(whereSeparator: \.isNewline) {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 if !trimmed.isEmpty, seen.insert(trimmed).inserted { lines.append(trimmed) }
             }
         }
+        if lines.isEmpty, reads.contains(where: { $0.1 == nil }) { return nil }
         return lines.joined(separator: "\n")
     }
 }

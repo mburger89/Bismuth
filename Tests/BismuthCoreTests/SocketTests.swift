@@ -12,7 +12,7 @@ private final class Box<T>: @unchecked Sendable {
 }
 
 /// Reads up to `count` lines from a client's stream, failing (by returning fewer) after `timeout` instead of hanging.
-private func readLines(_ client: SocketClient, count: Int, timeout: Double = 5) async -> [String] {
+private func readLines(_ client: SocketClient, count: Int, timeout: Double = 60) async -> [String] {
     let got = Box<[String]>([])
     let task = Task {
         do {
@@ -27,17 +27,6 @@ private func readLines(_ client: SocketClient, count: Int, timeout: Double = 5) 
     return got.current
 }
 
-/// Waits for the stream to end; returns whether it ended cleanly (true), with an error (false), or timed out (nil).
-private func streamEnd(_ client: SocketClient, timeout: Double = 5) async -> Bool? {
-    let result = Box<Bool?>(nil)
-    let task = Task {
-        do { for try await _ in client.lines {}; result.withValue { $0 = true } } catch { result.withValue { $0 = false } }
-    }
-    _ = await eventually(timeout: timeout) { result.current != nil }
-    task.cancel()
-    return result.current
-}
-
 private func tempSocket() throws -> (dir: URL, path: URL) {
     // Short path: sun_path is 104 bytes.
     let dir = URL(fileURLWithPath: "/tmp/bsock-\(UInt32.random(in: 0...UInt32.max))")
@@ -45,7 +34,8 @@ private func tempSocket() throws -> (dir: URL, path: URL) {
     return (dir, dir.appendingPathComponent("c.sock"))
 }
 
-private func eventually(timeout: Double = 5, _ condition: () -> Bool) async -> Bool {
+/// The limit only ends a test that hangs, so it is long: a busy Mac runs things seconds late.
+private func eventually(timeout: Double = 60, _ condition: () -> Bool) async -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
         if condition() { return true }
@@ -70,9 +60,9 @@ private func rawConnect(_ path: URL) throws -> Int32 {
     return fd
 }
 
-/// Blocking read to end of stream (5 s receive timeout). Returns the complete lines and whether EOF was reached.
+/// Blocking read to end of stream (60 s receive timeout). Returns the complete lines and whether EOF was reached.
 private func drain(_ fd: Int32) -> (lines: [String], ended: Bool) {
-    var timeout = timeval(tv_sec: 5, tv_usec: 0)
+    var timeout = timeval(tv_sec: 60, tv_usec: 0)
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
     var received = Data()
     var buffer = [UInt8](repeating: 0, count: 64 * 1024)
@@ -175,9 +165,11 @@ private func openFDCount() -> Int {
         let connected = Box(0)
         try server.start { _ in connected.withValue { $0 += 1 } }
         defer { server.stop() }
-        let client = try SocketClient.connect(path: path, timeout: .seconds(2))
-        defer { client.close() }
-        #expect(await streamEnd(client) == true)
+        // A bare socket: a rejected one may be closed before `SocketClient.connect` has set it up, and that throws.
+        let fd = try rawConnect(path)
+        defer { Darwin.close(fd) }
+        let (lines, ended) = drain(fd)
+        #expect(ended && lines.isEmpty)
         #expect(connected.current == 0)
     }
 
@@ -322,6 +314,8 @@ private func openFDCount() -> Int {
         for index in 0..<sent { #expect(connection.send(Data("line-\(index)-".utf8) + Data(repeating: 0x61, count: 1000))) }
         connection.sendFinal(Data("fell behind".utf8))
         #expect(!connection.send(Data("late".utf8)))
+        // Reading sooner would take lines the queue has not dropped yet.
+        #expect(await eventually { connection.queuedBytes < 4096 })
 
         let (complete, ended) = drain(fd)
         #expect(ended, "expected end of stream with no partial line")

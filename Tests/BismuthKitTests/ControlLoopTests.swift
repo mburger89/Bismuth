@@ -93,7 +93,7 @@ private struct ControlLoopRigFailed: Error {}
     }
 
     @Test func phoneContinueResumesItsOwnChat() async throws {
-        try await withPausedChat { f, session, path, phones, pairing in
+        try await withPausedChat { f, session, path, _, pairing in
             let phone = try TestClient(path: path)
             let paired = await phone.request(.pair(code: pairing.newCode(), device: PhoneDeviceInfo(name: "Test iPhone", topic: "app.bismuth.phone"),
                                                    minVersion: 2, maxVersion: 3))

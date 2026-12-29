@@ -166,6 +166,13 @@ extension ProcessSuites {
                 let w = try await openServeTab(f)
                 try await w.runUntil { has(w, "serve.contextWarning") }
                 #expect(has(w, "serve.contextWarning.settings"))
+                #expect(try w.element(identifier: "serve.contextWarning").value == "Small Model is set to 16K context")
+                #expect(try w.element(identifier: "serve.contextWarning.need").value == "Coding agents need 32K or more.")
+                // The panel's x closes this popover, not the title bar's.
+                try w.click(w.element(identifier: "serve.contextWarning.settings"))
+                try await w.runUntil { has(w, "model-settings-panel") }
+                try w.click(w.element(identifier: "model-settings-close"))
+                try await w.runUntil { !has(w, "model-settings-panel") }
             }
         }
 
@@ -183,10 +190,10 @@ extension ProcessSuites {
         @Test func statusCopy() {
             typealias V = ServeSettingsView
             #expect(V.statusText(.off, loading: nil, generating: nil, waiting: 0) == "Off")
-            #expect(V.statusText(.serving(port: 1), loading: nil, generating: nil, waiting: 0) == "Serving \u{B7} idle")
-            #expect(V.statusText(.serving(port: 1), loading: nil, generating: "Codex", waiting: 0) == "Serving \u{B7} Codex is generating")
-            #expect(V.statusText(.serving(port: 1), loading: "Qwen", generating: "Codex", waiting: 2) == "Serving \u{B7} loading Qwen")
-            #expect(V.statusText(.serving(port: 1), loading: nil, generating: nil, waiting: 3) == "Serving \u{B7} 3 waiting")
+            #expect(V.statusText(.serving(port: 1), loading: nil, generating: nil, waiting: 0) == "Serving, idle")
+            #expect(V.statusText(.serving(port: 1), loading: nil, generating: "Codex", waiting: 0) == "Serving, Codex is generating")
+            #expect(V.statusText(.serving(port: 1), loading: "Qwen", generating: "Codex", waiting: 2) == "Serving, loading Qwen")
+            #expect(V.statusText(.serving(port: 1), loading: nil, generating: nil, waiting: 3) == "Serving, 3 waiting")
             #expect(V.statusText(.failed("Boom"), loading: nil, generating: nil, waiting: 0) == "Boom")
         }
 

@@ -51,21 +51,25 @@ struct AnswerImageView: Component {
         VStack(alignment: .leading, spacing: Pixels(0)) {
             switch model.phase(url) {
             case .card:
-                BlockChrome(kind: .notice, title: heading, summary: host, id: "answer-image-\(url)") {
+                PictureCard(heading: heading, host: host, chip: "", url: url) {
                     Button(Self.loadButton) { model.load(url, chatID: chatID) }
+                        .buttonStyle(BubbleButtonStyle())
+                        .cornerRadius(Pixels(8))
                         .accessibilityIdentifier("answer-image-load")
                 }
             case .loading:
-                BlockChrome(kind: .notice, title: heading, summary: host, chip: "Loading", id: "answer-image-\(url)") {
+                PictureCard(heading: heading, host: host, chip: "Loading", url: url) {
                     EmptyGroup()
                 }
             case .failed(let error):
-                BlockChrome(kind: .error, title: heading, summary: host, id: "answer-image-\(url)") {
+                PictureCard(heading: heading, host: host, chip: "", url: url, failed: true) {
                     VStack(alignment: .leading, spacing: Pixels(6)) {
                         Text(verbatim: error.message).font(size: 12).foregroundColor(.errorInk)
                             .accessibilityIdentifier("answer-image-error")
                         if Self.canRetry(error) {
                             Button(Self.retryButton) { model.load(url, chatID: chatID) }
+                                .buttonStyle(BubbleButtonStyle())
+                                .cornerRadius(Pixels(8))
                                 .accessibilityIdentifier("answer-image-retry")
                         }
                     }
@@ -91,6 +95,41 @@ struct AnswerImageView: Component {
             }
         }
         .onAppear { model.appeared(url, chatID: chatID) }
+    }
+}
+
+/// A picture that is not shown yet, inside the reply's bubble: what it is, where from, and what can be done.
+private struct PictureCard<Actions: ElementGroup>: Component {
+    let heading: String
+    let host: String
+    let chip: String
+    let url: String
+    var failed = false
+    let actions: Actions
+
+    init(heading: String, host: String, chip: String, url: String, failed: Bool = false,
+         @ElementBuilder actions: () -> Actions) {
+        self.heading = heading; self.host = host; self.chip = chip; self.url = url; self.failed = failed
+        self.actions = actions()
+    }
+
+    var content: some ElementGroup {
+        VStack(alignment: .leading, spacing: Pixels(8)) {
+            HStack(spacing: Pixels(8)) {
+                Image(systemName: failed ? "exclamationmark.triangle" : "photo").font(.system(size: 12))
+                    .foregroundColor(failed ? Color.errorInk : Color.mutedInk).accessibilityHidden(true)
+                Text(verbatim: heading).font(size: 13)
+                if !host.isEmpty { Text(verbatim: host).font(size: 12).foregroundColor(.mutedInk) }
+                if !chip.isEmpty {
+                    Text(verbatim: chip).font(size: 11).foregroundColor(.mutedInk)
+                        .accessibilityIdentifier("block-chip-answer-image-\(url)")
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("block-header-answer-image-\(url)")
+            actions
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

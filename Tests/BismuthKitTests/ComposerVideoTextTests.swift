@@ -79,7 +79,7 @@ import Testing
             _ = await waitUntil(timeout: .seconds(4)) { model.attachments.count == 1 }
             let id = try #require(model.attachments.first?.id)
             model.remove(id)
-            _ = await waitUntil(timeout: .seconds(3)) { stopped.value }
+            _ = await waitUntil(timeout: .seconds(3)) { stopped.value && !model.isBusy }
             #expect(stopped.value)
             #expect(!model.isBusy)
         }

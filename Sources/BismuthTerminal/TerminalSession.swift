@@ -82,9 +82,16 @@ public final class TerminalSession {
     /// Set once a message is accepted, until the reply starts or something else prints: no prompt in between.
     var holdPrompt = false
     var sentSomething = false
+    /// A message was accepted and the flags have not yet shown its reply running.
+    var awaitingReply = false
+    /// The flags showed the reply running and then ended, with no stop.
+    var replyEnded = false
+    var sawStop = false
     var lastSendRefused = false
     /// An error notice arrived after the first send: a one-shot run that ended in one exits 1.
     var sawErrorNotice = false
+    /// The app said, in the chat, that it couldn't save it.
+    var sawSaveNotice = false
     var showThinking = false
     /// The tool blocks seen so far, in order, to tell a call that waits for an earlier one from one that runs.
     var toolOrder: [String] = []
@@ -165,6 +172,10 @@ public final class TerminalSession {
             } catch let exit as Exit {
                 return exit.code
             } catch is Disconnected {
+                if finishRunAtEnd, sentSomething, replyUnderway || replyEnded {
+                    sayOnError(connectionGone.line ?? "")
+                    return 1
+                }
                 if sawFellBehind, reconnect != nil {
                     sawFellBehind = false
                     backlog.removeAll()
@@ -285,7 +296,11 @@ public final class TerminalSession {
     func request(_ request: RemoteRequest) async throws -> RemoteReply {
         let id = nextRequestID
         nextRequestID += 1
-        do { try connection.send(ClientMessage(id: id, request: request)) } catch { throw Disconnected() }
+        do { try connection.send(ClientMessage(id: id, request: request)) } catch {
+            // What had already arrived is still read, up to the end of the connection.
+            while let item = try? await streamItem() { backlog.append(item) }
+            throw Disconnected()
+        }
         while true {
             let item = try await streamItem()
             if case .server(.reply(let replyID, let reply), _) = item, replyID == id { return reply }
@@ -345,9 +360,11 @@ public final class TerminalSession {
                 promptShown = false
                 if let code = try await handleInput(line) { return await leave(code) }
             case .inputEnded:
-                if finishRunAtEnd, sentSomething, !lastSendRefused { await waitForIdle() }
+                var end = RunEnd.asExpected
+                if finishRunAtEnd, sentSomething, !lastSendRefused { end = await waitForIdle() }
+                if let line = end.line { sayOnError(line) }
                 let pausedAtEnd = finishRunAtEnd && flags.pausedNoticeID != nil
-                return await leave(lastSendRefused || sawErrorNotice || pausedAtEnd ? 1 : 0)
+                return await leave(lastSendRefused || sawErrorNotice || pausedAtEnd || end != .asExpected ? 1 : 0)
             case .interrupt:
                 if flags.generating, !stopRequested {
                     stopRequested = true
@@ -355,6 +372,11 @@ public final class TerminalSession {
                 } else {
                     return await leave(0)
                 }
+            }
+            // The window switched chats, or this terminal fell behind: a one-shot can't follow its reply any more.
+            if action != .none, finishRunAtEnd, sentSomething, replyUnderway {
+                sayOnError(RunEnd.cutOff.line ?? "")
+                return await leave(1)
             }
             switch action {
             case .none: break
@@ -368,23 +390,70 @@ public final class TerminalSession {
         }
     }
 
-    /// At end of input after an accepted send (a one-shot `bismuth new "msg"`): stays attached and prints the run as it
-    /// goes, until the open chat is idle. Each `chats` reply comes through the ordered pump, so every event decided
-    /// before it has been handled by then. Ctrl-C leaves at once.
-    private func waitForIdle() async {
-        while true {
-            guard let reply = try? await request(.chats), case .chats(let rows) = reply else { return }
-            while !backlog.isEmpty {
-                switch backlog.removeFirst() {
-                case .server(.event(let event), _): handle(event)
-                case .interrupt: return
-                default: break
-                }
+    /// How a one-shot's run ended, where the chat itself does not say it.
+    private enum RunEnd {
+        case asExpected, unsaved, cutOff, lost
+
+        var line: String? {
+            switch self {
+            case .asExpected: nil
+            case .unsaved: "This chat couldn't be saved."
+            case .cutOff: "The reply was cut off."
+            case .lost: "The connection to Bismuth was lost."
             }
-            if flags.pausedNoticeID != nil { return }  // paused for repeating itself: the run waits for a person
-            if (rows.first(where: \.isCurrent)?.state ?? .idle) == .idle || action != .none { return }
+        }
+    }
+
+    /// Whether a reply is still being written, or one is about to be.
+    private var replyUnderway: Bool { awaitingReply || flags.generating || flags.compacting }
+
+    /// What a one-shot says when the connection goes: the reply had ended, or not.
+    private var connectionGone: RunEnd { replyEnded ? .lost : .cutOff }
+
+    private func sayOnError(_ line: String) {
+        finishLine()
+        output.writeError(line + "\n")
+    }
+
+    /// At end of input after an accepted send (a one-shot `bismuth new "msg"`): stays attached and prints the run as it
+    /// goes, until this terminal's chat is idle. Each `chats` reply comes through the ordered pump, so every event
+    /// decided before it has been handled by then. Ctrl-C leaves at once.
+    private func waitForIdle() async -> RunEnd {
+        while true {
+            let reply: RemoteReply
+            do {
+                reply = try await request(.chats)
+            } catch is Disconnected {
+                // What arrived before the connection went is still printed.
+                _ = handleBacklog()
+                return connectionGone
+            } catch {
+                return .asExpected  // a second Ctrl-C
+            }
+            guard case .chats(let rows) = reply, handleBacklog() else { return .asExpected }
+            if flags.pausedNoticeID != nil { return .asExpected }  // paused for repeating itself: it waits for a person
+            if action != .none { return replyUnderway ? .cutOff : .asExpected }
+            // A chat that was never saved is not listed: the attached chat's flags say whether it is still at work.
+            if let row = rows.first(where: { $0.id == chatID }) {
+                if row.state == .saveFailed { return .unsaved }
+                if row.state == .idle { return .asExpected }
+            } else if !flags.generating, !flags.compacting {
+                return sawSaveNotice ? .unsaved : .asExpected
+            }
             try? await Task.sleep(for: .milliseconds(250))
         }
+    }
+
+    /// Prints the events that waited while a request did; false when a Ctrl-C was among them.
+    private func handleBacklog() -> Bool {
+        while !backlog.isEmpty {
+            switch backlog.removeFirst() {
+            case .server(.event(let event), _): handle(event)
+            case .interrupt: return false
+            default: break
+            }
+        }
+        return true
     }
 
     private func leave(_ code: Int32) async -> Int32 {

@@ -112,15 +112,18 @@ public actor MCPClient {
         }
     }
 
+    /// How long a server has between SIGTERM and SIGKILL.
+    static let stopGrace: Duration = .seconds(1)
+
     /// Closes the connection. Closing stdin asks a stdio server to exit; it is given a moment before SIGTERM, and SIGKILL
     /// follows a second later. `quick` (app quit) sends SIGTERM at once.
     public func close(quick: Bool = false) async {
         await connection.close()
         guard let process = channel as? ServerExitObserving else { return }
         if quick {
-            await process.stop(grace: .seconds(1))
+            await process.stop(grace: Self.stopGrace)
         } else if await Self.exitCode(of: process, within: .seconds(2)) == nil {
-            await process.stop(grace: .seconds(1))
+            await process.stop(grace: Self.stopGrace)
         }
     }
 

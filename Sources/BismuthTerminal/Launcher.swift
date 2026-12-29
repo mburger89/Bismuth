@@ -33,7 +33,15 @@ public struct Launcher {
     public static func ensureRunning(socket: URL, app: URL, timeout: Duration = .seconds(15),
                                      environment: [String: String] = ProcessInfo.processInfo.environment,
                                      say: (String) -> Void) async throws -> SocketClient {
-        if let client = try? SocketClient.connect(path: socket, timeout: timeout) { return client }
+        try await ensureRunning(socket: socket, app: app, timeout: timeout, environment: environment,
+                                connect: { try SocketClient.connect(path: socket, timeout: timeout) }, say: say)
+    }
+
+    /// `connect` is replaced by a test.
+    static func ensureRunning(socket: URL, app: URL, timeout: Duration, environment: [String: String],
+                              connect: () throws -> SocketClient,
+                              say: (String) -> Void) async throws -> SocketClient {
+        if let client = try? connect() { return client }
         if !SocketServer.isServed(path: socket) {
             say("Starting Bismuth…")
             let plan = launchPlan(app: app, environment: environment)
@@ -46,7 +54,7 @@ public struct Launcher {
         let deadline = ContinuousClock.now + timeout
         while ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(100))
-            if let client = try? SocketClient.connect(path: socket, timeout: timeout) { return client }
+            if let client = try? connect() { return client }
         }
         throw Failure.timedOut
     }

@@ -2,9 +2,9 @@
 import MetalUI
 
 /// The tabs of the Settings window.
-public enum SettingsTab: Hashable, Sendable { case models, permissions, mcp, serve, phone, appearance, updates }
+public enum SettingsTab: Hashable, Sendable { case models, permissions, mcp, agents, serve, phone, appearance, updates }
 
-/// The root of the Settings window: a title island over one content island holding a tab strip and the permissions, MCP servers, Serve or Appearance view, and an Esc shortcut that closes the window wherever the focus is.
+/// The root of the Settings window: a title island over one content island holding the icon tabs and the selected tab's view, and an Esc shortcut that closes the window wherever the focus is.
 public struct SettingsWindowRoot: Component {
     let app: AppModel
     let close: @MainActor () -> Void
@@ -26,31 +26,14 @@ public struct SettingsWindowRoot: Component {
                 SettingsTitleIsland(style: style).equatable()
                 VStack(spacing: Pixels(0)) {
                   VStack(spacing: Pixels(0)) {
-                    TabStrip(selection: selection, tabs: ([
-                        TabStripItem(id: SettingsTab.models, title: "Models", isClosable: false,
-                                     accessibilityIdentifier: "settings.tab.models"),
-                        TabStripItem(id: SettingsTab.permissions, title: "Permissions", isClosable: false,
-                                     accessibilityIdentifier: "settings.tab.permissions"),
-                        TabStripItem(id: SettingsTab.mcp, title: "MCP servers", isClosable: false,
-                                     accessibilityIdentifier: "settings.tab.mcp"),
-                        TabStripItem(id: SettingsTab.serve, title: "Serve", isClosable: false,
-                                     accessibilityIdentifier: "settings.tab.serve"),
-                        TabStripItem(id: SettingsTab.phone, title: "Phone", isClosable: false,
-                                     accessibilityIdentifier: "settings.tab.phone"),
-                        TabStripItem(id: SettingsTab.appearance, title: "Appearance", isClosable: false,
-                                     accessibilityIdentifier: "settings.tab.appearance"),
-                    ] + (app.updates == nil ? [] : [
+                    SettingsTabs(selection: selection, tabs: [.models, .permissions, .mcp, .agents, .serve, .phone, .appearance]
                         // Last, and only when this build has an updater.
-                        TabStripItem(id: SettingsTab.updates, title: "Updates", isClosable: false,
-                                     accessibilityIdentifier: "settings.tab.updates"),
-                    ])))
-                    .stripBackground(.clear)
-                    .selectedTabShape(.capsule)
-                    .selectedTabFill(.color(.glassRim))
+                        + (app.updates == nil ? [] : [.updates]))
                     switch tab {
                     case .models: ModelsSettingsView(app: app)
                     case .permissions: PermissionsSettingsView(app: app)
                     case .mcp: MCPSettingsView(app: app)
+                    case .agents: AgentsSettingsView(app: app)
                     case .serve: ServeSettingsView(app: app)
                     case .phone: PhoneSettingsView(app: app)
                     case .appearance: AppearanceSettingsView(app: app)
@@ -78,6 +61,8 @@ public struct SettingsWindowRoot: Component {
         .onAppear { consumeRequestedTab() }
         .onChange(of: app.requestedSettingsTab) { _, _ in consumeRequestedTab() }
         .onDisappear { gone() }
+        // Every page and its sheets.
+        .lineSpacing(TextSpacing.small)
     }
 
     /// Switches to the tab the app asked for (a notification's click) and clears the request.
@@ -114,7 +99,7 @@ struct SettingsTitleIsland: Component, Equatable {
 /// The window's root as an element (a window's root is an element; a component is not one).
 @MainActor
 public func settingsWindowElement(_ root: SettingsWindowRoot) -> some Element {
-    VStack(spacing: 0) { root }
+    VStack(spacing: 0) { root.windowRoot() }
 }
 
 /// Opens Settings as a window of its own (the app menu's "Settings…", ⌘,, and the sidebar's gear), one at a time: asking
@@ -125,7 +110,7 @@ public final class SettingsWindowController {
     public typealias Opener = @MainActor (_ title: String, _ size: Size<Pixels>, _ minSize: Size<Pixels>,
                                           _ root: SettingsWindowRoot) throws -> Window
 
-    public static let windowSize = Size(width: Pixels(680), height: Pixels(720))
+    public static let windowSize = Size(width: Pixels(840), height: Pixels(720))
     public static let minimumSize = Size(width: Pixels(420), height: Pixels(360))
 
     private let opener: Opener

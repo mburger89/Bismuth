@@ -7,8 +7,8 @@ import Testing
 /// after a generate, both gone at the next load.
 @MainActor
 @Suite struct ImageCostTurnTests {
-    private func call(_ path: String) -> String {
-        let data = try! JSONSerialization.data(withJSONObject: ["name": "read_file", "arguments": ["path": path]])
+    private func call(_ path: String) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: ["name": "read_file", "arguments": ["path": path]])
         return "<tool_call>\n\(String(decoding: data, as: UTF8.self))\n</tool_call>"
     }
 
@@ -18,7 +18,7 @@ import Testing
             .appendingPathComponent("bismuth-ict-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try ComposerImageTests.png(width: 40, height: 30).write(to: folder.appendingPathComponent("a.png"))
-        var script: [String: Any] = ["replies": [[call(folder.appendingPathComponent("a.png").path)], ["Done."]],
+        var script: [String: Any] = ["replies": [[try call(folder.appendingPathComponent("a.png").path)], ["Done."]],
                                      "delayMs": 1, "canSeeImages": true]
         if let minimum { script["loadImageMinTokens"] = minimum }
         if let each { script["imageTokensEach"] = each }

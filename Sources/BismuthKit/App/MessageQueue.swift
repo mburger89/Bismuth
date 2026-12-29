@@ -82,13 +82,20 @@ public struct MessageQueue: Equatable, Sendable {
         return true
     }
 
+    /// Puts a steering message back to waiting, where it stands; does nothing for any other.
+    public mutating func unmarkSteering(_ id: String) {
+        guard let i = index(of: id), case .steering = items[i].state else { return }
+        items[i].state = .queued
+    }
+
     private static func steerOrder(_ item: QueuedMessage) -> Int? {
         if case .steering(let order) = item.state { order } else { nil }
     }
 
     /// Removes the steering messages and returns them in steer order.
     public mutating func takeSteers() -> [QueuedMessage] {
-        let steers = items.filter { Self.steerOrder($0) != nil }.sorted { Self.steerOrder($0)! < Self.steerOrder($1)! }
+        let ordered = items.compactMap { item in Self.steerOrder(item).map { (item: item, order: $0) } }
+        let steers = ordered.sorted { $0.order < $1.order }.map(\.item)
         let remaining = items.filter { Self.steerOrder($0) == nil }
         items = remaining
         return steers

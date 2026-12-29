@@ -3,21 +3,24 @@
 import Foundation
 import Testing
 
-/// The two 6-second test clips, encoded once per test process (off the main actor) and copied into each rig's folder.
+/// The two 6-second test clips, encoded once per test process (off the main actor) and written into each rig's folder.
+/// They are kept in memory: a folder of their own would outlive the process.
 private actor SharedClips {
     static let shared = SharedClips()
-    private var task: Task<URL, Error>?
+    private var task: Task<[String: Data], Error>?
 
-    func folder() async throws -> URL {
+    func files() async throws -> [String: Data] {
         if let task { return try await task.value }
-        let made = Task.detached { () throws -> URL in
+        let made = Task.detached { () throws -> [String: Data] in
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bismuth-wv-clips-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
             try await LiveVideoTests.writeClip([WatchVideoTurnTests.red, WatchVideoTurnTests.green], seconds: 3, width: 320, height: 180,
                                                to: dir.appendingPathComponent("a.mp4"))
             try await LiveVideoTests.writeClip([WatchVideoTurnTests.blue, WatchVideoTurnTests.red], seconds: 3, width: 320, height: 180,
                                                to: dir.appendingPathComponent("b.mp4"))
-            return dir
+            return ["a.mp4": try Data(contentsOf: dir.appendingPathComponent("a.mp4")),
+                    "b.mp4": try Data(contentsOf: dir.appendingPathComponent("b.mp4"))]
         }
         task = made
         return try await made.value
@@ -58,8 +61,8 @@ private actor SharedClips {
         }
     }
 
-    static func call(_ arguments: [String: Any]) -> String {
-        let data = try! JSONSerialization.data(withJSONObject: ["name": "watch_video", "arguments": arguments])
+    static func call(_ arguments: [String: Any]) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: ["name": "watch_video", "arguments": arguments])
         return "<tool_call>\n\(String(decoding: data, as: UTF8.self))\n</tool_call>"
     }
 
@@ -70,11 +73,12 @@ private actor SharedClips {
         let folder = URL(fileURLWithPath: "/private" + NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("bismuth-wv-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let clips = try await SharedClips.shared.folder()
-        try FileManager.default.copyItem(at: clips.appendingPathComponent("a.mp4"), to: folder.appendingPathComponent("a.mp4"))
-        try FileManager.default.copyItem(at: clips.appendingPathComponent("b.mp4"), to: folder.appendingPathComponent("b.mp4"))
+        // The rig removes the folder when it finishes; this covers a rig that never came to be.
+        var made = false
+        defer { if !made { try? FileManager.default.removeItem(at: folder) } }
+        for (name, data) in try await SharedClips.shared.files() { try data.write(to: folder.appendingPathComponent(name)) }
         let record = folder.appendingPathComponent("params.jsonl")
-        let replies = calls(folder).map { [call($0)] } + [["Done."]]
+        let replies = try calls(folder).map { [try call($0)] } + [["Done."]]
         var script: [String: Any] = ["replies": replies, "delayMs": 1, "canSeeImages": canSee, "recordParamsTo": record.path]
         if let minimumTokens { script["loadImageMinTokens"] = minimumTokens }
         let f = try AppFixture(script: script, tools: ToolRegistry(tools: [ReadFileTool(), WatchVideoTool()]))
@@ -88,10 +92,10 @@ private actor SharedClips {
             await f.app.reloadPermissions()
             let session = try #require(f.app.current)
             session.permissionLevel = level
+            made = true
             return Rig(f: f, session: session, paramsFile: record, folder: folder)
         } catch {
             await f.tearDown()
-            try? FileManager.default.removeItem(at: folder)
             throw error
         }
     }
@@ -186,7 +190,7 @@ private actor SharedClips {
         #expect(await waitUntil { !r.session.isGenerating })
         // A tool ruled `never` is not offered, so the call is refused as an unknown name; either way nothing runs.
         #expect(r.records.first?.status != .done && r.records.first?.clip == nil)
-        #expect(r.frameFiles.filter { f in !video.allFiles.contains(f) }.isEmpty)
+        #expect(r.frameFiles.allSatisfy { f in video.allFiles.contains(f) })
     }
 
     @Test func anAttachedVideoWhoseFileMovedIsGone() async throws {

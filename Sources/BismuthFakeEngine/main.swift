@@ -27,6 +27,12 @@
 // `needsReloadOnSummary`: the first summary request does the same (after streaming its tokens).
 // `prefillMs`: a generate with `prefillOnly` takes this long (ending early with `cancelled` on a cancel), streams nothing, takes no
 //   entry of `replies` and reports 0 generated tokens. `failPrefill`: such a generate fails with an engine error instead.
+// `recordNotesTo`: what arrives about saved chats is appended to that file, one JSON line each: {"method","params"} for every load,
+//   unload, `chat.turnEnded`, `chat.forget`, `chats.flush` and `chats.saving`, {"method":"chat.generate","params":{chatID,
+//   prefillOnly}} for every generate, and {"method":"<method> answered"} when one of the four saved-chat requests (or a read)
+//   is answered.
+// `loadGate`: a load is answered only once a file is at this path.
+// `noteDelayMs`: the four saved-chat requests are answered only after this long (a very long one stands for a hung helper).
 // It exits when stdin closes, so a dropped client never leaks it.
 import BismuthCore
 import Foundation
@@ -43,6 +49,8 @@ struct Script: Decodable {
     var helloDelayMs: Int = 0
     var replies: [[String]]?
     var recordParamsTo: String?
+    /// A load that asks for DFlash 2 answers that it did not start.
+    var dflashFails: Bool = false
     var recordCancelsTo: String?
     var canSeeImages: Bool = false
     var opensThinking: Bool = false
@@ -64,6 +72,9 @@ struct Script: Decodable {
     var needsReloadOnSummary: Bool = false
     var prefillMs: Int = 0
     var failPrefill: Bool = false
+    var recordNotesTo: String?
+    var noteDelayMs: Int = 0
+    var loadGate: String?
 
     init() {}
 
@@ -80,6 +91,7 @@ struct Script: Decodable {
         helloDelayMs = try c.decodeIfPresent(Int.self, forKey: .helloDelayMs) ?? 0
         replies = try c.decodeIfPresent([[String]].self, forKey: .replies)
         recordParamsTo = try c.decodeIfPresent(String.self, forKey: .recordParamsTo)
+        dflashFails = try c.decodeIfPresent(Bool.self, forKey: .dflashFails) ?? false
         recordCancelsTo = try c.decodeIfPresent(String.self, forKey: .recordCancelsTo)
         canSeeImages = try c.decodeIfPresent(Bool.self, forKey: .canSeeImages) ?? false
         opensThinking = try c.decodeIfPresent(Bool.self, forKey: .opensThinking) ?? false
@@ -101,10 +113,13 @@ struct Script: Decodable {
         needsReloadOnSummary = try c.decodeIfPresent(Bool.self, forKey: .needsReloadOnSummary) ?? false
         prefillMs = try c.decodeIfPresent(Int.self, forKey: .prefillMs) ?? 0
         failPrefill = try c.decodeIfPresent(Bool.self, forKey: .failPrefill) ?? false
+        recordNotesTo = try c.decodeIfPresent(String.self, forKey: .recordNotesTo)
+        noteDelayMs = try c.decodeIfPresent(Int.self, forKey: .noteDelayMs) ?? 0
+        loadGate = try c.decodeIfPresent(String.self, forKey: .loadGate)
     }
 
     enum Key: String, CodingKey {
-        case tokens, delayMs, crashAfter, ignoreCancel, stopReason, templateFallback, loadDelayMs, helloBuild, helloDelayMs, replies, recordParamsTo, recordCancelsTo, canSeeImages, opensThinking, failImages, failDelayMs, replyStopReasons, contextFullOverTokens, summaryTokens, summaryFailFrom, failLoadPathContaining, reportPromptTokens, reportTokensPerSecond, numberCalls, loadImageMinTokens, imageTokensEach, loadImageTokenPixels, loadImageMaxTokens, needsReloadAtCall, needsReloadOnSummary, prefillMs, failPrefill
+        case tokens, delayMs, crashAfter, ignoreCancel, stopReason, templateFallback, loadDelayMs, helloBuild, helloDelayMs, replies, recordParamsTo, recordCancelsTo, canSeeImages, opensThinking, failImages, failDelayMs, replyStopReasons, contextFullOverTokens, summaryTokens, summaryFailFrom, failLoadPathContaining, reportPromptTokens, reportTokensPerSecond, numberCalls, loadImageMinTokens, imageTokensEach, loadImageTokenPixels, loadImageMaxTokens, needsReloadAtCall, needsReloadOnSummary, prefillMs, failPrefill, dflashFails, recordNotesTo, noteDelayMs, loadGate
     }
 }
 
@@ -178,6 +193,16 @@ func record(_ params: JSONValue?, to path: String) {
     }
 }
 
+let noteLock = NSLock()
+
+/// One line of `recordNotesTo`.
+func note(_ method: String, _ params: JSONValue? = nil) {
+    guard let path = script.recordNotesTo else { return }
+    var line: [String: JSONValue] = ["method": .string(method)]
+    if let params { line["params"] = params }
+    noteLock.withLock { record(.object(line), to: path) }
+}
+
 func encodeJSON(_ value: some Encodable) -> JSONValue {
     guard let data = try? JSONEncoder().encode(value), let json = JSONValue.parse(data) else { return .null }
     return json
@@ -211,12 +236,19 @@ await connection.onNotification { method, params in
 
 await connection.onRequest { method, params in
     switch method {
+    case EngineMethod.turnEnded, EngineMethod.forget, EngineMethod.flush, EngineMethod.saving:
+        note(method, params)
+        await sleepMs(script.noteDelayMs)
+        note("\(method) answered")
+        return .success(.null)
     case EngineMethod.hello:
         await sleepMs(script.helloDelayMs)
         return .success(encodeJSON(HelloResult(protocolVersion: 1, llamaBuild: script.helloBuild)))
     case EngineMethod.load:
         guard let p: LoadParams = decodeJSON(params) else { return .failure(JSONRPCError(code: -32602, message: "bad params")) }
+        note(method, params)
         await sleepMs(script.loadDelayMs)
+        while let gate = script.loadGate, !FileManager.default.fileExists(atPath: gate) { await sleepMs(5) }
         if let text = script.failLoadPathContaining, p.path.contains(text) {
             return .failure(JSONRPCError(code: -32000, message: "fake engine: load failed"))
         }
@@ -228,8 +260,12 @@ await connection.onRequest { method, params in
                                               opensThinking: script.opensThinking,
                                               imageMinTokens: script.loadImageMinTokens,
                                               imageTokenPixels: script.loadImageTokenPixels,
-                                              imageMaxTokens: script.loadImageMaxTokens)))
+                                              imageMaxTokens: script.loadImageMaxTokens,
+                                              mtpActive: p.mtp.map { _ in true },
+                                              dflashActive: p.dflash.map { _ in !script.dflashFails },
+                                              dflashFailure: p.dflash != nil && script.dflashFails ? "fake" : nil)))
     case EngineMethod.unload:
+        note(method)
         model.loadedPath = nil
         return .success(.null)
     case EngineMethod.status:
@@ -237,10 +273,18 @@ await connection.onRequest { method, params in
     case EngineMethod.generate:
         guard let p: GenerateParams = decodeJSON(params) else { return .failure(JSONRPCError(code: -32602, message: "bad params")) }
         if let path = script.recordParamsTo { record(params, to: path) }
+        var sent: [String: JSONValue] = [:]
+        if let chat = p.chatID { sent["chatID"] = .string(chat.uuidString) }
+        if p.prefillOnly == true { sent["prefillOnly"] = .bool(true) }
+        note(method, .object(sent))
         if let message = model.needsReload {
             return .failure(JSONRPCError(code: EngineErrorCode.engineNeedsReload, message: message))
         }
-        if p.prefillOnly == true { return await prefill(p) }
+        if p.prefillOnly == true {
+            let answer = await prefill(p)
+            note("\(method) answered")
+            return answer
+        }
         if script.failImages, p.messages.contains(where: { !($0.imagePaths ?? []).isEmpty }) {
             if script.failDelayMs > 0 { try? await Task.sleep(for: .milliseconds(script.failDelayMs)) }
             return .failure(JSONRPCError(code: EngineErrorCode.projectorLoadFailed, message: "The projector could not be loaded."))

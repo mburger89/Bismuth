@@ -69,6 +69,6 @@ public enum ServeClientName {
         if lowerUA.contains("goose") || origin.hasPrefix("goose") { return "Goose" }
         let product = ua.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first
             .map { $0.split(separator: " ").first.map(String.init) ?? "" } ?? ""
-        return product.isEmpty ? "An app" : product
+        return product.isEmpty ? "An app" : VisibleText.name(product, atMost: 40)
     }
 }

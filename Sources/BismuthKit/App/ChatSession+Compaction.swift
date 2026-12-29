@@ -41,6 +41,8 @@ extension ChatSession {
     /// Compacts the chat now. Between runs this starts a run of its own (Stop works on it); during a run the request waits for
     /// the next gap between steps, or the end of the run. Returns the line to show when there is nothing to compact.
     public func compact(hint: String?) -> String? {
+        // A summary is written by the local model, which an agent chat never reaches.
+        if let unavailableLine { return unavailableLine }
         let cleaned = hint?.trimmingCharacters(in: .whitespacesAndNewlines)
         let queued = QueuedCompaction(hint: cleaned?.isEmpty == false ? cleaned : nil)
         if isGenerating {
@@ -236,15 +238,19 @@ extension ChatSession {
         }.value
     }
 
-    /// Updates the status line's figures after a chat generate: the window's fill, and the reply's speed so far. Each is set
-    /// only when it changes, so the line redraws only when a shown value does.
+    /// Updates the ring's and the status figures after a chat generate: the window's fill, and the reply's speed so far. Each is set
+    /// only when it changes, so they redraw only when a shown value does.
     func noteStatus(_ result: GenerateResult?) {
         guard let result else { return }
         if let percent = ReplyMeter.contextPercent(promptTokens: result.promptTokens, contextLength: app?.imageContextLength ?? 0),
            percent != contextPercent {
             contextPercent = percent
         }
-        if result.promptTokens > 0 { contextUsed = result.promptTokens }
+        if result.promptTokens > 0 {
+            contextUsed = result.promptTokens
+            let figure = ContextFigure(used: result.promptTokens, length: app?.imageContextLength ?? 0)
+            if figure.length > 0, figure != contextFigure { contextFigure = figure }
+        }
         lastGeneratedTokens = result.generatedTokens
         replyMeter.add(result)
         if let speed = replyMeter.tokensPerSecond, speed != replySpeed { replySpeed = speed }
@@ -275,6 +281,8 @@ extension ChatSession {
     private func compactNow(trigger: CompactionTrigger, hint: String?, tools: [ToolSpec], app: AppModel, model: ModelEntry,
                             contextLength: Int) async -> CompactionResult {
         isCompacting = true
+        // The bar says what goes on.
+        hideWorking()
         rawCompactionProgress = 0
         compactionProgress = 0
         let mainRequest = requestID
@@ -356,6 +364,7 @@ extension ChatSession {
         noteCompaction(model: model, app: app)
         if contextPercent != nil { contextPercent = nil }
         contextUsed = nil
+        contextFigure = nil
         contextMarks.reset()
         return .done
     }

@@ -48,7 +48,11 @@ final class PhoneHost {
     let phones: PairedPhones
     let pairing: PairingCodes
     /// Sends push notifications to the paired phones.
-    @ObservationIgnored private(set) var push: PushSender!
+    @ObservationIgnored private(set) lazy var push = PushSender(
+        phones: phones, settings: { [weak self] in self?.settings ?? PhoneSettings() }, secrets: secrets,
+        transport: pushTransport, idleSeconds: idleSeconds)
+    @ObservationIgnored private let pushTransport: any PushTransport
+    @ObservationIgnored private let idleSeconds: () -> TimeInterval
 
     @ObservationIgnored private weak var app: AppModel?
     @ObservationIgnored private let settingsFile: URL
@@ -90,9 +94,9 @@ final class PhoneHost {
         }
         self.magicDNS = magicDNS
         self.macName = macName
+        self.pushTransport = pushTransport
+        self.idleSeconds = idleSeconds
         settings = Self.load(settingsFile)
-        push = PushSender(phones: phones, settings: { [weak self] in self?.settings ?? PhoneSettings() }, secrets: secrets,
-                          transport: pushTransport, idleSeconds: idleSeconds)
     }
 
     enum AttachError: Error { case noControlServer }

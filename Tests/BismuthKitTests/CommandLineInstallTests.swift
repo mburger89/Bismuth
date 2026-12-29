@@ -244,12 +244,14 @@ import Testing
         let pidFile = box.root.appendingPathComponent("sleeper.pid").path
         let shell = try script(box, "sleep 60 &\necho $! > '\(pidFile)'\nprintf '__BISMUTH_PATH__%s' /a\n")
         let started = Date()
-        let path = await CommandLineInstall.readLoginPath(shell: shell, arguments: [], timeout: 5)
-        #expect(Date().timeIntervalSince(started) < 6)
+        // Waiting for the pipe to close would end at the timeout, with nil. Both are long: a busy Mac starts the shell late.
+        let path = await CommandLineInstall.readLoginPath(shell: shell, arguments: [], timeout: 30)
+        #expect(Date().timeIntervalSince(started) < 30)
         #expect(path == "/a")
         let pid = pid_t(try String(contentsOfFile: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))!
         var gone = false
-        for _ in 0..<20 where !gone {
+        // Under the child's own 60 s: it only goes this soon when it is killed.
+        for _ in 0..<200 where !gone {
             gone = kill(pid, 0) != 0
             if !gone { try await Task.sleep(for: .milliseconds(100)) }
         }

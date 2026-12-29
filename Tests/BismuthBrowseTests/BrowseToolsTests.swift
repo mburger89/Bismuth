@@ -381,8 +381,12 @@ struct BrowseToolsTests {
         let waits = Counter()
         rig.session.onWait = { _ in waits.bump() }
         let first = Task { try await rig.call("web_open", ["url": .string("https://slow.test/")]) }
-        while rig.surface.loads.isEmpty { await Task.yield() }
+        let loaded = ContinuousClock.now + .seconds(60)
+        while rig.surface.loads.isEmpty, ContinuousClock.now < loaded { await Task.yield() }
         let second = Task { try await rig.call("web_open", ["url": .string("https://one.test/")]) }
+        // A busy Mac starts the second call late: wait for it to queue, then give a wrong load the time to show.
+        let deadline = ContinuousClock.now + .seconds(60)
+        while waits.value == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try await Task.sleep(for: .milliseconds(100))
         #expect(waits.value == 1)
         #expect(rig.surface.loads == ["https://slow.test/"])
@@ -422,11 +426,12 @@ struct BrowserLeaseTests {
         let order = Order()
         var tasks: [Task<Void, Error>] = []
         for index in 0..<4 {
-            tasks.append(Task {
+            let task = Task {
                 let token = try await lease.acquire(chatID: UUID(), onWait: {})
                 order.add(index)
                 await lease.release(token)
-            })
+            }
+            tasks.append(task)
             try await Task.sleep(for: .milliseconds(30))
         }
         await lease.release(held)

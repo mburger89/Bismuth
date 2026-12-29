@@ -50,6 +50,11 @@ public enum BismuthPaths {
         dataDirectory(environment: environment).appendingPathComponent("MCP", isDirectory: true)
     }
 
+    /// `Agents`, holding one folder per agent (Claude, Codex); not created here.
+    public static func agentsDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        dataDirectory(environment: environment).appendingPathComponent("Agents", isDirectory: true)
+    }
+
     /// `Snapshots/<chatID>`, not created here.
     public static func snapshotsDirectory(chatID: UUID,
                                           environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
@@ -74,6 +79,16 @@ public enum BismuthPaths {
     /// `Projectors`, not created here.
     public static func projectorsDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
         dataDirectory(environment: environment).appendingPathComponent("Projectors", isDirectory: true)
+    }
+
+    /// `Drafters`, not created here.
+    public static func draftersDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        dataDirectory(environment: environment).appendingPathComponent("Drafters", isDirectory: true)
+    }
+
+    /// `SavedChats`, not created here.
+    public static func savedChatsDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        dataDirectory(environment: environment).appendingPathComponent("SavedChats", isDirectory: true)
     }
 
     private static func ensureDirectory(_ url: URL) -> URL {

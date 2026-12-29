@@ -31,6 +31,8 @@ struct ToolTurn {
     var loopGuard = LoopGuard()
     /// Set when a call ended in a loop: the reply pauses once the step's calls are settled.
     var pauseRequested = false
+    /// The pause asked for is for one page opened again and again.
+    var pauseSamePage = false
     /// A digest of the picture the call just run returned, for the guard to tell two screenshots apart; nil for none.
     var imageID: String?
     /// The kept tail of a repeating text the model was cut in, for the next generate to count from (set by the text watch).
@@ -158,9 +160,17 @@ extension ChatSession {
         }
         if claimPaused {
             claimPaused = false
+            showWaitForEngine(app)
             _ = await takeEngineTurn(app, atFront: true)
         }
         return !stopRequested
+    }
+
+    /// `status` is how the repeated call ended. A page counts as opened again only where one was opened: a link that could
+    /// not be followed, or a read of the page that is open, does not.
+    private func askForPause(sameCall call: ToolCall, status: ToolStatus, turn: inout ToolTurn) {
+        turn.pauseRequested = true
+        turn.pauseSamePage = call.name == "web_open" || call.name == "web_follow" && status == .done
     }
 
     /// Hands a settled call to the loop guard: a repeat of an earlier result gets its note, a loop asks for the pause.
@@ -245,12 +255,13 @@ extension ChatSession {
             case .run:
                 // The note says the result is above. A picture that goes as text or not at all (the half-context budget, a
                 // compaction) is not, so that read runs again; the pause of a fourth read still holds.
-                if case .skipAndPause = turn.loopGuard.decide(key) { turn.pauseRequested = true }
+                if case .skipAndPause = turn.loopGuard.decide(key) { askForPause(sameCall: call, status: turn.loopGuard.skipStatus(key), turn: &turn) }
             case .skip(let steps), .skipAndPause(let steps):
+                let sameCall = if case .skipAndPause = turn.loopGuard.decide(key) { true } else { false }
                 finish(blockID, turn.loopGuard.skipStatus(key), LoopGuard.skipNote(steps: steps))
                 if let step = ToolSteps.number(of: blockID, in: log.blocks),
                    turn.loopGuard.skipped(key, step: step) == .pause {
-                    turn.pauseRequested = true
+                    if sameCall { askForPause(sameCall: call, status: turn.loopGuard.skipStatus(key), turn: &turn) } else { turn.pauseRequested = true }
                 }
                 return true
             }

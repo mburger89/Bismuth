@@ -5,7 +5,11 @@ import Foundation
 enum LoopPauseChoice: Sendable { case continued, steered, stopped }
 
 extension ChatSession {
+    /// What the chat keeps, and what the phone and the terminal get: what happened.
     static let repeatingNotice = "The model is repeating itself."
+    static let samePageNotice = "The model keeps opening the same page."
+    /// Asked after it, only while the reply is paused.
+    static let pauseQuestion = "Let it go on?"
 
     /// Resumes a paused reply with Continue. Does nothing when the reply is not paused.
     public func continueReply() {
@@ -28,6 +32,8 @@ extension ChatSession {
     /// like an approval wait (Mac awake, chat marked as waiting). Returns once Continue, a steer or a stop resumed it.
     /// Typing a message steers; a stop leaves `stopRequested` set for the caller.
     func pauseForLoop(turn: inout ToolTurn, app: AppModel) async {
+        let samePage = turn.pauseSamePage
+        turn.pauseSamePage = false
         // A steer that is already waiting takes the place of the pause.
         if queue.hasSteering, appendSteers() {
             turn.loopGuard = LoopGuard()
@@ -36,7 +42,8 @@ extension ChatSession {
         }
         guard !stopRequested else { return }
         loopPauseEarly = nil
-        log.appendNotice(.info, Self.repeatingNotice)
+        log.appendNotice(.info, samePage ? Self.samePageNotice : Self.repeatingNotice)
+        pausedSamePage = samePage
         pausedNoticeID = log.blocks.last?.id
         app.persist(self)
         // The engine is free while the reply waits.
@@ -73,6 +80,7 @@ extension ChatSession {
         app.approvalsChanged(id, waiting: !approvals.isEmpty)
         if !stopped, claimPaused {
             claimPaused = false
+            showWaitForEngine(app)
             _ = await takeEngineTurn(app, atFront: true)
         }
     }
