@@ -3,6 +3,54 @@
     <channel>
         <title>Bismuth</title>
         <item>
+            <title>0.3.0</title>
+            <pubDate>Mon, 28 Dec 2026 19:21:26 -0800</pubDate>
+            <link>https://mburger89.github.io/Bismuth/</link>
+            <sparkle:version>1137</sparkle:version>
+            <sparkle:shortVersionString>0.3.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[# Bismuth 0.3.0
+
+Bismuth has a new look, replies from several Qwen models arrive faster, and you can chat with Claude and Codex.
+
+## A new look
+
+- Chats now look like messages: yours on one side, the model's on the other. The list shows each chat's last words and time.
+- What a model does along the way (thinking, commands, web pages) is a row of small chips. Click one to open it.
+- Questions such as "Run this command?" stand in the chat with everything you need to decide.
+- The model picker, Settings and the task list are redesigned to match, in light and dark.
+- Search results show the words that were found, not only the chat’s title.
+- If a chat can't be saved, Bismuth says so and asks before it quits.
+
+## Faster
+
+- Some models can guess their next words and check them all at once (MTP). On our test Mac, Qwen3.8 27B wrote about 1.9 times as fast and Qwen3.6 35B about 1.3 times. It comes on by itself when the model file supports it and there's enough memory.
+- For Qwen3.8 27B there's a second way, DFlash 2, off at first. Turn it on in the model's settings; it needs a 1.1 GB download.
+- What a GGUF model has read is kept on disk, so going back to a long chat no longer means reading it all again. Settings has a switch for it, and turning it off deletes what was kept.
+
+## Claude and Codex
+
+- If you use Claude Code or Codex, you can chat with them in Bismuth, on your own account. Turn it on in Settings; it's off at first.
+- They can answer and search the web. They can't run commands or change files on your Mac.
+- These chats are sent to Anthropic or OpenAI. All your other chats stay on your Mac.
+- A ring shows how much of your plan's limit is used.
+
+## Chatting
+
+- Edit a message while it waits in the queue.
+- A line shows that Bismuth is working, and for how long, while there's nothing to read yet.
+- Thinking is now switched on and off in the model's settings.
+- Escape closes the task card, and clicking the model's name closes the picker.
+
+## Good to know
+
+- Requires a Mac with Apple silicon and macOS 14 or later.
+- Keeping chats on disk doesn't work with MLX models yet.
+]]></description>
+            <enclosure url="https://github.com/mburger89/Bismuth/releases/download/v0.3.0/Bismuth-0.3.0.dmg" length="45624905" type="application/octet-stream" sparkle:edSignature="kqFTkQe9isuuomI5EAWLqLENSTnZoIgqe8l+OTtJSicSAMBY7reR9iVPCEiiu6faMEWWMiV3Tt9Ud9eK+gkoCA=="/>
+        </item>
+        <item>
             <title>0.2.0</title>
             <pubDate>Mon, 21 Dec 2026 14:09:14 -0800</pubDate>
             <link>https://mburger89.github.io/Bismuth/</link>
