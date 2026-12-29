@@ -90,6 +90,7 @@ footer a{color:var(--ink)}
   .feats{grid-template-columns:repeat(6,minmax(0,1fr))}
   .feat{grid-column:span 2}
   .feat.wide{grid-column:span 3}
+  .feat.full{grid-column:1 / -1}
   .principle{grid-template-columns:minmax(0,1.4fr) minmax(0,1fr)}
   .bar{padding:14px 26px}
 }
@@ -151,6 +152,8 @@ footer a{color:var(--ink)}
         <p>When a chat outgrows the model's context, Bismuth summarises it and keeps a task card, so long jobs do not lose the thread.</p></article>
       <article class="feat"><span class="tick t-r"></span><h3>Serves other apps</h3>
         <p>Turn on the local server and apps such as Codex and OpenCode can use your models over an OpenAI-compatible API on your Mac. It is off until you switch it on.</p></article>
+      <article class="feat full"><span class="tick t-g"></span><h3>Faster replies, and long chats that open quickly</h3>
+        <p>Models with built-in guessing (MTP) can write several words at a time when there is enough memory. On our test Mac, Qwen3.8 27B wrote about 1.9 times as fast and Qwen3.6 35B about 1.3 times. What a GGUF model has read is kept on your disk, so going back to a long chat does not mean reading it all again. You can turn that off in Settings.</p></article>
       <article class="feat wide"><span class="tick t-t"></span><h3>A terminal client</h3>
         <p>Install the <code>bismuth</code> command and follow or continue a chat from a terminal, including over SSH from your phone.</p></article>
       <article class="feat wide"><span class="tick t-v"></span><h3>Light, fast and native</h3>
