@@ -47,8 +47,8 @@ hidden by the title: the title shortens first, then the model name.
 - The gear for Settings is at the bottom left.
 
 ### Chat
-- Sent messages: accent bubbles on the right. Replies: grey bubbles on the left, at most 75 % of the chat column, and never under 520 where the column has it. A reply's paragraphs are bubbles 3 apart;
-  code, tables and pictures get a bubble of their own. Text can be selected as today.
+- Sent messages: accent bubbles on the right. Replies: grey bubbles on the left, at most 75 % of the chat column, and never under 520 where the column has it. One reply is one bubble (2026-12-31):
+  its paragraphs, headings, lists, quotes, rules, tables, code and pictures lie in it, a paragraph's space apart; a tool step between two texts makes two bubbles. Text can be selected as today.
 - Thinking is a small pink chip with its duration, and opens into a pink bubble. A tool step is an icon with one or two words, coloured by kind, and opens
   into its details. A failed step is red. Everything a tool block shows today is in the opened step, including "Unsandboxed".
 - A time stands above the first message and where at least 15 minutes passed. **Bismuth doesn't store message times or thinking durations today.** It will from

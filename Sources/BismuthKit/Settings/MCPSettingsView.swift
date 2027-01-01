@@ -28,6 +28,15 @@ struct MCPSettingsView: Component {
     static let lookUpHelp = "Off: a few small servers hand the model their tools directly. On: the model always asks for tools "
         + "by name first, which keeps long chats lighter."
 
+    static let setupChangedText = "Changed since you switched it on. Check it and switch it on again."
+
+    /// The red line under a found server: what keeps it from being filled, else why it was switched off.
+    static func foundNote(_ problem: String?, entry: MCPFoundEntry?) -> String? {
+        if let problem { return MCPServerEditor.shown(problem) }
+        guard let entry, entry.setupChanged, !entry.enabled else { return nil }
+        return setupChangedText
+    }
+
     /// Whether the status is a reason the server isn't working, which is shown in red.
     static func isProblem(_ status: MCPServerStatus?, serverEnabled: Bool, masterEnabled: Bool) -> Bool {
         guard masterEnabled, serverEnabled else { return false }
@@ -195,14 +204,15 @@ struct MCPSettingsView: Component {
         let name = MCPServerEditor.shown(server.name)
         let base = "settings.mcp.found.\(server.name)"
         let count = tools?.listed == true ? "\(tools?.toolCount ?? 0) tools" : nil
-        let unsandboxed = app.mcpSettings.found.first { $0.id == id }.map { Self.unsandboxed($0.sandbox, server.transport) } ?? false
+        let stored = app.mcpSettings.found.first { $0.id == id }
+        let unsandboxed = stored.map { Self.unsandboxed($0.sandbox, server.transport) } ?? false
         let problem = Self.isProblem(app.mcp.status[id], serverEnabled: entryOn, masterEnabled: masterEnabled)
         VStack(spacing: Pixels(0)) {
             SettingsRow(
                 title: name, status: Self.statusText(app.mcp.status[id], serverEnabled: entryOn, masterEnabled: masterEnabled),
                 statusInk: problem ? .errorInk : .mutedInk, titleLines: 1, statusID: "\(base).status",
                 facts: Self.facts(base, unsandboxed: unsandboxed, tools: count, problem: problem,
-                                  note: server.problem.map(MCPServerEditor.shown)),
+                                  note: Self.foundNote(server.problem, entry: stored)),
                 toggle: on
             ) {
                 HStack(spacing: Pixels(4)) {

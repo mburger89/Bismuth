@@ -83,6 +83,19 @@ import Foundation
         #expect(try await read(["path": .string(notes.path + "/d/f")], context()).isError)
     }
 
+    @Test(.timeLimit(.minutes(1))) func aNamedPipeIsNotOpened() async throws {
+        defer { cleanup() }
+        let pipe = notes.appendingPathComponent("p")
+        #expect(mkfifo(pipe.path, 0o600) == 0)
+        try FileManager.default.createSymbolicLink(at: notes.appendingPathComponent("l"), withDestinationURL: pipe)
+        for name in ["p", "l"] {
+            let path = notes.path + "/" + name
+            let out = try await read(["path": .string(path)], context())
+            #expect(out.isError)
+            #expect(out.text == "\(path) is not a regular file.")
+        }
+    }
+
     @Test func missingPathIsAnError() async throws {
         defer { cleanup() }
         #expect(try await read([:], context()).isError)

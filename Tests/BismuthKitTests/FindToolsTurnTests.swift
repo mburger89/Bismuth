@@ -191,6 +191,26 @@ extension ProcessSuites {
             #expect(system.content.contains("- fake: A fake server for tests. (100 tools)"), "\(system.content)")
         }
 
+        @Test func catalogueIsMarkedAsPlainText() async throws {
+            let lookup = try await rig(replies: [["hi"]])
+            defer { await lookup.finish() }
+            await lookup.f.send("go")
+            let system = try #require(lookup.sent.first?.messages.first)
+            let start = try #require(system.plainTextFrom)
+            #expect(system.content.utf8.dropFirst(start).starts(with: MCPCatalogue.header.utf8))
+            // Behind the user's own prompt it begins after that text and the blank line.
+            let session = lookup.session
+            session.currentOffer = session.makeOffer(app: lookup.f.app, settings: await lookup.f.permissions.settings, level: .trusted)
+            #expect(session.catalogueStart(in: session.effectiveSystemPrompt("Be brief, é.")) == "Be brief, é.\n\n".utf8.count)
+            session.currentOffer = nil
+            #expect(session.catalogueStart(in: "Be brief.") == nil)
+
+            let direct = try await rig(tools: 3, replies: [["hi"]])
+            defer { await direct.finish() }
+            await direct.f.send("go")
+            #expect(try #require(direct.sent.first).messages.allSatisfy { $0.plainTextFrom == nil })
+        }
+
         @Test func toolsInUseOnCard() async throws {
             let r = try await rig(replies: [["hi"], ["ok"]])
             defer { await r.finish() }

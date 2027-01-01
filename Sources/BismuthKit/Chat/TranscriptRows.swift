@@ -170,6 +170,9 @@ struct RowPlace: Equatable {
     var top: Float = 0
     /// The last bubble of one side's run: its corner nearest the sender is small.
     var lastOfRun = false
+    /// A part of a reply's bubble that the bubble goes on above or below.
+    var joinedAbove = false
+    var joinedBelow = false
 }
 
 extension TranscriptRow {
@@ -212,14 +215,22 @@ extension TranscriptRow {
         }
     }
 
+    /// A piece of a reply with something to draw.
+    private var isReplyPart: Bool { if case .replyPiece(_, .some) = self { true } else { false } }
+
     private var isEmpty: Bool { if case .replyPiece(_, nil) = self { true } else { false } }
 
     /// Each row's place, in `rows`' order.
     static func places(_ rows: [TranscriptRow], opened: (ChatBlock) -> Bool = { _ in false }) -> [RowPlace] {
         var places = [RowPlace](repeating: RowPlace(), count: rows.count)
         var previous: TranscriptRow?
+        var previousIndex = 0
         for (i, row) in rows.enumerated() where !row.isEmpty {
-            if let previous {
+            if let previous, previous.isReplyPart, row.isReplyPart {
+                // Neighbouring parts are one bubble; the room between them is inside it.
+                places[previousIndex].joinedBelow = true
+                places[i].joinedAbove = true
+            } else if let previous {
                 places[i].top = switch (previous, row) {
                 case (_, .queueLabel): 6
                 case (.queued, .queued): 3
@@ -234,13 +245,15 @@ extension TranscriptRow {
                 }
             }
             previous = row
+            previousIndex = i
         }
         var run: BubbleSide?
         var tailTaken = false
         for i in rows.indices.reversed() {
             let side = rows[i].side
             if side != run { run = side; tailTaken = false }
-            if side != nil, !tailTaken, rows[i].isBubble(opened: opened) {
+            let joined = places[i].joinedAbove || places[i].joinedBelow
+            if side != nil, !tailTaken, joined || rows[i].isBubble(opened: opened) {
                 places[i].lastOfRun = true
                 tailTaken = true
             }
@@ -249,7 +262,8 @@ extension TranscriptRow {
     }
 }
 
-/// One top-level Markdown block of a reply, as a bubble of its own. Piece 0 is identified `block-<reply id>`, the others
+/// One top-level Markdown block of a reply: a bubble, or the part of one that neighbouring blocks draw together. Each
+/// draws its own stretch of the fill, so the lazy stack still builds only what is on screen. Piece 0 is identified `block-<reply id>`, the others
 /// `block-<reply id>-md<block id>`. Equatable on the stored values, so a streaming token re-runs only the last piece.
 /// The space above it is its own, without a wrapper: this is the row that is built for every word.
 struct ReplyPiece: Component, @MainActor Equatable {
@@ -259,6 +273,8 @@ struct ReplyPiece: Component, @MainActor Equatable {
     var opener = LinkOpener.standard
     var lastOfRun = false
     var top: Float = 0
+    var joinedAbove = false
+    var joinedBelow = false
 
     /// Counts `content` builds, for the streaming tests.
     @MainActor static var buildCount = 0
@@ -266,16 +282,20 @@ struct ReplyPiece: Component, @MainActor Equatable {
 
     static func == (l: ReplyPiece, r: ReplyPiece) -> Bool {
         l.blockID == r.blockID && l.block == r.block && l.imageProvider === r.imageProvider && l.opener === r.opener
-            && l.lastOfRun == r.lastOfRun && l.top == r.top
+            && l.lastOfRun == r.lastOfRun && l.top == r.top && l.joinedAbove == r.joinedAbove && l.joinedBelow == r.joinedBelow
     }
 
     var content: some ElementGroup {
         let _ = Self.noteBuild()
         let identifier = "block-\(TranscriptRow.replyPiece(blockID: blockID, block: block).id)"
         let blockID = blockID, lastOfRun = lastOfRun, opener = opener
-        let above = Edges(top: Pixels(top), right: Pixels(0), bottom: Pixels(0), left: Pixels(0))
+        let joinedAbove = joinedAbove, joinedBelow = joinedBelow
+        // A joined part starts inside the one above; see ``BubbleMetrics/joinPadding``.
+        let above = Edges(top: Pixels(joinedAbove ? -BubbleMetrics.joinOverlap : top), right: Pixels(0), bottom: Pixels(0),
+                          left: Pixels(0))
         if let block {
-            if block.kind == .thematicBreak {
+            // A rule alone has no bubble; among other parts it lies inside theirs.
+            if block.kind == .thematicBreak, !joinedAbove, !joinedBelow {
                 VStack(alignment: .leading, spacing: 0) { MarkdownTopBlock(blockID: blockID, block: block, opener: opener).equatable() }
                     .padding(inset(0, 4))
                     .accessibilityElement(children: .contain)
@@ -285,15 +305,20 @@ struct ReplyPiece: Component, @MainActor Equatable {
                     .padding(above)
             } else {
                 // Code has its own box in the bubble (with Copy in its corner), so it needs less room around it.
-                let padding = if case .codeBlock = block.kind { inset(8, 8) } else {
-                    inset(BubbleMetrics.paddingH, BubbleMetrics.paddingV)
+                let (side, edge): (Float, Float) = if case .codeBlock = block.kind { (8, 8) } else {
+                    (BubbleMetrics.paddingH, BubbleMetrics.paddingV)
                 }
+                let padding = Edges(top: Pixels(joinedAbove ? BubbleMetrics.joinPadding : edge), right: Pixels(side),
+                                    bottom: Pixels(joinedBelow ? BubbleMetrics.joinPadding : edge), left: Pixels(side))
                 VStack(alignment: .leading, spacing: 0) {
                     MarkdownTopBlock(blockID: blockID, block: block, imageProvider: imageProvider, opener: opener).equatable()
                 }
                 .padding(padding)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(alignment: .center) { BubbleShape.shape(.reply, lastOfRun: lastOfRun).fill(Color.bubbleFill) }
+                .background(alignment: .center) {
+                    BubbleShape.shape(.reply, lastOfRun: lastOfRun, joinedAbove: joinedAbove, joinedBelow: joinedBelow)
+                        .fill(Color.bubbleFill)
+                }
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier(identifier)
                 .bubbleWidth()

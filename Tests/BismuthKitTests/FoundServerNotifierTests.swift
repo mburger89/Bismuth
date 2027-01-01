@@ -48,6 +48,20 @@ private func remote(_ name: String, url: String) -> MCPFoundServer {
         #expect(a.serverID == s.id)
     }
 
+    @Test func serverFromAProjectFileOffersReview() async {
+        let key = MCPFoundKey(app: .claudeCode, scope: .project("/fake/proj"), sourceName: "tool")
+        let found = MCPFoundServer(id: UUID(), name: "tool", key: key, sources: [key],
+                                   transport: .stdio(MCPStdio(command: "npx")))
+        let a = FoundAnnouncementText.make([found])
+        #expect(a.actions == ["Review", "Not now"])
+        #expect(a.serverID == found.id)
+        let center = FakeCenter()
+        let poster = UserNotificationPoster(center: center)
+        poster.post(a)
+        poster.post(FoundAnnouncementText.make([local("mine")]))
+        #expect(center.posted == [FoundServerNotifier.projectCategory, FoundServerNotifier.singleCategory])
+    }
+
     @Test func singleTextRemote() {
         let a = FoundAnnouncementText.make([remote("github", url: "https://api.githubcopilot.com/mcp/")])
         #expect(a.body == "github connects to api.githubcopilot.com")
@@ -127,10 +141,14 @@ private func remote(_ name: String, url: String) -> MCPFoundServer {
 @MainActor
 private final class FakeCenter: NotificationCenterSeam {
     var delegateSet = 0, categories = 0, authorizations = 0, added = 0
+    var posted: [String] = []
     func setDelegate(_ delegate: UNUserNotificationCenterDelegate) { delegateSet += 1 }
     func setCategories(_ categories: Set<UNNotificationCategory>) { self.categories = categories.count }
     func requestAuthorization() async -> Bool { authorizations += 1; return true }
-    func add(_ request: UNNotificationRequest) { added += 1 }
+    func add(_ request: UNNotificationRequest) {
+        added += 1
+        posted.append(request.content.categoryIdentifier)
+    }
 }
 
 @MainActor
@@ -142,7 +160,7 @@ private final class FakeCenter: NotificationCenterSeam {
         poster.activate()
         poster.activate()
         #expect(center.delegateSet == 1)
-        #expect(center.categories == 2)
+        #expect(center.categories == 3)
         #expect(center.authorizations == 0)
         #expect(center.added == 0)
     }

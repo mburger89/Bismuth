@@ -18,6 +18,8 @@ final class FakeSurface: BrowserSurface {
     /// URLs whose load never ends until `stop()`.
     var hanging: Set<String> = []
     private(set) var loads: [String] = []
+    /// What each load was told about a local address.
+    private(set) var approvals: [Bool] = []
     private(set) var stopCount = 0
     private(set) var snapshotCount = 0
     private var history: [String] = []
@@ -32,8 +34,9 @@ final class FakeSurface: BrowserSurface {
     var title: String? { history.last.flatMap { pages[$0]?.title } }
     private var current: Page? { history.last.flatMap { pages[$0] } }
 
-    func load(_ url: URL) async -> LoadOutcome {
+    func load(_ url: URL, approvedLocal: Bool) async -> LoadOutcome {
         loads.append(url.absoluteString)
+        approvals.append(approvedLocal)
         if hanging.contains(url.absoluteString) {
             return await withCheckedContinuation { pending = $0 }
         }
@@ -107,8 +110,10 @@ private struct Rig {
     }
 
     private let context_: Int
-    func call(_ name: String, _ arguments: [String: JSONValue] = [:], budget: Int? = nil, chat: UUID? = nil) async throws -> ToolOutput {
+    func call(_ name: String, _ arguments: [String: JSONValue] = [:], budget: Int? = nil, chat: UUID? = nil,
+              approvedLocal: Bool = false) async throws -> ToolOutput {
         var ctx = context
+        ctx.approvedLocal = approvedLocal
         if let chat { ctx.chatID = chat }
         ctx.resultBudgetTokens = budget ?? context_
         return try await tools[name]!.run(ToolCall(id: "1", name: name, arguments: arguments), context: ctx)
@@ -124,6 +129,15 @@ struct BrowseToolsTests {
         let rig = Rig()
         #expect(Set(rig.tools.keys) == ["web_search", "web_open", "web_read", "web_follow", "web_back", "web_look"])
         #expect(rig.tools.values.allSatisfy { $0.spec.isReadOnly && $0.spec.group == .web })
+    }
+
+    @Test @MainActor func approvalReachesTheBrowserForOpenAndFollow() async throws {
+        let rig = Rig()
+        _ = try await rig.call("web_search", ["query": .string("bismuth")])
+        _ = try await rig.call("web_follow", ["link": .number(1)], approvedLocal: true)
+        _ = try await rig.call("web_open", ["url": .string("https://two.test/")], approvedLocal: true)
+        _ = try await rig.call("web_open", ["url": .string("https://two.test/")])
+        #expect(rig.surface.approvals == [false, true, true, false])
     }
 
     @Test @MainActor func searchThenFollowOpensNthResult() async throws {

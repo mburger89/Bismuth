@@ -34,6 +34,55 @@ private func dial(port: UInt16) -> Int32 {
     return fd
 }
 
+private func dial6(port: UInt16) -> Int32 {
+    let fd = socket(AF_INET6, SOCK_STREAM, 0)
+    var address = sockaddr_in6()
+    address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+    address.sin6_family = sa_family_t(AF_INET6)
+    address.sin6_port = port.bigEndian
+    inet_pton(AF_INET6, "::1", &address.sin6_addr)
+    let result = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) }
+    }
+    precondition(result == 0, "connect failed: \(errno)")
+    return fd
+}
+
+/// Whether the other side closed (or reset) this connection.
+private func isClosed(_ fd: Int32) -> Bool {
+    var byte: UInt8 = 0
+    let count = recv(fd, &byte, 1, MSG_DONTWAIT | MSG_PEEK)
+    return count == 0 || count < 0 && errno != EAGAIN
+}
+
+/// A listener on loopback that keeps what it was told; a line "hi" greets.
+private final class Recording: Sendable {
+    let listener: TCPListener
+    let accepted = Box(0)
+    let lengths = Box<[Int]>([])
+
+    init(_ listener: TCPListener) throws {
+        self.listener = listener
+        try listener.start { [accepted, lengths] connection in
+            connection.onLine = { [weak connection] line in
+                if line == Data("hi".utf8) { connection?.greeted() }
+                lengths.withValue { $0.append(line.count) }
+            }
+            accepted.withValue { $0 += 1 }
+        }
+    }
+
+    /// Dials and waits until the listener has taken the connection, so the order of accepting is the order of dialling.
+    func dialled(_ dial: (UInt16) -> Int32) async -> Int32 {
+        let before = accepted.current
+        let fd = dial(listener.boundPort)
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        _ = await eventually { accepted.current > before }
+        return fd
+    }
+}
+
 private func write(_ fd: Int32, _ text: String) {
     let bytes = Array(text.utf8)
     _ = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
@@ -80,6 +129,79 @@ private func write(_ fd: Int32, _ text: String) {
         write(fd, "ld\n")
         #expect(await eventually { lines.current.count == 2 })
         #expect(lines.current == ["hello", "world"])
+    }
+
+    private func local(timeout: TimeInterval = 10, addresses: [String] = ["127.0.0.1"]) throws -> Recording {
+        try Recording(TCPListener(addresses: addresses, port: 0, greetingTimeout: timeout, allowLoopbackForTests: true))
+    }
+
+    @Test func tooManyBytesBeforeAGreetingCloses() async throws {
+        let server = try local()
+        defer { server.listener.stop() }
+        let fd = await server.dialled(dial)
+        defer { close(fd) }
+        write(fd, String(repeating: "a", count: 65 << 10) + "\n")
+        #expect(await eventually { isClosed(fd) })
+        #expect(server.lengths.current.isEmpty)
+    }
+
+    @Test func aGreetedConnectionSendsALongLine() async throws {
+        let server = try local()
+        defer { server.listener.stop() }
+        let fd = await server.dialled(dial)
+        defer { close(fd) }
+        write(fd, "hi\n")
+        #expect(await eventually { server.lengths.current == [2] })
+        let long = Data(repeating: 0x61, count: 200_000) + Data([0x0A])
+        var sent = 0
+        long.withUnsafeBytes { raw in
+            while sent < raw.count, let base = raw.baseAddress {
+                let n = Darwin.write(fd, base + sent, raw.count - sent)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
+        #expect(await eventually { server.lengths.current == [2, 200_000] })
+        #expect(!isClosed(fd))
+    }
+
+    @Test func noGreetingInTimeCloses() async throws {
+        let server = try local(timeout: 0.3)
+        defer { server.listener.stop() }
+        let silent = await server.dialled(dial)
+        let greeted = await server.dialled(dial)
+        defer { close(silent); close(greeted) }
+        write(greeted, "hi\n")
+        #expect(await eventually { isClosed(silent) })
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(!isClosed(greeted))
+    }
+
+    @Test func aNinthUngreetedConnectionPushesOutTheOldest() async throws {
+        let server = try local()
+        defer { server.listener.stop() }
+        var fds: [Int32] = []
+        defer { for fd in fds { close(fd) } }
+        for _ in 0 ..< 8 {
+            fds.append(await server.dialled(dial))
+            write(fds[fds.count - 1], "hi\n")
+        }
+        #expect(await eventually { server.lengths.current.count == 8 })
+        for _ in 0 ..< 9 { fds.append(await server.dialled(dial)) }
+        #expect(await eventually { isClosed(fds[8]) })
+        // The greeted ones don't count, and the other eight ungreeted stay.
+        for (index, fd) in fds.enumerated() where index != 8 { #expect(!isClosed(fd), "\(index)") }
+    }
+
+    @Test func aFloodFromOneAddressLeavesAnotherItsPlace() async throws {
+        let server = try local(addresses: ["127.0.0.1", "::1"])
+        defer { server.listener.stop() }
+        let phone = await server.dialled(dial6)
+        var strangers: [Int32] = []
+        defer { close(phone); for fd in strangers { close(fd) } }
+        for _ in 0 ..< 20 { strangers.append(await server.dialled(dial)) }
+        #expect(await eventually { strangers.prefix(13).allSatisfy(isClosed) })
+        #expect(!isClosed(phone))
     }
 
     @Test func stopClosesConnections() async throws {

@@ -84,7 +84,10 @@ public struct Launcher {
     /// The `.app` bundle `app` is in (or is), if any.
     static func bundle(containing app: URL) -> URL? {
         var url = app.standardizedFileURL
-        while url.path != "/" {
+        var length = Int.max
+        // An empty or relative path never reaches "/": it only grows.
+        while url.path != "/", url.path.count < length {
+            length = url.path.count
             if url.pathExtension == "app" { return url }
             url = url.deletingLastPathComponent()
         }

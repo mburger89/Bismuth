@@ -73,6 +73,21 @@ public enum Decision: Equatable {
 
 /// Decides which tools the model is offered and what happens to each call it makes.
 public enum PermissionPolicy {
+    public static let localReason = "Asking because this opens an address on your Mac or local network."
+    public static let quotedReason = "Asking because this exact call stands in something this chat read."
+    public static let composedReason = "Asking because this chat read local files and the model wrote this address itself."
+    public static let outsideServerReason = "Asking because this chat read local files and this server works with outside content."
+    public static let shellReason = "Asking once in this chat because it read local files."
+
+    /// `reason` with where a followed link goes: the call itself holds only the link's number.
+    public static func naming(_ link: URL, _ reason: String?) -> String {
+        var address = link.host ?? ""
+        if let port = link.port { address += ":\(port)" }
+        address += link.path(percentEncoded: true) + (link.query(percentEncoded: true).map { "?" + $0 } ?? "")
+        let shown = address.count > 160 ? address.prefix(160) + "…" : address[...]
+        return [reason, "The link goes to \(shown)"].compactMap { $0 }.joined(separator: " ")
+    }
+
     /// The tools the model may see at `level`: none in chat-only, no web or shell tools when that scope is off,
     /// and none the user ruled `never`.
     /// Tools that need vision are offered only when `canSeeImages` is true.
@@ -86,10 +101,13 @@ public enum PermissionPolicy {
 
     /// The first matching line wins. `tainted` is true while web content is in the history (R19). `readLocalData` is
     /// true when the history holds a files or shell tool result (R20). `opensLocalAddress` is true when the call opens an
-    /// address on this Mac or the local network (R21).
+    /// address on this Mac or the local network (R21). `quotedCall`: the call stands in something the chat read.
+    /// `composedAddress`: the model wrote the address itself; `allowedSite`: the user allowed its host after that question.
+    /// `shellAllowedOnce`: the user said yes to the shell question in this chat.
     public static func decide(_ spec: ToolSpec, settings: PermissionSettings, level: PermissionLevel,
                               tainted: Bool, readLocalData: Bool = false, opensLocalAddress: Bool = false,
-                              taintedByWeb: Bool = true) -> Decision {
+                              taintedByWeb: Bool = true, quotedCall: Bool = false, composedAddress: Bool = false,
+                              allowedSite: Bool = false, shellAllowedOnce: Bool = false) -> Decision {
         if level == .chatOnly { return .deny(reason: "Tools are off in this chat.") }
         if let off = groupDisabledReason(spec.group, scopes: settings.scopes) { return .deny(reason: off) }
         let rule = settings.rule(for: spec)
@@ -101,9 +119,11 @@ public enum PermissionPolicy {
         }
         if level == .fullAccess { return .run }
         if opensLocalAddress {
-            return .ask(reason: "Asking because this opens an address on your Mac or local network.")
+            return .ask(reason: localReason)
         }
-        if tainted && readLocalData && spec.choosesTarget {
+        if quotedCall { return .ask(reason: quotedReason) }
+        if composedAddress && readLocalData && !allowedSite { return .ask(reason: composedReason) }
+        if tainted && readLocalData && spec.choosesTarget && !allowedSite {
             return .ask(reason: "Asking because this chat read web content and a local file.")
         }
         // An MCP tool the user marked safe still asks once the chat is tainted.
@@ -111,6 +131,8 @@ public enum PermissionPolicy {
             return .ask(reason: taintedByWeb ? "Asking because this reply read web content."
                 : "Asking because this reply read outside content.")
         }
+        if readLocalData && spec.origin?.outsideContent == true { return .ask(reason: outsideServerReason) }
+        if readLocalData && spec.group == .shell && rule == .always && !shellAllowedOnce { return .ask(reason: shellReason) }
         if rule == .always { return .run }
         if rule == .ask { return .ask(reason: nil) }
         if level == .askFirst { return .ask(reason: nil) }

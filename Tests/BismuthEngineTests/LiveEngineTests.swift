@@ -71,6 +71,21 @@ import llama
         }
     }
 
+    /// llama_decode returns before Metal is done, so a reading clock stopped there reports a speed the reply never saw. A
+    /// prompt of one batch shows it most: nearly all of it is still being computed.
+    @Test func liveReadingTimeCoversTheRead() async throws {
+        try await Self.withEngine { client, _ in
+            var sampling = Self.sampling
+            sampling.maxTokens = 8
+            let text = String(repeating: "The keeper trims the lamp and counts the ships. ", count: 30)
+            let (_, result) = try await Self.collect(await client.generate(Self.request("read", text, sampling: sampling)))
+            let r = try #require(result)
+            let readingMs = Double(r.promptTokens - (r.cachedPromptTokens ?? 0)) / r.promptTokensPerSecond * 1000
+            print("LIVE_READING promptTokens=\(r.promptTokens) reading=\(Int(readingMs))ms ttft=\(Int(r.timeToFirstTokenMs))ms")
+            #expect(readingMs > r.timeToFirstTokenMs / 2)
+        }
+    }
+
     /// Prints cold and warm timings for the performance comparison with LM Studio; asserts only that they are sane.
     @Test func liveTimings() async throws {
         try await Self.withEngine { client, loaded in

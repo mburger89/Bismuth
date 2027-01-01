@@ -179,6 +179,54 @@ private func storedFiles(_ f: AppFixture, _ session: ChatSession) -> [String] {
     }
 }
 
+/// The phone port as the network sees it, before a phone has said who it is.
+@MainActor
+@Suite struct PhoneGreetingTests {
+    private func listen(_ server: ControlServer, timeout: TimeInterval = 10) throws -> TCPListener {
+        let listener = TCPListener(addresses: ["127.0.0.1"], port: 0, greetingTimeout: timeout, allowLoopbackForTests: true)
+        try server.attachListener(listener)
+        return listener
+    }
+
+    @Test func aPairedPhoneConnectsWhileStrangersHoldEveryPlace() async throws {
+        try await withPhoneServer { _, server, _, pairing, phones in
+            let port = try listen(server).boundPort
+            let first = try await Task.detached { try TCPPhone.dial(port: port) }.value
+            defer { close(first) }
+            let code = pairing.newCode()
+            let pair = RemoteRequest.pair(code: code, device: PhoneDeviceInfo(name: "TCP phone", topic: "app.bismuth.phone"),
+                                          minVersion: 2, maxVersion: 2)
+            guard case .paired(let deviceID, let key, _)? = try await TCPPhone.request(first, 1, pair) else {
+                Issue.record("not paired"); return
+            }
+            var strangers: [Int32] = []
+            defer { for fd in strangers { close(fd) } }
+            for _ in 0 ..< 8 { strangers.append(try await Task.detached { try TCPPhone.dial(port: port) }.value) }
+            let again = try await Task.detached { try TCPPhone.dial(port: port) }.value
+            defer { close(again) }
+            let hello = RemoteRequest.helloPhone(deviceID: deviceID, key: key, minVersion: 2, maxVersion: 2)
+            guard case .helloPhone? = try await TCPPhone.request(again, 1, hello) else { Issue.record("kept out"); return }
+            #expect(phones.phones.count == 1)
+        }
+    }
+
+    @Test func linesAfterARefusalAreNotHandled() async throws {
+        try await withPhoneServer { _, server, _, pairing, phones in
+            let port = try listen(server).boundPort
+            let fd = try await Task.detached { try TCPPhone.dial(port: port) }.value
+            defer { close(fd) }
+            let code = pairing.newCode()
+            let pair = RemoteRequest.pair(code: code, device: PhoneDeviceInfo(name: "Late", topic: "app.bismuth.phone"),
+                                          minVersion: 2, maxVersion: 2)
+            let lines = try Data("nonsense\n".utf8) + ClientMessage(id: 2, request: pair).encodedLine()
+            _ = lines.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(phones.phones.isEmpty)
+            #expect(pairing.redeem(code), "the code was not spent")
+        }
+    }
+}
+
 /// A bare TCP client for one phone connection: one request line out, lines in until its reply.
 private enum TCPPhone {
     struct Failed: Error {}

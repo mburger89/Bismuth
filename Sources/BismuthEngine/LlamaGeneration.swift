@@ -286,15 +286,15 @@ final class LlamaGeneration: @unchecked Sendable {
     /// text before it is emitted; `grammarTrigger` says what wakes `grammar`.
     func run(prompt: String, sampling: Sampling, grammar: String? = nil, grammarTrigger: GrammarTrigger = .pattern(ToolGrammar.triggerPattern),
              translateInkling: Bool = false, vision: VisionSupport? = nil, inputs: [EngineReply.MediaInput] = [],
-             stablePrefix: String? = nil, prefillOnly: Bool = false, chat: UUID? = nil, isCancelled: () -> Bool,
-             emit: (String) -> Void) throws -> GenerateResult {
+             stablePrefix: String? = nil, prefillOnly: Bool = false, chat: UUID? = nil, mark: Unicode.Scalar? = nil,
+             isCancelled: () -> Bool, emit: (String) -> Void) throws -> GenerateResult {
         do {
             var media: MediaPrompt?
             restoredPositions = nil
             var result = try runGeneration(prompt: prompt, sampling: sampling, grammar: grammar, grammarTrigger: grammarTrigger,
                                            translateInkling: translateInkling, vision: vision, inputs: inputs,
-                                           stablePrefix: stablePrefix, prefillOnly: prefillOnly, chat: chat, media: &media,
-                                           isCancelled: isCancelled, emit: emit)
+                                           stablePrefix: stablePrefix, prefillOnly: prefillOnly, chat: chat, mark: mark,
+                                           media: &media, isCancelled: isCancelled, emit: emit)
             let split = Self.splitMediaTokens(inputs: inputs, chunkTokens: media?.imageTokenCounts ?? [])
             result.imageTokens = split.images
             result.momentTokens = split.moments
@@ -311,15 +311,15 @@ final class LlamaGeneration: @unchecked Sendable {
 
     private func runGeneration(prompt: String, sampling: Sampling, grammar: String?, grammarTrigger: GrammarTrigger,
                                translateInkling: Bool, vision: VisionSupport?, inputs: [EngineReply.MediaInput],
-                               stablePrefix: String?, prefillOnly: Bool, chat: UUID?, media: inout MediaPrompt?, isCancelled: () -> Bool,
-                               emit: (String) -> Void) throws -> GenerateResult {
+                               stablePrefix: String?, prefillOnly: Bool, chat: UUID?, mark: Unicode.Scalar?, media: inout MediaPrompt?,
+                               isCancelled: () -> Bool, emit: (String) -> Void) throws -> GenerateResult {
         let start = ContinuousClock.now
         imageEvalSeconds = 0
         if !inputs.isEmpty {
             guard let vision else { throw LlamaEngineError(description: "This model can't see images.") }
-            media = try vision.tokenize(prompt: prompt, inputs: inputs)
+            media = try vision.tokenize(prompt: prompt, inputs: inputs, mark: mark)
         }
-        let tokens = media == nil ? try tokenize(prompt) : []
+        let tokens = media == nil ? try tokenize(prompt, mark: mark) : []
         let items = media?.items ?? Self.promptItems(tokens: tokens)
         let promptCount = media?.tokenCount ?? tokens.count
         // A prompt that fills the context leaves no room for a reply: answer without decoding.
@@ -374,10 +374,14 @@ final class LlamaGeneration: @unchecked Sendable {
         if needsCheckpoints, let stablePrefix {
             if let media, let vision {
                 // The card sits in the last text segment, after the newest image: count only the stable text after the last marker.
-                let tail = Self.textAfterLastMarker(stablePrefix, marker: vision.marker)
-                cardEnd = Self.mediaCardEnd(items: items, segments: media.segments, stableTailTokens: try tokenize(tail, parseSpecial: true).count)
+                var tail = Self.textAfterLastMarker(stablePrefix, marker: vision.marker)
+                var tailMark = mark
+                // Counted as the picture prompt was tokenized (VisionSupport).
+                if model.pieceMode != .plain { (tail, tailMark) = (Self.hiding(mark, in: tail), nil) }
+                let stableTail = try tokenize(tail, parseSpecial: true, mark: tailMark).count
+                cardEnd = Self.mediaCardEnd(items: items, segments: media.segments, stableTailTokens: stableTail)
             } else if media == nil {
-                cardEnd = max(0, try tokenize(stablePrefix).count - Self.cardHeaderMargin)
+                cardEnd = max(0, try tokenize(stablePrefix, mark: mark).count - Self.cardHeaderMargin)
             }
         }
         let checkpointPlan = needsCheckpoints
@@ -479,6 +483,9 @@ final class LlamaGeneration: @unchecked Sendable {
             }
         }
         cachedItems = items
+        // llama_decode returns while Metal is still computing: the reading ends when the results are there. The first pick
+        // would wait for them anyway, so this costs no time.
+        llama_synchronize(context)
         let promptEnd = ContinuousClock.now
         if reused > 0, Self.debug { Self.diagnostic("prefix reuse: \(reused) of \(position) prompt positions") }
 
@@ -666,11 +673,9 @@ final class LlamaGeneration: @unchecked Sendable {
     }
 
     /// Timing definitions. TTFT: first emitted piece minus run start. Prompt tok/s: tokens actually decoded (past the
-    /// reused prefix) over the prompt phase. Generation tok/s counts generated - 1 tokens over the interval from the
-    /// first to the last sampled token (G samples bound G - 1 token intervals; the decode after the last sample is
-    /// excluded). It does not start at the end of the prompt decode: Metal runs asynchronously, so `llama_process`
-    /// returns before the prompt's compute is done and the wait lands in the first sample; that wait is prompt time,
-    /// not generation time. (llama-bench and LM Studio count generation the same way.)
+    /// reused prefix) over the prompt phase, which ends after `llama_synchronize`, once the prompt is computed. Generation
+    /// tok/s counts generated - 1 tokens over the interval from the first to the last sampled token (G samples bound G - 1
+    /// token intervals; the decode after the last sample is excluded). (llama-bench and LM Studio count generation the same way.)
     private func finish(_ reason: StopReason, _ promptTokens: Int, _ generated: Int, _ start: ContinuousClock.Instant,
                         _ promptStart: ContinuousClock.Instant, _ promptEnd: ContinuousClock.Instant,
                         _ firstPiece: ContinuousClock.Instant?,
@@ -691,22 +696,33 @@ final class LlamaGeneration: @unchecked Sendable {
     // MARK: - Pieces
 
     /// `parseSpecial` reads control-token text such as `<|content_invoke_tool_json|>` as the token; no BOS is added then.
-    func tokenize(_ text: String, parseSpecial: Bool = false) throws -> [llama_token] {
-        var utf8 = Array(text.utf8)
-        guard utf8.count < Int(Int32.max) / 2 else { throw LlamaEngineError(description: "prompt too large to tokenize") }
-        let length = Int32(utf8.count)
+    /// With a `mark` (ControlTokenGuard) the text is tokenized in pieces, so what was marked stays text.
+    func tokenize(_ text: String, parseSpecial: Bool = false, mark: Unicode.Scalar? = nil) throws -> [llama_token] {
         let special = parseSpecial ? false : Self.addSpecial(prompt: text, bosText: model.bosText)
-        var capacity = utf8.count / 2 + 16
-        while true {
-            var out = [llama_token](repeating: 0, count: capacity)
-            let count = utf8.withUnsafeMutableBytes { raw -> Int32 in
-                let base = raw.baseAddress?.assumingMemoryBound(to: CChar.self)
-                return llama_tokenize(model.vocab, base, length, &out, Int32(capacity), special, true)
-            }
-            if count >= 0 { return Array(out[0..<Int(count)]) }
-            if count == Int32.min { throw LlamaEngineError(description: "prompt too large to tokenize") }
-            capacity = Int(-count)
+        let vocab = model.vocab
+        guard let mark else { return try LlamaModel.tokenIDs(vocab, text, addSpecial: special) }
+        guard text.utf8.count < Int(Int32.max) / 2 else { throw LlamaEngineError(description: "prompt too large to tokenize") }
+        // Never `addSpecial` on a piece: that would put an end token in the middle.
+        return try Self.pieceTokens(text, mark: mark, mode: model.pieceMode,
+                                    bos: special && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : nil,
+                                    eos: special && llama_vocab_get_add_eos(vocab) ? llama_vocab_eos(vocab) : nil) {
+            try LlamaModel.tokenIDs(vocab, $0, addSpecial: false)
         }
+    }
+
+    /// The pieces of a marked text, joined, between the BOS and EOS given.
+    static func pieceTokens(_ text: String, mark: Unicode.Scalar, mode: PieceEncoding.Mode, bos: llama_token?, eos: llama_token?,
+                            encode: (String) throws -> [llama_token]) rethrows -> [llama_token] {
+        var tokens = bos.map { [$0] } ?? []
+        tokens += try PieceEncoding.encode(text, mark: mark, mode: mode, encode: encode)
+        if let eos { tokens.append(eos) }
+        return tokens
+    }
+
+    /// `text` with a zero-width space at each mark, for where a prompt can't be tokenized in pieces.
+    static func hiding(_ mark: Unicode.Scalar?, in text: String) -> String {
+        guard mark != nil else { return text }
+        return PieceEncoding.pieces(text, mark: mark).joined(separator: PieceEncoding.hidden)
     }
 
     /// Writes the token's bytes into `buffer` (growing it when needed) and returns how many.

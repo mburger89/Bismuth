@@ -63,6 +63,16 @@ extension ChatSession {
         }
     }
 
+    /// True when the history holds a page from this Mac or the local network: its address says so, or the user was asked.
+    func historyHasLocalPage() -> Bool {
+        log.blocks.contains { block in
+            guard case .tool(_, let record) = block, record.result != nil, record.origin == nil,
+                  [.done, .failed, .blocked].contains(record.status) else { return false }
+            return record.userAllowed == true && record.askReason?.hasPrefix(PermissionPolicy.localReason) == true
+                || record.url.flatMap { URL(string: $0) }.map(NetworkTarget.isLocalLiteral) == true
+        }
+    }
+
     /// True when the history holds a result from an MCP server that sends outside content.
     func historyHasOutsideMCPResult() -> Bool {
         log.blocks.contains { block in
@@ -284,18 +294,23 @@ extension ChatSession {
         }
         var settings = await app.currentPermissions()
         let level = permissionLevel ?? settings.level
+        let target = tool.spec.group == .web ? await tool.targetURL(for: call) : nil
         var local = false
-        if tool.spec.group == .web, let target = await tool.targetURL(for: call) {
-            local = await NetworkTarget.isLocal(target, resolve: call.name == "web_open")
-        }
+        if let target { local = await NetworkTarget.isLocal(target) }
+        let facts = await approvalFacts(for: call, tool: tool, blockID: blockID, level: level, readLocalData: turn.readLocalData)
         var decision = PermissionPolicy.decide(tool.spec, settings: settings, level: level, tainted: turn.tainted,
                                                readLocalData: turn.readLocalData, opensLocalAddress: local,
-                                               taintedByWeb: turn.taintedByWeb)
+                                               taintedByWeb: turn.taintedByWeb, quotedCall: facts.quotedCall,
+                                               composedAddress: facts.composedAddress, allowedSite: facts.allowedSite,
+                                               shellAllowedOnce: facts.shellAllowedOnce)
         // A video the user attached to this chat, named by its name, was given to the chat already: no question, unless the
         // user's own rule for the tool says to ask. A refusal (never, tools off) stands.
         if case .ask = decision, settings.rule(for: tool.spec) != .ask,
            WatchVideoTool.attachedVideo(for: call, in: attachedVideos()) != nil {
             decision = .run
+        }
+        if case .ask(let reason) = decision, call.name == "web_follow", let target {
+            decision = .ask(reason: PermissionPolicy.naming(target, reason))
         }
         switch decision {
         case .deny(let reason):
@@ -340,17 +355,27 @@ extension ChatSession {
                 finish(blockID, .denied, ToolTurn.denied)
                 return true
             case .allowAlways:
+                keepAllowed(blockID, app: app, alwaysAfterRead: tool.spec.group == .shell && turn.readLocalData)
                 await app.addAlwaysRule(for: tool.spec)
                 if stopRequested { log.updateTool(blockID) { $0.status = .stopped; $0.result = nil }; return false }
             case .allowOnce:
-                break
+                keepAllowed(blockID, app: app)
             }
             // The user may have changed a scope while the prompt was open: the run uses the current ones.
             settings = await app.currentPermissions()
         case .run:
             break
         }
-        return await run(tool, blockID, call, settings: settings, turn: &turn, app: app)
+        return await run(tool, blockID, call, settings: settings, local: local, turn: &turn, app: app)
+    }
+
+    /// Saved with the chat: later questions look for it.
+    private func keepAllowed(_ blockID: String, app: AppModel, alwaysAfterRead: Bool = false) {
+        log.updateTool(blockID) {
+            $0.userAllowed = true
+            if alwaysAfterRead { $0.userAllowedAlways = true }
+        }
+        app.persist(self)
     }
 
     /// The note for a read of a file this session already read, unchanged since: after a read that returned the whole file,
@@ -404,7 +429,7 @@ extension ChatSession {
     }
 
     /// Runs the tool off the main actor; a Stop cancels its task.
-    private func run(_ tool: any BismuthTool, _ blockID: String, _ call: ToolCall, settings: PermissionSettings,
+    private func run(_ tool: any BismuthTool, _ blockID: String, _ call: ToolCall, settings: PermissionSettings, local: Bool,
                      turn: inout ToolTurn, app: AppModel) async -> Bool {
         // Stop may have landed during an await since the decision; nothing may start after it.
         if stopRequested {
@@ -420,10 +445,12 @@ extension ChatSession {
             let file = try store.save(data, chatID: chatID, blockID: "read-\(UUID().uuidString)", fileExtension: fileExtension)
             return store.url(chatID: chatID, file: file)
         }
-        let context = ToolContext(chatID: id, resultBudgetTokens: toolResultBudgetTokens(contextLength: app.loadedContextLength),
-                                  scopes: settings.scopes, home: app.toolHome, workDirectory: work,
-                                  dataDirectory: app.dataDirectory, images: images,
-                                  videos: ToolVideos(attached: attachedVideos(), store: app.attachmentStore))
+        var made = ToolContext(chatID: id, resultBudgetTokens: toolResultBudgetTokens(contextLength: app.loadedContextLength),
+                               scopes: settings.scopes, home: app.toolHome, workDirectory: work,
+                               dataDirectory: app.dataDirectory, images: images,
+                               videos: ToolVideos(attached: attachedVideos(), store: app.attachmentStore))
+        made.approvedLocal = local
+        let context = made
         let task = Task.detached { try await tool.run(call, context: context) }
         toolTask = task
         runningToolBlockID = blockID
@@ -474,7 +501,8 @@ extension ChatSession {
         }
         if !stopped, tool.spec.group == .web { turn.tainted = true; turn.taintedByWeb = true }
         if !stopped, tool.spec.origin?.outsideContent == true { turn.tainted = true }
-        if !stopped, tool.spec.group != .web { turn.readLocalData = true }
+        // A page from this Mac or the home network is local data too.
+        if !stopped, tool.spec.group != .web || local || historyHasLocalPage() { turn.readLocalData = true }
         app.persist(self)
         return !stopped && !stopRequested
     }

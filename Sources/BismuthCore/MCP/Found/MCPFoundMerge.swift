@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum MCPFoundMerge {
@@ -84,6 +85,48 @@ public enum MCPFoundMerge {
                                           problem: first.problem))
         }
         return (servers, result)
+    }
+
+    /// SHA-256 over the entry's id and the transport as read (references unfilled). Of a header value only the
+    /// referenced names count, so a new key for the same address changes nothing.
+    public static func digest(id: UUID, _ transport: MCPTransport) -> String {
+        var parts: [[String]] = [[id.uuidString]]
+        switch transport {
+        case .stdio(let stdio):
+            parts += [["stdio", stdio.command], stdio.arguments, stdio.workingDirectory.map { [$0] } ?? []]
+            for (name, value) in stdio.environment.sorted(by: { $0.key < $1.key }) {
+                switch value {
+                case .plain(let text): parts.append([name, "plain", text])
+                case .secret(let account): parts.append([name, "secret", account])
+                }
+            }
+        case .http(let http):
+            parts.append(["http", http.url])
+            for (name, value) in http.headers.sorted(by: { $0.key < $1.key }) {
+                let references = MCPVariables.names(in: .http(MCPHTTP(url: "", headers: [name: value])))
+                parts.append([name] + references.sorted())
+            }
+        }
+        // Arrays of strings always encode.
+        let data = (try? JSONEncoder().encode(parts)) ?? Data()
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Switches off every enabled entry whose setup is not the one switched on, and returns their ids. An enabled
+    /// entry without a digest takes the current one.
+    public static func checkApproved(_ servers: [MCPFoundServer], entries: inout [MCPFoundEntry]) -> Set<UUID> {
+        var off = Set<UUID>()
+        for server in servers {
+            guard let index = entries.firstIndex(where: { $0.id == server.id }), entries[index].enabled else { continue }
+            let current = digest(id: server.id, server.transport)
+            if entries[index].approvedDigest == nil { entries[index].approvedDigest = current }
+            guard entries[index].approvedDigest != current else { continue }
+            entries[index].enabled = false
+            entries[index].safeTools = []
+            entries[index].setupChanged = true
+            off.insert(server.id)
+        }
+        return off
     }
 
     /// Transport kind + command + arguments + sorted env keys, or URL + sorted header names.

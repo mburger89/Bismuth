@@ -175,7 +175,7 @@ enum BrowseBench {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
         try await Task.sleep(for: .milliseconds(500))
-        _ = await browser.load(server.url)
+        _ = await browser.load(server.url, approvedLocal: true)
         try await Task.sleep(for: .milliseconds(500))
         let hz = Double(NSScreen.main?.maximumFramesPerSecond ?? 60)
 

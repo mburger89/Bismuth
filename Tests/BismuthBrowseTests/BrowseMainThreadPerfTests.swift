@@ -63,8 +63,11 @@ extension WebKitSuites {
 
         private func context() -> ToolContext {
             let home = FileManager.default.homeDirectoryForCurrentUser
-            return ToolContext(chatID: UUID(), resultBudgetTokens: toolResultBudgetTokens(contextLength: 8192),
-                               scopes: .defaults(home: home), home: home, workDirectory: FileManager.default.temporaryDirectory)
+            var context = ToolContext(chatID: UUID(), resultBudgetTokens: toolResultBudgetTokens(contextLength: 8192),
+                                      scopes: .defaults(home: home), home: home, workDirectory: FileManager.default.temporaryDirectory)
+            // The pages are on this Mac.
+            context.approvedLocal = true
+            return context
         }
 
         private func run(_ tools: [any BismuthTool], _ name: String, _ arguments: [String: JSONValue], _ context: ToolContext) async throws -> ToolOutput {
@@ -126,6 +129,7 @@ extension WebKitSuites {
             // The same work in pieces, to say which piece a gap belongs to.
             let pieceID = UUID()
             let browser = HiddenBrowser(dataStoreID: pieceID, readiness: WebKitSuites.fastReadiness)
+            browser.allowLocalNetworkForTests = true
             _ = await ticker.phase("piece browser.load hello.html (creates the browser, WebKit warm)") { await browser.load(server.url("/hello.html")) }
             await ticker.phase("harness run loop (excluded)") { try? await Task.sleep(for: .milliseconds(250)) }
             _ = await ticker.phase("piece browser.load long.html") { await browser.load(server.url("/long.html")) }

@@ -222,7 +222,8 @@ fi
 # Everything the app runs or loads beside its own executable: each must exist and carry a valid signature.
 # Helpers are Mach-O executables; the rest are bundles/frameworks (no executable bit check).
 HELPERS=(Contents/Helpers/bismuth-engine Contents/Helpers/bismuth-engine-mlx Contents/Helpers/bismuth-cli)
-NESTED=(Contents/Helpers/swift-transformers_Hub.bundle Contents/Frameworks/llama.framework)
+NESTED=(Contents/Helpers/swift-transformers_Hub.bundle Contents/Frameworks/llama.framework
+        Contents/Frameworks/libswiftCompatibilitySpan.dylib)
 for h in "${HELPERS[@]}"; do
     [ -x "$APP/$h" ] || die "step 'bundle' failed: $APP/$h missing"
     step "verify $(basename "$h") signature" codesign --verify --strict "$APP/$h"

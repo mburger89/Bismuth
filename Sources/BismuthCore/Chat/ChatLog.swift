@@ -577,7 +577,9 @@ public struct ChatLog: Sendable, Equatable {
     /// The chat as the model reads it. A model that can see gets the images of the newest messages that have images, while
     /// together they fit half the context, as `imagePaths`; every other image goes as recognised text.
     /// `pinned` is the card's pinned part; it rides in the compaction summary message, so a chat with no compaction ignores it.
-    public func wireMessages(systemPrompt: String, images: ImageSendContext, pinned: String? = nil) -> [WireMessage] {
+    /// `systemPlainFrom` is the system message's `plainTextFrom`.
+    public func wireMessages(systemPrompt: String, images: ImageSendContext, pinned: String? = nil,
+                             systemPlainFrom: Int? = nil) -> [WireMessage] {
         let compaction = CompactionPlanner.newestRecord(in: blocks)
         let covered = compaction.map { CompactionPlanner.coveredIDs(of: $0.covered, in: blocks) } ?? []
         let summaryAfter = compaction?.covered.last?.last
@@ -591,7 +593,7 @@ public struct ChatLog: Sendable, Equatable {
                                             cost: { ImagePolicy.blockCost($0, images) }) : []
         var messages: [WireMessage] = []
         if !systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            messages.append(WireMessage(role: "system", content: systemPrompt))
+            messages.append(WireMessage(role: "system", content: systemPrompt, plainTextFrom: systemPlainFrom))
         }
         // The assistant message that tool blocks attach to, while only tool messages have followed it.
         var assistantIndex: Int?

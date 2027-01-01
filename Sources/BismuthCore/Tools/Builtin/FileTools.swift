@@ -65,6 +65,11 @@ public struct ReadFileTool: BismuthTool {
         if isDir.boolValue {
             return ToolOutput(text: "\(path) is a folder. Use list_directory.", isError: true)
         }
+        // Opening a named pipe waits for a writer that may never come.
+        var info = stat()
+        guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            return ToolOutput(text: "\(path) is not a regular file.", isError: true)
+        }
         if VideoFrames.extensions.contains(url.pathExtension.lowercased()),
            let values = try? url.resourceValues(forKeys: [.isRegularFileKey]), values.isRegularFile == true,
            let info = try? await VideoFrames.info(url) {

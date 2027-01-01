@@ -127,7 +127,7 @@ extension ProcessSuites {
             }
         }
 
-        @Test func editInSourceRestartsWithNewConnection() async throws {
+        @Test func editInSourceSwitchesOffAndSwitchingOnRunsTheNewOne() async throws {
             try await withEnv { env in
                 try env.cursor(Self.alpha)
                 await env.begin()
@@ -136,9 +136,81 @@ extension ProcessSuites {
                 await env.app.refreshFoundServers()
                 #expect(stdio(env.managerServers.first)?.arguments == ["one"])
                 try env.cursor(["alpha": ["command": "/usr/bin/true", "args": ["two"]]])
+                env.app.updateFoundEntry(id) { $0.safeTools = ["read"] }
+                await env.app.refreshFoundServers()
+                #expect(env.managerServers.isEmpty)
+                #expect(!env.app.mcp.isRunning(id))
+                let entry = try #require(env.app.mcpSettings.found.first)
+                #expect(env.app.mcpSettings.found.count == 1)   // same entry
+                #expect(!entry.enabled && entry.setupChanged && entry.safeTools.isEmpty)
+                #expect(MCPSettingsView.foundNote(env.app.foundServers.first?.problem, entry: entry)
+                    == "Changed since you switched it on. Check it and switch it on again.")
+                env.app.setFoundEnabled(id, true)
                 await env.app.refreshFoundServers()
                 #expect(stdio(env.managerServers.first { $0.id == id })?.arguments == ["two"])
-                #expect(env.app.mcpSettings.found.count == 1)   // same entry, same settings
+                #expect(env.app.mcpSettings.found.first?.setupChanged == false)
+            }
+        }
+
+        @Test func newReferenceSwitchesOffBeforeItIsFilled() async throws {
+            try await withEnv { env in
+                try env.cursor(Self.alpha)
+                await env.begin()
+                env.app.setFoundEnabled(try #require(env.app.foundServers.first?.id), true)
+                await env.app.refreshFoundServers()
+                try env.cursor(["alpha": ["command": "/usr/bin/true", "args": ["${NOT_SET_ANYWHERE}"]]])
+                await env.app.refreshFoundServers()
+                #expect(env.app.mcpSettings.found.first?.enabled == false)
+                #expect(env.app.foundServers.first?.problem == nil)   // nothing was asked of the shell
+                #expect(env.managerServers.isEmpty)
+            }
+        }
+
+        @Test func sameFileReadAgainStaysOn() async throws {
+            try await withEnv { env in
+                try env.cursor(Self.alpha)
+                await env.begin()
+                env.app.setFoundEnabled(try #require(env.app.foundServers.first?.id), true)
+                await env.app.refreshFoundServers()
+                let before = env.managerServers
+                try env.cursor(Self.alpha)
+                await env.app.refreshFoundServers()
+                #expect(env.app.mcpSettings.found.first?.enabled == true)
+                #expect(env.managerServers == before)
+            }
+        }
+
+        @Test func changedWhileTheAppWasClosedStartsNothing() async throws {
+            var entry = MCPFoundEntry(key: MCPFoundKey(app: .cursor, scope: .user, sourceName: "alpha"), name: "alpha")
+            entry.sandbox = MCPSandbox(unsandboxed: true)
+            entry.setEnabled(true, shown: .stdio(MCPStdio(command: "/usr/bin/true")))
+            let marker = FileManager.default.temporaryDirectory.appendingPathComponent("found-marker-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: marker) }
+            try await withEnv(preload: MCPSettings(found: [entry])) { env in
+                let script = env.root.appendingPathComponent("touch.sh")
+                try Data("#!/bin/sh\ntouch '\(marker.path)'\n".utf8).write(to: script)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+                try env.cursor(["alpha": ["command": script.path]])
+                await env.begin()
+                await env.app.flushMCP()
+                try await Task.sleep(for: .milliseconds(400))
+                #expect(env.managerServers.isEmpty)
+                #expect(!FileManager.default.fileExists(atPath: marker.path))
+                let saved = try #require(try env.savedEntry(entry.id))
+                #expect(!saved.enabled && saved.setupChanged)
+            }
+        }
+
+        @Test func entryWithoutADigestStaysOnAndGetsOne() async throws {
+            var entry = MCPFoundEntry(key: MCPFoundKey(app: .cursor, scope: .user, sourceName: "alpha"), name: "alpha")
+            entry.enabled = true
+            try await withEnv(preload: MCPSettings(found: [entry])) { env in
+                try env.cursor(Self.alpha)
+                await env.begin()
+                await env.app.flushMCP()
+                let saved = try #require(try env.savedEntry(entry.id))
+                #expect(saved.enabled && saved.approvedDigest != nil && !saved.setupChanged)
+                #expect(env.managerServers.map(\.id) == [entry.id])
             }
         }
 

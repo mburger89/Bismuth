@@ -88,30 +88,52 @@ public final class HiddenBrowser: NSObject, BrowserSurface {
     public var currentURL: URL? { webView?.url }
     public var title: String? { webView?.title }
 
-    /// Hosts of local-network pages the user approved to open (the permission check ran before `load`). Navigations
-    /// within them are allowed; any other local host is refused (ruling R21).
-    private var approvedLocalHosts: Set<String> = []
+    /// The one host and port that may be local now: of the page the user approved, or the one `goBack` returns to. Any
+    /// other local address is refused (ruling R21).
+    private var approvedOrigin: String?
+    /// What the lookups of this load said, by host.
+    private var lookedUp: [String: Bool] = [:]
+    /// Counts loads, so a lookup that ends after its load was replaced changes nothing.
+    private var loadNumber = 0
     static let localRefusedMessage = "Local network addresses are not opened without asking."
 
     /// Lets the loopback host (127.0.0.1, localhost) through the local-network guard, for the tests' local server. Only
     /// tests set it; the app never does.
     var allowLocalNetworkForTests = false
+    /// Tests put their own name lookup here.
+    var resolver: NetworkTarget.Resolver?
 
-    func isRefusedLocal(_ url: URL) -> Bool {
-        guard NetworkTarget.isLocalLiteral(url), let host = url.host?.lowercased() else { return false }
-        if approvedLocalHosts.contains(host) { return false }
-        return !(allowLocalNetworkForTests && (host == "127.0.0.1" || host == "localhost"))
+    private func startLoad(approving url: URL?) {
+        approvedOrigin = url.flatMap(NetworkTarget.origin(of:))
+        lookedUp = [:]
+        loadNumber += 1
     }
 
-    public func load(_ url: URL) async -> LoadOutcome {
+    /// `resolve` also looks a name up; without it only written addresses count.
+    private func isRefusedLocal(_ url: URL, resolve: Bool) async -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        if let approvedOrigin, NetworkTarget.origin(of: url) == approvedOrigin { return false }
+        if allowLocalNetworkForTests && (host == "127.0.0.1" || host == "localhost") { return false }
+        if NetworkTarget.isLocalLiteral(url) { return true }
+        guard resolve else { return false }
+        if let known = lookedUp[host] { return known }
+        let number = loadNumber
+        let local = await NetworkTarget.isLocal(url, resolver: resolver)
+        if number == loadNumber { lookedUp[host] = local }
+        return local
+    }
+
+    public func load(_ url: URL, approvedLocal: Bool) async -> LoadOutcome {
         guard Self.isWebURL(url) else { return .refused(Self.refusedMessage) }
-        if NetworkTarget.isLocalLiteral(url), let host = url.host?.lowercased() { approvedLocalHosts.insert(host) }
+        startLoad(approving: approvedLocal ? url : nil)
         let view = makeViewIfNeeded()
         return await navigate { view.load(URLRequest(url: url)) }
     }
 
     public func goBack() async -> LoadOutcome {
         guard let view = webView, view.canGoBack else { return .failed(Self.noPreviousPage) }
+        // The page behind passed this check when it was first opened.
+        startLoad(approving: view.backForwardList.backItem?.url)
         return await navigate { view.goBack() }
     }
 
@@ -395,8 +417,13 @@ extension HiddenBrowser: WKNavigationDelegate {
         let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
         guard let url = navigationAction.request.url else { return .cancel }
         if Self.isWebURL(url) {
-            if isRefusedLocal(url) {
-                if isMainFrame { refusal = .refused(Self.localRefusedMessage) }
+            let number = loadNumber
+            if await isRefusedLocal(url, resolve: isMainFrame) {
+                if isMainFrame, number == loadNumber {
+                    refusal = .refused(Self.localRefusedMessage)
+                    // WebKit reports no failure for a load whose first request is cancelled, so it ends here.
+                    if !committed { finish(.refused(Self.localRefusedMessage)) }
+                }
                 return .cancel
             }
             return .allow

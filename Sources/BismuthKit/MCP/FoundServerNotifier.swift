@@ -47,7 +47,9 @@ public enum FoundAnnouncementText {
                 body = "\(server.name) connects to a web address"
             }
         }
-        return FoundAnnouncement(title: "Found an MCP server", body: body, actions: ["Enable", "Not now"],
+        // A project file's setup is not the person's own writing: it is looked at before it is switched on.
+        let action = if case .project = server.key.scope { "Review" } else { "Enable" }
+        return FoundAnnouncement(title: "Found an MCP server", body: body, actions: [action, "Not now"],
                                  serverID: server.id)
     }
 }
@@ -63,6 +65,7 @@ public final class FoundServerNotifier {
     public nonisolated static let defaultActionIdentifier = "com.apple.UNNotificationDefaultActionIdentifier"
     public nonisolated static let singleCategory = "bismuth.found.single"
     public nonisolated static let batchCategory = "bismuth.found.batch"
+    public nonisolated static let projectCategory = "bismuth.found.project"
     public nonisolated static let enableAction = "bismuth.found.enable"
     public nonisolated static let laterAction = "bismuth.found.later"
     public nonisolated static let reviewAction = "bismuth.found.review"
@@ -172,7 +175,12 @@ public final class UserNotificationPoster: NSObject, NotificationPosting, UNUser
             identifier: FoundServerNotifier.batchCategory,
             actions: [UNNotificationAction(identifier: FoundServerNotifier.reviewAction, title: "Review", options: [.foreground])],
             intentIdentifiers: [], options: [])
-        center.setCategories([single, batch])
+        let project = UNNotificationCategory(
+            identifier: FoundServerNotifier.projectCategory,
+            actions: [UNNotificationAction(identifier: FoundServerNotifier.reviewAction, title: "Review", options: [.foreground]),
+                      UNNotificationAction(identifier: FoundServerNotifier.laterAction, title: "Not now", options: [])],
+            intentIdentifiers: [], options: [])
+        center.setCategories([single, batch, project])
         center.setDelegate(self)
     }
 
@@ -186,7 +194,13 @@ public final class UserNotificationPoster: NSObject, NotificationPosting, UNUser
         let content = UNMutableNotificationContent()
         content.title = a.title
         content.body = a.body
-        content.categoryIdentifier = a.serverID == nil ? FoundServerNotifier.batchCategory : FoundServerNotifier.singleCategory
+        content.categoryIdentifier = if a.serverID == nil {
+            FoundServerNotifier.batchCategory
+        } else if a.actions.first == "Review" {
+            FoundServerNotifier.projectCategory
+        } else {
+            FoundServerNotifier.singleCategory
+        }
         if let id = a.serverID { content.userInfo = [FoundServerNotifier.serverIDKey: id.uuidString] }
         center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }

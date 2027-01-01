@@ -34,6 +34,65 @@ struct BundleScriptTests {
         return rpaths
     }
 
+    private static func isMachO(_ file: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
+        defer { try? handle.close() }
+        let magic = (try? handle.read(upToCount: 4)).map { Array($0) }
+        // Thin 64-bit (little endian) or universal.
+        return magic == [0xCF, 0xFA, 0xED, 0xFE] || magic == [0xCA, 0xFE, 0xBA, 0xBE]
+    }
+
+    /// The libraries a Mach-O file cannot start without: every load command except the weak ones.
+    private static func strongLibraries(of binary: URL, in root: URL) throws -> [String] {
+        let otool = try run("/usr/bin/otool", ["-l", binary.path], in: root)
+        let loads: Set<Substring> = ["LC_LOAD_DYLIB", "LC_REEXPORT_DYLIB", "LC_LOAD_UPWARD_DYLIB", "LC_LAZY_LOAD_DYLIB"]
+        var names: Set<String> = []
+        var inLoad = false
+        for line in otool.output.split(separator: "\n") {
+            let words = line.split(separator: " ")
+            if words.count >= 2, words[0] == "cmd" { inLoad = loads.contains(words[1]) }
+            if inLoad, words.count >= 2, words[0] == "name" { names.insert(String(words[1])); inLoad = false }
+        }
+        return names.sorted()
+    }
+
+    /// The app must carry everything it links that macOS does not: an `@rpath` library has to be found through an rpath
+    /// that leads into the bundle. `/usr/lib/swift` alone is not enough, older systems lack the newer Swift libraries.
+    private static func expectLibrariesResolve(in app: URL, root: URL) throws {
+        let bundle = app.resolvingSymlinksInPath().path + "/"
+        let keys: [URLResourceKey] = [.isRegularFileKey]
+        let files = FileManager.default.enumerator(at: app, includingPropertiesForKeys: keys)?.compactMap { $0 as? URL } ?? []
+        let binaries = try files.filter { try $0.resourceValues(forKeys: Set(keys)).isRegularFile == true && isMachO($0) }
+        #expect(binaries.count >= 6, "found only \(binaries.map(\.lastPathComponent))")
+        for binary in binaries {
+            let here = binary.resolvingSymlinksInPath().deletingLastPathComponent().path
+            // For the executables @executable_path is their own folder; no library in the bundle links through it.
+            func expand(_ path: String) -> String {
+                path.replacingOccurrences(of: "@loader_path", with: here).replacingOccurrences(of: "@executable_path", with: here)
+            }
+            func isInBundle(_ path: String) -> Bool {
+                let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+                return resolved.hasPrefix(bundle) && FileManager.default.fileExists(atPath: resolved)
+            }
+            let rpaths = try rpaths(of: binary, in: root)
+            let name = String(binary.path.dropFirst(app.path.count + 1))
+            for library in try strongLibraries(of: binary, in: root) {
+                if library.hasPrefix("/usr/lib/") || library.hasPrefix("/System/") { continue }
+                if library.hasPrefix("@rpath/") {
+                    let rest = library.dropFirst("@rpath".count)
+                    let found = rpaths.contains { $0.hasPrefix("@") && isInBundle(expand($0) + rest) }
+                    #expect(found, "\(name): \(library) is not in the bundle (rpaths \(rpaths))")
+                    // Newer systems keep using their own copy of a Swift library.
+                    if library.hasPrefix("@rpath/libswift") {
+                        #expect(rpaths.first == "/usr/lib/swift", "\(name) rpaths: \(rpaths)")
+                    }
+                } else {
+                    #expect(library.hasPrefix("@") && isInBundle(expand(library)), "\(name): \(library) is outside the bundle")
+                }
+            }
+        }
+    }
+
     @Test func bundleHasHelperAndFramework() throws {
         let root = Self.packageRoot()
         // `swift test` holds the lock on .build, so the nested release build uses its own scratch path (inside build/).
@@ -44,6 +103,7 @@ struct BundleScriptTests {
         #expect(build.status == 0, "bundle script failed:\n\(build.output)")
 
         let app = root.appendingPathComponent("build/Bismuth.app")
+        try Self.expectLibrariesResolve(in: app, root: root)
         let fm = FileManager.default
         #expect(fm.isExecutableFile(atPath: app.appendingPathComponent("Contents/MacOS/Bismuth").path))
         let helper = app.appendingPathComponent("Contents/Helpers/bismuth-engine")

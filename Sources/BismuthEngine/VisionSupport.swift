@@ -155,12 +155,45 @@ final class VisionSupport: @unchecked Sendable {
 
     var usesMRope: Bool { mtmd_decode_use_mrope(context) }
 
+    /// A marked picture prompt in order: its texts and where the pictures go.
+    enum Part: Equatable {
+        case text(String)
+        case media
+    }
+
+    /// Splits `prompt` at each marker (on bytes, as mtmd does), then each text at the mark. No text part is empty: two
+    /// frames merge only when their parts are neighbours.
+    static func parts(of prompt: String, marker: String, mark: Unicode.Scalar) -> [Part] {
+        let bytes = Array(prompt.utf8)
+        let needle = Array(marker.utf8)
+        var out: [Part] = []
+        var done = 0, at = 0
+        func text(to end: Int) {
+            out += PieceEncoding.pieces(String(decoding: bytes[done..<end], as: UTF8.self), mark: mark).map { .text($0) }
+        }
+        while !needle.isEmpty, at + needle.count <= bytes.count {
+            if bytes[at..<(at + needle.count)].elementsEqual(needle) {
+                text(to: at)
+                out.append(.media)
+                at += needle.count
+                done = at
+            } else {
+                at += 1
+            }
+        }
+        text(to: bytes.count)
+        return out
+    }
+
     /// Splits `prompt` (with one marker per picture, and per frame of each merged moment) into text and image chunks and
     /// preprocesses the media, read whole from `inputs` in prompt order. A picture's bitmap id is the SHA-256 hex of its
     /// file bytes. A merged moment's two frames are marked as video frames that may merge; mtmd gives the one chunk they
     /// become the id of the first frame only, so the first frame's id is the hash of both files' bytes, and the same two
     /// frames match across turns while no other pair can share it. A moment sent as a picture is hashed like a picture.
-    func tokenize(prompt: String, inputs: [EngineReply.MediaInput]) throws -> MediaPrompt {
+    ///
+    /// With a `mark` (ControlTokenGuard) each piece of text is a part of its own, so what was marked stays text. mtmd
+    /// tokenizes a part itself, so a tokenizer whose pieces need a prefix gets a zero-width space at each mark instead.
+    func tokenize(prompt: String, inputs: [EngineReply.MediaInput], mark: Unicode.Scalar? = nil) throws -> MediaPrompt {
         var bitmaps: [OpaquePointer] = []
         defer { bitmaps.forEach { mtmd_bitmap_free($0) } }
         func bitmap(_ path: String, video: Bool) throws -> (bitmap: OpaquePointer, data: Data) {
@@ -213,12 +246,23 @@ final class VisionSupport: @unchecked Sendable {
         }
         guard let chunks = mtmd_input_chunks_init() else { throw LlamaEngineError(description: "could not create prompt chunks") }
         let special = LlamaGeneration.addSpecial(prompt: prompt, bosText: model.bosText)
-        var utf8 = Array(prompt.utf8)
-        let status: Int32 = utf8.withUnsafeMutableBytes { raw in
-            let base = raw.baseAddress?.assumingMemoryBound(to: CChar.self)
-            var input = mtmd_input_text(text: base, text_len: raw.count, add_special: special, parse_special: true)
-            var pointers: [OpaquePointer?] = bitmaps
-            return mtmd_tokenize(context, chunks, &input, &pointers, pointers.count)
+        let status: Int32
+        if let mark, model.pieceMode == .plain {
+            let parts = Self.parts(of: prompt, marker: marker, mark: mark)
+            // The parts call can't tell that markers and bitmaps differ in number.
+            if parts.filter({ $0 == .media }).count != bitmaps.count {
+                status = 1
+            } else {
+                status = tokenize(parts, bitmaps: bitmaps, into: chunks, addSpecial: special)
+            }
+        } else {
+            var utf8 = Array(LlamaGeneration.hiding(mark, in: prompt).utf8)
+            status = utf8.withUnsafeMutableBytes { raw in
+                let base = raw.baseAddress?.assumingMemoryBound(to: CChar.self)
+                var input = mtmd_input_text(text: base, text_len: raw.count, add_special: special, parse_special: true)
+                var pointers: [OpaquePointer?] = bitmaps
+                return mtmd_tokenize(context, chunks, &input, &pointers, pointers.count)
+            }
         }
         switch status {
         case 0:
@@ -235,6 +279,39 @@ final class VisionSupport: @unchecked Sendable {
             throw LlamaEngineError(description: names.isEmpty ? (hasVideo ? "Couldn't read a frame of a video." : "Couldn't read the images.")
                                                               : "Couldn't read image \(names).")
         }
+    }
+
+    /// `mtmd_tokenize_from_parts` over `parts`, whose media entries take `bitmaps` in order.
+    private func tokenize(_ parts: [Part], bitmaps: [OpaquePointer], into chunks: OpaquePointer, addSpecial: Bool) -> Int32 {
+        var buffers: [UnsafeMutableBufferPointer<CChar>] = []
+        var texts: [UnsafeMutablePointer<mtmd_input_text>] = []
+        var inputs: [UnsafeMutablePointer<mtmd_input_part>] = []
+        defer {
+            inputs.forEach { $0.deallocate() }
+            texts.forEach { $0.deallocate() }
+            buffers.forEach { $0.deallocate() }
+        }
+        var next = 0
+        for part in parts {
+            let input = UnsafeMutablePointer<mtmd_input_part>.allocate(capacity: 1)
+            inputs.append(input)
+            switch part {
+            case .media:
+                input.initialize(to: mtmd_input_part(text: nil, bitmap: bitmaps[next]))
+                next += 1
+            case .text(let string):
+                let buffer = UnsafeMutableBufferPointer<CChar>.allocate(capacity: string.utf8.count)
+                buffers.append(buffer)
+                _ = buffer.initialize(from: string.utf8.lazy.map { CChar(bitPattern: $0) })
+                let text = UnsafeMutablePointer<mtmd_input_text>.allocate(capacity: 1)
+                texts.append(text)
+                text.initialize(to: mtmd_input_text(text: buffer.baseAddress, text_len: buffer.count, add_special: false,
+                                                    parse_special: true))
+                input.initialize(to: mtmd_input_part(text: text, bitmap: nil))
+            }
+        }
+        var pointers: [UnsafePointer<mtmd_input_part>?] = inputs.map { UnsafePointer($0) }
+        return mtmd_tokenize_from_parts(context, chunks, &pointers, pointers.count, addSpecial)
     }
 
     /// Encodes and decodes one chunk into sequence 0 at `position`; returns the position after it and the status.

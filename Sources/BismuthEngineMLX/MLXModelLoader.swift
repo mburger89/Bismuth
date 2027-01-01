@@ -21,6 +21,9 @@ struct MLXLoadedModel: @unchecked Sendable {     // ModelContainer serializes it
     var imageMinTokens: Int? = nil
     var imageMaxTokens: Int? = nil               // Qwen: the library stops a picture at this many tokens
     var imageLimits = UserInput.Processing()
+    /// The control-token texts that stay plain text in messages, tools and card, and how a prompt is cut around them.
+    var controlTokens = ControlTokenGuard(control: [], userDefined: [], template: nil)
+    var pieceMode = PieceEncoding.Mode.plain
     var canSeeImages: Bool { vision != nil && prepared != nil }
 
     /// The messages with their markers and the media in marker order. Any look-alike text the user typed is made harmless.
@@ -47,6 +50,15 @@ enum MLXModelLoader {
     static func contextLength(requested: Int, trained: Int) -> Int {
         if requested > 0 { return trained > 0 ? min(requested, trained) : requested }
         return ModelSettings.defaultContext(trained: trained)
+    }
+
+    /// From the folder's added tokens, the list swift-transformers splits text by. Not readable: no tokens, and a line says so.
+    static func controlTokens(in folder: URL, template: String?) -> ControlTokenGuard {
+        let added = MLXAddedTokens.read(folder.appendingPathComponent("tokenizer.json"))
+        if added == nil {
+            EngineReply.diagnostic("the tokenizer's added tokens couldn't be read", prefix: "bismuth-engine-mlx")
+        }
+        return ControlTokenGuard(control: added?.control ?? [], userDefined: added?.userDefined ?? [], template: template)
     }
 
     /// Throws "Not an MLX model folder" when MLXFolder.read fails, and "This MLX model type (<t>) isn't supported." when no factory has the type.
@@ -83,6 +95,11 @@ enum MLXModelLoader {
         var loaded = MLXLoadedModel(container: container, folder: folder, renderer: renderer, path: path,
                                     contextLength: contextLength(requested: requestedContext, trained: folder.info.contextLength),
                                     toolFormat: probe.toolFormat)
+        loaded.controlTokens = controlTokens(in: url, template: folder.chatTemplate)
+        let tokens = loaded.controlTokens.tokens
+        loaded.pieceMode = await container.perform { context in
+            PieceEncoding.detect(tokens: tokens) { context.tokenizer.encode(text: $0, addSpecialTokens: false) }
+        }
         if let family = folder.vision, let prepared {
             loaded.vision = family
             loaded.prepared = prepared

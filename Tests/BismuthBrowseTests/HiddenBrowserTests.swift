@@ -62,6 +62,53 @@ extension WebKitSuites {
             }
         }
 
+        @Test func redirectToANameThatResolvesLocallyIsRefused() async throws {
+            try await withBrowser { browser, server in
+                browser.resolver = { $0 == "box.test" }
+                let outcome = await browser.load(server.url("/redirect?to=http://box.test:\(server.port)/page2.html"))
+                #expect(outcome == .refused("Local network addresses are not opened without asking."))
+            }
+        }
+
+        @Test func openingANameThatResolvesLocallyIsRefusedAfterASlowLookup() async throws {
+            try await withBrowser { browser, server in
+                // Longer than the quiet window: the load must not count as ready while the lookup runs.
+                browser.resolver = { _ in
+                    Thread.sleep(forTimeInterval: 0.6)
+                    return true
+                }
+                let url = try #require(URL(string: "http://box.test:\(server.port)/page2.html"))
+                #expect(await browser.load(url) == .refused("Local network addresses are not opened without asking."))
+                #expect(browser.currentURL == server.url("/hello.html"))
+            }
+        }
+
+        @Test func approvalCoversOneHostAndPortUntilTheNextLoad() async throws {
+            try await withBrowser { browser, server in
+                browser.allowLocalNetworkForTests = false
+                let other = try await LocalPageServer()
+                defer { other.stop() }
+                let refused = LoadOutcome.refused("Local network addresses are not opened without asking.")
+                let same = server.url("/redirect?to=\(server.url("/page2.html").absoluteString)")
+                #expect(await browser.load(same, approvedLocal: true) == .loaded)
+                let away = server.url("/redirect?to=\(other.url("/page2.html").absoluteString)")
+                #expect(await browser.load(away, approvedLocal: true) == refused)
+                #expect(await browser.load(server.url("/hello.html")) == refused)
+            }
+        }
+
+        @Test func backReturnsToAnApprovedLocalPage() async throws {
+            try await withBrowser { browser, server in
+                browser.allowLocalNetworkForTests = false
+                let other = try await LocalPageServer()
+                defer { other.stop() }
+                #expect(await browser.load(server.url("/article.html"), approvedLocal: true) == .loaded)
+                #expect(await browser.load(other.url("/page2.html"), approvedLocal: true) == .loaded)
+                #expect(await browser.goBack() == .loaded)
+                #expect(browser.currentURL == server.url("/article.html"))
+            }
+        }
+
         @Test(.needsAwakeScreen) func neverQuietTimesOut() async throws {
             try await withBrowser(readiness: .init(quietWindow: .milliseconds(300), timeout: .seconds(2))) { browser, server in
                 let clock = ContinuousClock()
@@ -153,6 +200,7 @@ extension WebKitSuites {
             let server = try await LocalPageServer()
             let id = UUID()
             let browser = HiddenBrowser(dataStoreID: id, readiness: fast)
+            browser.allowLocalNetworkForTests = true
             _ = await browser.load(server.url("/hello.html"))
             weak var view = browser.webView
             #expect(view != nil)
@@ -168,6 +216,7 @@ extension WebKitSuites {
             let server = try await LocalPageServer()
             let id = UUID()
             let browser = HiddenBrowser(dataStoreID: id, readiness: fast, idleTimeout: .milliseconds(400))
+            browser.allowLocalNetworkForTests = true
             let before = HiddenBrowser.liveInstances
             #expect(await browser.load(server.url("/hello.html")) == .loaded)
             #expect(HiddenBrowser.liveInstances == before + 1)
@@ -185,6 +234,7 @@ extension WebKitSuites {
             let server = try await LocalPageServer()
             let id = UUID()
             let browser = HiddenBrowser(dataStoreID: id, readiness: fast)
+            browser.allowLocalNetworkForTests = true
             let before = HiddenBrowser.liveInstances
             #expect(before == 0)
             _ = await browser.load(server.url("/hello.html"))
@@ -225,6 +275,7 @@ extension WebKitSuites {
             let server = try await LocalPageServer()
             let id = UUID()
             let browser = HiddenBrowser(dataStoreID: id, readiness: fast)
+            browser.allowLocalNetworkForTests = true
             _ = await browser.load(server.url("/hello.html"))
             #expect(HiddenBrowser.liveInstances == 1)
             browser.release()

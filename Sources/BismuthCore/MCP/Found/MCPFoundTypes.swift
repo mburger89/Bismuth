@@ -96,6 +96,18 @@ public struct MCPFoundEntry: Codable, Sendable, Equatable, Identifiable {
     public var safeTools: Set<String> = []
     /// The own server made from this one with "Make a copy". The found server stays hidden while that server exists.
     public var copiedTo: UUID?
+    /// Digest of the setup that was switched on; nil for entries from earlier versions until the next reading.
+    public var approvedDigest: String?
+    /// Switched off because the setup changed; cleared by switching it on.
+    public var setupChanged = false
+
+    public mutating func setEnabled(_ on: Bool, shown: MCPTransport?) {
+        enabled = on
+        guard on else { return }
+        setupChanged = false
+        // Without a reading yet there is nothing shown: what was approved before still counts.
+        if let shown { approvedDigest = MCPFoundMerge.digest(id: id, shown) }
+    }
 
     public init(id: UUID = UUID(), key: MCPFoundKey, name: String) {
         self.id = id
@@ -118,6 +130,8 @@ public struct MCPFoundEntry: Codable, Sendable, Equatable, Identifiable {
         disabledTools = try c.decodeIfPresent(Set<String>.self, forKey: .disabledTools) ?? []
         safeTools = try c.decodeIfPresent(Set<String>.self, forKey: .safeTools) ?? []
         copiedTo = try c.decodeIfPresent(UUID.self, forKey: .copiedTo)
+        approvedDigest = try c.decodeIfPresent(String.self, forKey: .approvedDigest)
+        setupChanged = try c.decodeIfPresent(Bool.self, forKey: .setupChanged) ?? false
     }
 }
 

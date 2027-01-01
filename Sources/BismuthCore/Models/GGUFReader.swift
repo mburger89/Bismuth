@@ -5,6 +5,8 @@ public enum GGUFError: Error, Equatable {
     case unsupportedVersion(UInt32)
     case truncated
     case missingKey(String)
+    /// The key holds a count no real model has.
+    case outOfRange(String)
 }
 
 /// Reads GGUF metadata (header and key/value section only) in pure Swift. Tensor data is never read; tensor infos are
@@ -258,13 +260,22 @@ public enum GGUFReader {
             guard let value = scalar(suffix) else { throw GGUFError.missingKey("\(architecture).\(suffix)") }
             return value
         }
-        let headCount = try required("attention.head_count")
+        // Far beyond any real model; what these guard against is arithmetic on a damaged header. 0 heads or lengths are
+        // fine: some layers have no attention.
+        func checked(_ value: Int, _ suffix: String, _ range: ClosedRange<Int> = 0...(1 << 24)) throws -> Int {
+            guard range.contains(value) else { throw GGUFError.outOfRange("\(architecture).\(suffix)") }
+            return value
+        }
+        let headCount = try checked(try required("attention.head_count"), "attention.head_count")
         let headCountKV: [Int]
         switch values["\(architecture).attention.head_count_kv"] {
         case .int(let value): headCountKV = [value]
         case .ints(let list): headCountKV = list
         default: headCountKV = [headCount]
         }
+        for count in headCountKV { _ = try checked(count, "attention.head_count_kv") }
+        let keyLength = try scalar("attention.key_length").map { try checked($0, "attention.key_length") }
+        let valueLength = try scalar("attention.value_length").map { try checked($0, "attention.value_length") }
         func decimal(_ key: String) -> Double? {
             if case .float(let value) = values[key] { return FileSampling.shortest(Float(value)) }
             return nil
@@ -280,13 +291,13 @@ public enum GGUFReader {
             architecture: architecture,
             name: values["general.name"]?.stringValue,
             fileType: fileType,
-            blockCount: try required("block_count"),
-            contextLength: try required("context_length"),
-            embeddingLength: try required("embedding_length"),
+            blockCount: try checked(try required("block_count"), "block_count", 1...100_000),
+            contextLength: try checked(try required("context_length"), "context_length", 0...(1 << 31)),
+            embeddingLength: try checked(try required("embedding_length"), "embedding_length"),
             headCount: headCount,
             headCountKV: headCountKV,
-            keyLength: scalar("attention.key_length"),
-            valueLength: scalar("attention.value_length"),
+            keyLength: keyLength,
+            valueLength: valueLength,
             expertCount: scalar("expert_count"),
             expertUsedCount: scalar("expert_used_count"),
             chatTemplate: values["tokenizer.chat_template"]?.stringValue,

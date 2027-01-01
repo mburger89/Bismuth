@@ -5,6 +5,7 @@
 # finds it from Contents/Helpers through MLX's colocated ../Resources/mlx-swift_Cmlx.bundle lookup.
 # Bismuth_BismuthBrowse.bundle (the browser's page scripts) rides along with the other bundles.
 # Sparkle.framework (the updater, linked by the UI executable only) is embedded in Contents/Frameworks too.
+# So are the Swift libraries that systems older than the building toolchain lack (see embed_swift_libraries).
 # Everything is signed inside-out (frameworks, helpers, app) without --deep.
 #
 # Usage: scripts/bundle-macos.sh [--version X.Y.Z] [--build N]
@@ -108,6 +109,45 @@ if ! grep -q '@executable_path/../Frameworks' <<<"$HELPER_LOAD_COMMANDS"; then
     install_name_tool -add_rpath @executable_path/../Frameworks "$APP/Contents/Helpers/$HELPER"
 fi
 
+# A Swift toolchain newer than the oldest supported macOS adds libraries that older systems do not have
+# (libswiftCompatibilitySpan.dylib before macOS 26). The linker records them as @rpath/libswift…, so each one is copied
+# from the toolchain that built the app into Contents/Frameworks, and every file that links it gets an rpath there. That
+# rpath comes after /usr/lib/swift, so a system with its own copy loads that one. (swift-stdlib-tool is not used: it
+# copies from xcrun's toolchain, which need not be the one `swift build` ran, and it adds no rpaths.)
+# The library is copied as the toolchain ships it (universal, like the other embedded frameworks).
+# BEGIN embed_swift_libraries
+embed_swift_libraries() {
+    local app=$1 resources files file libs lib name source rpath up commands
+    resources=$(swift -print-target-info | plutil -extract paths.runtimeResourcePath raw -)
+    files=$(find "$app/Contents" -type f)
+    while IFS= read -r file; do
+        case "$(file -b "$file")" in *Mach-O*) ;; *) continue ;; esac
+        libs=$(otool -L "$file" | awk '$1 ~ /^@rpath\/libswift[^\/]*\.dylib$/ { print $1 }' | sort -u)
+        [ -n "$libs" ] || continue
+        while IFS= read -r lib; do
+            name=${lib#@rpath/}
+            [ ! -f "$app/Contents/Frameworks/$name" ] || continue
+            source=$(find "$(dirname "$resources")"/swift-*/macosx -maxdepth 1 -name "$name" | head -n 1)
+            [ -n "$source" ] || { echo "bundle-macos: $name, needed by $(basename "$file"), is not in the toolchain at $resources" >&2; return 1; }
+            mkdir -p "$app/Contents/Frameworks"
+            cp "$source" "$app/Contents/Frameworks/$name"
+        done <<LIBS
+$libs
+LIBS
+        case "${file#"$app/Contents/"}" in
+            MacOS/*|Helpers/*) rpath=@executable_path/../Frameworks ;;
+            # Anything deeper (a framework): up from its own folder to Contents.
+            *) up=$(dirname "${file#"$app/Contents/"}" | sed 's/[^\/][^\/]*/../g'); rpath=@loader_path/$up/Frameworks ;;
+        esac
+        commands=$(otool -l "$file")
+        grep -qF " $rpath " <<<"$commands" || install_name_tool -add_rpath "$rpath" "$file"
+    done <<FILES
+$files
+FILES
+}
+# END embed_swift_libraries
+embed_swift_libraries "$APP"
+
 # Every SwiftPM resource bundle the build produced (MetalUI's shaders and so on), not the test bundles.
 for b in "$BIN"/*.bundle; do
     [ -d "$b" ] || continue
@@ -192,7 +232,12 @@ done <<EOF
 $exe_list
 EOF
 sign "$SPARKLE" || { echo "error: codesign failed for Sparkle.framework" >&2; exit 1; }
-# Then llama.framework, the helpers (the engine links llama), and the app that seals everything.
+# Then the Swift libraries embed_swift_libraries copied (same identity, so library validation accepts them),
+# llama.framework, the helpers (the engine links llama), and the app that seals everything.
+for lib in "$APP"/Contents/Frameworks/*.dylib; do
+    [ -f "$lib" ] || continue
+    sign "$lib" || { echo "error: codesign failed for $lib" >&2; exit 1; }
+done
 sign "$APP/Contents/Frameworks/llama.framework" || { echo "error: codesign failed for llama.framework" >&2; exit 1; }
 sign "$APP/Contents/Helpers/swift-transformers_Hub.bundle" || { echo "error: codesign failed for swift-transformers_Hub.bundle" >&2; exit 1; }
 sign "$APP/Contents/Helpers/$CLI" || { echo "error: codesign failed for $CLI" >&2; exit 1; }

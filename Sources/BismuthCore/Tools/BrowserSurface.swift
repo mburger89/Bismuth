@@ -15,8 +15,8 @@ public enum LoadOutcome: Equatable, Sendable {
 /// The browser the web tools drive. It has no WebKit in it, so a live pane or a test can stand in for the hidden one.
 @MainActor
 public protocol BrowserSurface: AnyObject {
-    /// Opens `url` and waits until the page is ready.
-    func load(_ url: URL) async -> LoadOutcome
+    /// Opens `url` and waits until the page is ready. `approvedLocal`: the person let this call open a local address.
+    func load(_ url: URL, approvedLocal: Bool) async -> LoadOutcome
     /// Goes back one page and waits until it is ready.
     func goBack() async -> LoadOutcome
     /// Runs a script in the current page and returns its result.
@@ -27,4 +27,8 @@ public protocol BrowserSurface: AnyObject {
     var title: String? { get }
     /// Stops any load in progress.
     func stop()
+}
+
+public extension BrowserSurface {
+    func load(_ url: URL) async -> LoadOutcome { await load(url, approvedLocal: false) }
 }

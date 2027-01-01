@@ -101,6 +101,12 @@ import Testing
         #expect(Launcher.bundle(containing: app) == nil)
     }
 
+    @Test(.timeLimit(.minutes(1))) func aPathThatGetsNoShorterEndsTheBundleSearch() throws {
+        for text in ["bismuth:", "http://host"] {
+            #expect(Launcher.bundle(containing: try #require(URL(string: text))) == nil, "\(text)")
+        }
+    }
+
     @Test func quitConnectWithNothingRunningReturnsAtOnce() async throws {
         let directory = try scratch()
         defer { try? FileManager.default.removeItem(at: directory) }

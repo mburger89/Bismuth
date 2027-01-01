@@ -46,7 +46,7 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
 
     @Test func theSamePageOpenedAgainAndAgainIsNamed() async throws {
         let open = ScriptedTool(name: "web_open", group: .web)
-        let r = try await rig(replies: same(4, try callText("web_open", ["url": "https://example.com/"])) + [["Done."]], tools: [open])
+        let r = try await rig(replies: same(4, try callText("web_open", ["url": "https://93.184.216.34/"])) + [["Done."]], tools: [open])
         r.session.send("go")
         #expect(await r.waitPaused())
         #expect(r.notices.last == Self.page)
@@ -69,7 +69,7 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
     func onlyAnOpenedPageIsCalledOpened(name: String, fails: Bool, opened: Bool) async throws {
         let tool = ScriptedTool(name: name, group: .web)
         tool.fails = fails
-        let r = try await rig(replies: same(4, try callText(name, ["url": "https://example.com/"])) + [["Done."]], tools: [tool])
+        let r = try await rig(replies: same(4, try callText(name, ["url": "https://93.184.216.34/"])) + [["Done."]], tools: [tool])
         r.session.send("go")
         #expect(await r.waitPaused())
         #expect(r.notices.last == (opened ? Self.page : Self.repeating))
@@ -80,7 +80,7 @@ private func callText(_ name: String = "stub_tool", _ arguments: [String: Any] =
     /// Two pages in turns are not the same page.
     @Test func twoPagesInTurnsAreOnlyRepeating() async throws {
         let open = ScriptedTool(name: "web_open", group: .web)
-        let pair = try [[callText("web_open", ["url": "https://example.com/a"])], [callText("web_open", ["url": "https://example.com/b"])]]
+        let pair = try [[callText("web_open", ["url": "https://93.184.216.34/a"])], [callText("web_open", ["url": "https://93.184.216.34/b"])]]
         let r = try await rig(replies: pair + pair + pair + pair + [["Done."]], tools: [open])
         r.session.send("go")
         #expect(await r.waitPaused())

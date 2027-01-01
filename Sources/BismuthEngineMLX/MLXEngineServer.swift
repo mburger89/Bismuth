@@ -75,19 +75,15 @@ actor MLXEngineState: EngineBackend {
             running = nil
             cancels.finish(p.requestID)
         }
-        // Markers go in only when there are pictures or clips; a text-only request keeps its text exactly.
-        let media = loaded.mediaPlan(p.messages)
-        let rendered = loaded.renderer.render(media.messages, tools: p.tools, thinking: p.thinking,
-                                          preserveThinking: p.preserveThinking == true, card: p.taskCard)
+        let request = MLXPrompt(p, controlTokens: loaded.controlTokens, renderer: loaded.renderer, media: loaded.mediaPlan)
         let (sink, forwarder) = TokenForwarder.start(requestID: p.requestID, connection: connection)
         let cancels = cancels
         let id = p.requestID
         let sampling = p.sampling
-        let prompt = rendered.prompt
         let inkling = loaded.toolFormat == .inklingJSON
         let work = Task.detached {
             try await MLXGeneration.generate(
-                loaded, prompt: prompt, inputs: media.inputs, sampling: sampling, inkling: inkling,
+                loaded, prompt: request.prompt, mark: request.mark, inputs: request.inputs, sampling: sampling, inkling: inkling,
                 isCancelled: { cancels.isCancelled(id) }, emit: { sink.yield($0) })
         }
         tasks.set(id, work)
@@ -127,6 +123,25 @@ actor MLXEngineState: EngineBackend {
             EngineReply.diagnostic("load failed: \(error)", prefix: Self.prefix)
             return .failure(JSONRPCError(code: -32000, message: "\(error)"))
         }
+    }
+}
+
+/// A request as the model gets it. The text of its control tokens is marked first and the picture markers go in after,
+/// so the markers Bismuth writes stay whole. Markers go in only when there are pictures or clips.
+struct MLXPrompt {
+    let prompt: String
+    /// Where the prompt is cut before it is tokenised; nil when no text holds a control token's.
+    let mark: Unicode.Scalar?
+    let inputs: [EngineReply.MediaInput]
+
+    init(_ p: GenerateParams, controlTokens: ControlTokenGuard, renderer: PromptRenderer,
+         media: ([WireMessage]) -> MLXPictures.Plan) {
+        let guarded = controlTokens.protect(messages: p.messages, tools: p.tools, card: p.taskCard)
+        let plan = media(guarded.messages)
+        prompt = renderer.render(plan.messages, tools: guarded.tools, thinking: p.thinking,
+                                 preserveThinking: p.preserveThinking == true, card: guarded.card).prompt
+        mark = guarded.mark
+        inputs = plan.inputs
     }
 }
 

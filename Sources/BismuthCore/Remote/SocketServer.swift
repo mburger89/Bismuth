@@ -27,8 +27,12 @@ public final class Connection: @unchecked Sendable {
     /// No further `send` is accepted (overflow, final line queued, or closing).
     private var refusing = false
     private var failure: Error?
+    /// Bytes still taken in before the peer has greeted; nil once it has, or when nothing limits it.
+    private var allowance: Int?
+    private var ended = false
 
     // Touched on `queue` only.
+    private var greetingTimeout: TimeInterval?
     private var framer = LineFramer()
     private var readSource: DispatchSourceRead?
     private var writeSource: DispatchSourceWrite?
@@ -48,6 +52,31 @@ public final class Connection: @unchecked Sendable {
         self.maxBuffered = maxBuffered
         self.group = group
     }
+
+    /// Until `greeted()` at most `bytes` are taken in, and the connection closes after `timeout` seconds. Set before
+    /// `start`, on the queue.
+    func awaitGreeting(bytes: Int, timeout: TimeInterval) {
+        lock.withLock { allowance = bytes }
+        greetingTimeout = timeout
+    }
+
+    /// The peer said who it is: the limits of `awaitGreeting` end.
+    public func greeted() { lock.withLock { allowance = nil } }
+
+    var awaitsGreeting: Bool { lock.withLock { allowance != nil } }
+
+    public var isClosed: Bool { lock.withLock { ended } }
+
+    private func admit(_ count: Int) -> Bool {
+        lock.withLock {
+            guard let left = allowance else { return true }
+            allowance = left - count
+            return left >= count
+        }
+    }
+
+    /// Closes at once, on the queue.
+    func drop() { finish() }
 
     /// Bytes accepted and not yet written, for tests.
     var queuedBytes: Int { lock.withLock { buffered } }
@@ -127,6 +156,12 @@ public final class Connection: @unchecked Sendable {
         }
         readSource = source
         source.resume()
+        if let greetingTimeout {
+            queue.asyncAfter(deadline: .now() + greetingTimeout) { [weak self] in
+                guard let self, self.awaitsGreeting else { return }
+                self.finish()
+            }
+        }
     }
 
     private func replaceBacklog(with line: Data?) {
@@ -168,6 +203,7 @@ public final class Connection: @unchecked Sendable {
         while !finished {
             let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
             if count > 0 {
+                guard admit(count) else { finish(error: LineFramer.Overflow()); return }
                 let lines: [Data]
                 do { lines = try framer.append(Data(buffer[0..<count])) } catch { finish(error: error); return }
                 if !lines.isEmpty { deliver(lines) }
@@ -230,7 +266,7 @@ public final class Connection: @unchecked Sendable {
     private func finish(error: Error? = nil) {
         guard !finished else { return }
         finished = true
-        lock.withLock { refusing = true; failure = error; outbox.removeAll(); buffered = 0 }
+        lock.withLock { refusing = true; ended = true; failure = error; outbox.removeAll(); buffered = 0 }
         writeSource?.cancel()
         writeSource = nil
         if let readSource {

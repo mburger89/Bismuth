@@ -27,7 +27,7 @@ import Testing
             try fm.createDirectory(at: repo.appendingPathComponent("Packaging/macOS"), withIntermediateDirectories: true)
             try fm.copyItem(at: ReleaseScriptTests.root.appendingPathComponent("Packaging/macOS/dmg"), to: repo.appendingPathComponent("Packaging/macOS/dmg"))
             // Fake bundler: records its argv and makes build/Bismuth.app.
-            try write("#!/bin/sh\necho \"bundle $* identity=${BISMUTH_SIGN_IDENTITY:-none}\" >> '\(log.path)'\nmkdir -p build/Bismuth.app/Contents/Resources\ntouch build/Bismuth.app/Contents/Resources/Bismuth.icns\n\(helper ? "mkdir -p build/Bismuth.app/Contents/Helpers build/Bismuth.app/Contents/Frameworks/llama.framework build/Bismuth.app/Contents/Helpers/swift-transformers_Hub.bundle\nfor h in bismuth-engine bismuth-engine-mlx bismuth-cli; do printf '#!/bin/sh\\n' > build/Bismuth.app/Contents/Helpers/$h; chmod +x build/Bismuth.app/Contents/Helpers/$h; done\n" : "")",
+            try write("#!/bin/sh\necho \"bundle $* identity=${BISMUTH_SIGN_IDENTITY:-none}\" >> '\(log.path)'\nmkdir -p build/Bismuth.app/Contents/Resources\ntouch build/Bismuth.app/Contents/Resources/Bismuth.icns\n\(helper ? "mkdir -p build/Bismuth.app/Contents/Helpers build/Bismuth.app/Contents/Frameworks/llama.framework build/Bismuth.app/Contents/Helpers/swift-transformers_Hub.bundle\ntouch build/Bismuth.app/Contents/Frameworks/libswiftCompatibilitySpan.dylib\nfor h in bismuth-engine bismuth-engine-mlx bismuth-cli; do printf '#!/bin/sh\\n' > build/Bismuth.app/Contents/Helpers/$h; chmod +x build/Bismuth.app/Contents/Helpers/$h; done\n" : "")",
                       to: repo.appendingPathComponent("scripts/bundle-macos.sh"), executable: true)
             if withNotes { try write(notes, to: repo.appendingPathComponent("docs/releases/0.1.0.md")) }
             if let existingFeed { try write(existingFeed, to: repo.appendingPathComponent("site/appcast.xml")) }
@@ -211,7 +211,8 @@ import Testing
         let r = try fx.run(args: ["0.1.0", "--dry-run"], env: ["BISMUTH_SIGN_IDENTITY": "Test Identity"])
         #expect(r.status == 0, "\(r.output)")
         let parts = ["Contents/Helpers/bismuth-engine", "Contents/Helpers/bismuth-engine-mlx", "Contents/Helpers/bismuth-cli",
-                     "Contents/Helpers/swift-transformers_Hub.bundle", "Contents/Frameworks/llama.framework"]
+                     "Contents/Helpers/swift-transformers_Hub.bundle", "Contents/Frameworks/llama.framework",
+                     "Contents/Frameworks/libswiftCompatibilitySpan.dylib"]
         for part in parts {
             let direct = "build/Bismuth.app/" + part
             #expect(r.calls.contains { $0.hasPrefix("codesign --verify --strict") && $0.hasSuffix(direct) }, "\(part): \(r.calls)")

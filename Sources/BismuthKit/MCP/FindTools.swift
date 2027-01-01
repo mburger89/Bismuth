@@ -115,4 +115,10 @@ extension ChatSession {
         guard let catalogue = currentOffer?.catalogue else { return base }
         return base.isEmpty ? catalogue : base + "\n\n" + catalogue
     }
+
+    /// The UTF-8 offset where the catalogue begins in `prompt`, from ``effectiveSystemPrompt(_:)``; nil without one. Its
+    /// lines come from the servers, so the engine reads it as plain text. It stays last in the prompt.
+    func catalogueStart(in prompt: String) -> Int? {
+        currentOffer?.catalogue.map { prompt.utf8.count - $0.utf8.count }
+    }
 }

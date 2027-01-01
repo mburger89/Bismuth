@@ -114,6 +114,39 @@ import Testing
         #expect(try GGUFReader.read(url: url).fileSize == size)
     }
 
+    /// The qwen header with one key's value replaced.
+    private func kvReplacing(_ suffix: String, _ value: GGUFFixture.Value) -> [(String, GGUFFixture.Value)] {
+        let key = "qwen3moe.\(suffix)"
+        return GGUFFixture.qwenKV().filter { $0.0 != key } + [(key, value)]
+    }
+
+    @Test(arguments: ["block_count", "context_length", "embedding_length", "attention.head_count",
+                      "attention.head_count_kv", "attention.key_length", "attention.value_length"])
+    func outOfRangeCountsAreAnError(suffix: String) throws {
+        let url = tempFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let huge = GGUFFixture.Value.raw(10, GGUFFixture.le(UInt64.max))
+        let negative = GGUFFixture.Value.i32(-1)
+        for value in [huge, negative] {
+            try GGUFFixture.write(to: url, kv: kvReplacing(suffix, value))
+            #expect(throws: GGUFError.outOfRange("qwen3moe.\(suffix)")) { try GGUFReader.read(url: url) }
+        }
+    }
+
+    @Test func theEdgesOfTheRangesAreRead() throws {
+        let url = tempFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        // No attention at all (recurrent models).
+        try GGUFFixture.write(to: url, kv: kvReplacing("attention.head_count", .u32(0)))
+        #expect(try GGUFReader.read(url: url).headCount == 0)
+        try GGUFFixture.write(to: url, kv: kvReplacing("context_length", .u32(0)))
+        #expect(try GGUFReader.read(url: url).contextLength == 0)
+        try GGUFFixture.write(to: url, kv: kvReplacing("block_count", .u32(100_000)))
+        #expect(try GGUFReader.read(url: url).blockCount == 100_000)
+        try GGUFFixture.write(to: url, kv: kvReplacing("block_count", .u32(0)))
+        #expect(throws: GGUFError.outOfRange("qwen3moe.block_count")) { try GGUFReader.read(url: url) }
+    }
+
     private func kvWith(_ extra: (String, GGUFFixture.Value)) -> [(String, GGUFFixture.Value)] {
         var kv = GGUFFixture.qwenKV()
         kv.insert(extra, at: 1)

@@ -34,6 +34,8 @@ public final class ControlServer {
         /// The protocol version this connection speaks: the terminal's must match exactly, a phone's is negotiated.
         var version = RemoteProtocol.version
         var greeted = false
+        /// Told no and being closed: what else it sent is dropped, not read.
+        var refused = false
         /// Sent `attach` and not `detach`: it gets the app-wide events, and `chatSwitched` when the open chat changes.
         var attached = false
         var feed: ChatFeed?
@@ -205,6 +207,8 @@ public final class ControlServer {
 
     private func handle(_ line: Data, from client: Client) async {
         guard started else { return }
+        // The same for a network connection that closed before it greeted.
+        if client.refused || client.viaNetwork && !client.greeted && client.connection.isClosed { return }
         guard let message = try? RemoteProtocol.makeDecoder().decode(ClientMessage.self, from: line) else {
             finish(client, id: 0, .refused("Couldn't read that request."))
             return
@@ -236,6 +240,7 @@ public final class ControlServer {
                 return
             }
             client.greeted = true
+            client.connection.greeted()
             reply(client, id, .hello(version: RemoteProtocol.version, appVersion: Self.appVersion, commands: Self.commandInfos))
             return
         default:
@@ -417,6 +422,7 @@ public final class ControlServer {
     private func becomePhone(_ client: Client, deviceID: UUID) {
         client.kind = .phone(deviceID: deviceID)
         client.greeted = true
+        client.connection.greeted()
         // A phone gets the chat list's changes from the start, attached to a chat or not.
         beginObservation()
     }
@@ -783,6 +789,7 @@ public final class ControlServer {
 
     /// Answers and closes the connection.
     private func finish(_ client: Client, id: Int, _ body: RemoteReply) {
+        client.refused = true
         guard let line = try? ServerMessage.reply(id: id, body).encodedLine() else { client.connection.close(); return }
         client.connection.sendFinal(Data(line.dropLast()))
     }

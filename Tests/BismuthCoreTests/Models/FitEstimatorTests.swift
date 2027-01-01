@@ -73,6 +73,29 @@ private func info(layers: Int = 32, kv: [Int] = [8], fileSize: Int64 = 4 * gib,
         #expect(FitEstimator.verdict(e, budget: budget) == .tooBig)
     }
 
+    @Test(arguments: [Int.max, Int.min, -1])
+    func absurdCachedFieldsDoNotTrap(value: Int) {
+        let i = GGUFInfo(architecture: "llama", blockCount: value, contextLength: value, embeddingLength: value,
+                         headCount: value, headCountKV: [value], keyLength: value, valueLength: value,
+                         fileSize: Int64(value), lazyBytes: Int64(value))
+        var perLayer = i
+        perLayer.headCountKV = [value, value, value]
+        for info in [i, perLayer] {
+            let e = FitEstimator.estimate(info, contextLength: value, kvCache: .f16)
+            _ = FitEstimator.verdict(e, budget: budget)
+            let mlx = FitEstimator.estimateMLX(info, contextLength: value)
+            _ = FitEstimator.verdict(mlx, budget: budget)
+            _ = FitEstimator.mtpParams(info, source: .builtIn, beside: e, contextLength: value, kvCache: .f16, budget: budget)
+            _ = FitEstimator.dflashBytes(info, fileBytes: 1, contextLength: value)
+        }
+    }
+
+    @Test func aHugeBlockCountCountsEveryLayerWithoutAnArray() {
+        let e = FitEstimator.estimate(info(layers: Int.max), contextLength: 8192, kvCache: .f16)
+        #expect(e.kvBytes == UInt64.max / 4)
+        #expect(FitEstimator.verdict(e, budget: budget) == .tooBig)
+    }
+
     @Test func absurdContextLengthDoesNotTrap() {
         let e = FitEstimator.estimate(info(), contextLength: Int.max, kvCache: .f16)
         #expect(e.kvBytes == UInt64.max / 4)

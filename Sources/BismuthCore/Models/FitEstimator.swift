@@ -35,7 +35,13 @@ public struct MemoryEstimate: Sendable, Equatable {
         self.slackBytes = slackBytes
     }
 
-    public var totalBytes: UInt64 { weightsBytes + kvBytes + computeBytes + slackBytes }
+    /// Stops at the largest number: a damaged header must not trap the sum.
+    public var totalBytes: UInt64 {
+        [kvBytes, computeBytes, slackBytes].reduce(weightsBytes) { total, part in
+            let (sum, overflow) = total.addingReportingOverflow(part)
+            return overflow ? .max : sum
+        }
+    }
 
     /// Counts the vision projector, when the model has one (0 adds nothing).
     public mutating func addProjector(fileBytes: UInt64) {
@@ -90,22 +96,30 @@ public enum FitEstimator {
 
     private static func cacheBytes(_ info: GGUFInfo, kvHeads: Int, contextLength: Int, kvCache: KVCacheType) -> UInt64 {
         let headDim = info.headCount > 0 ? info.embeddingLength / info.headCount : 0
-        let perHeadElements = (info.keyLength ?? headDim) + (info.valueLength ?? headDim)
-        let elements = Double(max(contextLength, 0)) * Double(max(kvHeads, 0)) * Double(perHeadElements)
+        let perHeadElements = Double(max(info.keyLength ?? headDim, 0)) + Double(max(info.valueLength ?? headDim, 0))
+        let elements = Double(max(contextLength, 0)) * Double(max(kvHeads, 0)) * perHeadElements
         let kv = (elements * kvCache.bytesPerElement).rounded(.up)
         // Clamp so an absurd context length cannot trap the Double to UInt64 conversion, nor overflow the total.
         return kv.isFinite && kv < Double(maxComponent) ? UInt64(kv) : maxComponent
     }
 
     public static func estimate(_ info: GGUFInfo, contextLength: Int, kvCache: KVCacheType) -> MemoryEstimate {
-        // A scalar head_count_kv is stored as `[n]` and applies to every layer.
-        let kvHeadsPerLayer: [Int] = info.headCountKV.count == 1 && info.blockCount > 1
-            ? Array(repeating: info.headCountKV[0], count: info.blockCount)
-            : info.headCountKV
-        let totalKVHeads = kvHeadsPerLayer.filter { $0 > 0 }.reduce(0, +)
+        // A scalar head_count_kv is stored as `[n]` and applies to every layer. Multiplied and added with care: cached
+        // entries never passed the reader's range checks.
+        let totalKVHeads: Int
+        if info.headCountKV.count == 1 && info.blockCount > 1 {
+            let (product, overflow) = max(info.headCountKV[0], 0).multipliedReportingOverflow(by: info.blockCount)
+            totalKVHeads = overflow ? .max : product
+        } else {
+            totalKVHeads = info.headCountKV.reduce(0) { total, heads in
+                let (sum, overflow) = total.addingReportingOverflow(max(heads, 0))
+                return overflow ? .max : sum
+            }
+        }
         let kvBytes = cacheBytes(info, kvHeads: totalKVHeads, contextLength: contextLength, kvCache: kvCache)
         let compute = 512 * mebibyte + (info.expertCount != nil ? 256 * mebibyte : 0)
-        return MemoryEstimate(weightsBytes: UInt64(max(info.fileSize - (info.lazyBytes ?? 0), 0)), kvBytes: kvBytes,
+        let (loaded, overflow) = info.fileSize.subtractingReportingOverflow(info.lazyBytes ?? 0)
+        return MemoryEstimate(weightsBytes: overflow ? 0 : UInt64(max(loaded, 0)), kvBytes: kvBytes,
                               computeBytes: compute, slackBytes: 512 * mebibyte)
     }
 

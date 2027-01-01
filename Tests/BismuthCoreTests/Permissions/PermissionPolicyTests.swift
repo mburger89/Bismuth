@@ -58,6 +58,16 @@ import Testing
         #expect(d == .ask(reason: "Asking because this opens an address on your Mac or local network."))
     }
 
+    @Test func aFollowedLinkIsNamed() throws {
+        func named(_ address: String, _ reason: String? = "Why.") throws -> String {
+            PermissionPolicy.naming(try #require(URL(string: address)), reason)
+        }
+        #expect(try named("http://192.168.1.1:8080/admin?a=1#x") == "Why. The link goes to 192.168.1.1:8080/admin?a=1")
+        // The host comes first, whatever stands before it in the address.
+        #expect(try named("https://example.com@evil.test/x", nil) == "The link goes to evil.test/x")
+        #expect(try named("https://evil.test/" + String(repeating: "a", count: 500)).count < 200)
+    }
+
     @Test func defaultsFollowGlobalConstraints() {
         let s = PermissionSettings.defaults(home: home)
         #expect(s.level == .askFirst && s.rules.isEmpty && s.searchEngine == .duckDuckGo)
@@ -66,7 +76,7 @@ import Testing
 
     @Test func denyListHasEveryEntry() {
         let list = Scopes.denyList(home: home, dataDirectory: URL(fileURLWithPath: "/data/Bismuth"))
-        #expect(list == ["/Users/test/.ssh", "/Users/test/.gnupg", "/Users/test/.aws", "/Users/test/.config/gh",
+        let first: [String] = ["/Users/test/.ssh", "/Users/test/.gnupg", "/Users/test/.aws", "/Users/test/.config/gh",
                          "/Users/test/Library/Keychains", "/Users/test/Library/Cookies", "/Users/test/Library/Safari",
                          "/Users/test/Library/Messages", "/Users/test/Library/Mail", "/Users/test/.netrc", "/Users/test/.npmrc",
                          "/Users/test/.pypirc", "/Users/test/.git-credentials", "/Users/test/.docker",
@@ -77,7 +87,8 @@ import Testing
                          "/Users/test/Library/Application Support/Firefox",
                          "/Users/test/Library/Application Support/BraveSoftware",
                          "/Users/test/Library/Application Support/Microsoft Edge",
-                         "/Users/test/Library/Application Support/Arc", "/data/Bismuth"])
+                         "/Users/test/Library/Application Support/Arc"]
+        #expect(list == first + KeyFilesTests.added.map { "/Users/test/" + $0 } + ["/data/Bismuth"])
     }
 
     @Test func line1ChatOnlyDenies() {
@@ -151,5 +162,63 @@ import Testing
 
     @Test func chatOnlyOffersNothing() {
         #expect(PermissionPolicy.offeredTools([shell, read, web], settings: settings(), level: .chatOnly).isEmpty)
+    }
+
+    private func asked(_ spec: ToolSpec, level: PermissionLevel = .trusted, local: Bool = true, tainted: Bool = false,
+                       rules: [String: ToolRule] = [:], quoted: Bool = false, composed: Bool = false, site: Bool = false,
+                       once: Bool = false) -> Decision {
+        PermissionPolicy.decide(spec, settings: settings(rules: rules), level: level, tainted: tainted, readLocalData: local,
+                                quotedCall: quoted, composedAddress: composed, allowedSite: site, shellAllowedOnce: once)
+    }
+
+    @Test(arguments: [PermissionLevel.askFirst, .trusted]) func aQuotedCallAsksWhateverTheRule(level: PermissionLevel) {
+        let ask = Decision.ask(reason: PermissionPolicy.quotedReason)
+        #expect(asked(shell, level: level, local: false, rules: ["run_shell": .always], quoted: true) == ask)
+        #expect(asked(shell, level: level, rules: ["run_shell": .ask], quoted: true, once: true) == ask)
+        #expect(asked(shell, level: level, rules: ["run_shell": .never], quoted: true) == .deny(reason: "Blocked by your rule for run_shell."))
+    }
+
+    @Test func fullAccessNeverAsks() {
+        #expect(asked(open, level: .fullAccess, tainted: true, quoted: true, composed: true) == .run)
+        #expect(asked(shell, level: .fullAccess, rules: ["run_shell": .always], quoted: true) == .run)
+    }
+
+    @Test func aComposedAddressAsksAfterALocalRead() {
+        let ask = Decision.ask(reason: PermissionPolicy.composedReason)
+        #expect(asked(open, composed: true) == ask)
+        #expect(asked(open, rules: ["web_open": .always], composed: true) == ask)
+        #expect(asked(open, local: false, composed: true) == .run)
+        #expect(asked(open) == .run)
+    }
+
+    @Test func anAllowedSiteIsNotAskedAgain() {
+        #expect(asked(open, composed: true, site: true) == .run)
+        #expect(asked(open, tainted: true, composed: true, site: true) == .run)
+        #expect(asked(open, tainted: true) == .ask(reason: exfil))
+    }
+
+    @Test(arguments: [PermissionLevel.askFirst, .trusted]) func anAlwaysShellRuleAsksOnceAfterALocalRead(level: PermissionLevel) {
+        let rules: [String: ToolRule] = ["run_shell": .always]
+        #expect(asked(shell, level: level, rules: rules) == .ask(reason: PermissionPolicy.shellReason))
+        #expect(asked(shell, level: level, rules: rules, once: true) == .run)
+        #expect(asked(shell, level: level, local: false, rules: rules) == .run)
+        #expect(asked(shell, level: level, tainted: true, rules: rules, once: true) == .ask(reason: taint))
+    }
+
+    @Test func aShellCommandWithoutARuleAsksAsBefore() {
+        #expect(asked(shell) == .ask(reason: nil))
+    }
+
+    @Test func anOutsideContentServerAsksAfterALocalRead() {
+        let origin = MCPOrigin(serverID: UUID(), server: "s", tool: "t", outsideContent: true, unsandboxed: false, readOnlyHint: nil)
+        let safe = ToolSpec(name: "t", description: "", parameters: .object([:]), isReadOnly: true, group: .mcp, origin: origin)
+        let ask = Decision.ask(reason: PermissionPolicy.outsideServerReason)
+        #expect(asked(safe) == ask)
+        #expect(asked(safe, rules: ["mcp:s/t": .always]) == ask)
+        #expect(asked(safe, level: .askFirst, rules: ["mcp:s": .always]) == ask)
+        #expect(asked(safe, local: false) == .run)
+        var own = safe
+        own.origin?.outsideContent = false
+        #expect(asked(own) == .run)
     }
 }

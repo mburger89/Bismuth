@@ -243,7 +243,12 @@ actor EngineState: EngineBackend {
     static func freeSpace(of folder: URL) -> Int64 {
         // The folder may not be there yet; its volume is its parent's.
         var url = URL(fileURLWithPath: folder.path)
-        while url.path != "/", !FileManager.default.fileExists(atPath: url.path) { url.deleteLastPathComponent() }
+        while url.path != "/", !FileManager.default.fileExists(atPath: url.path) {
+            let length = url.path.utf8.count
+            url.deleteLastPathComponent()
+            // An empty or relative path has no root to reach: it stops here.
+            if url.path.utf8.count >= length { break }
+        }
         url.removeAllCachedResourceValues()
         return (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage ?? 0
@@ -368,14 +373,16 @@ actor EngineState: EngineBackend {
             for waiter in waiting { waiter.resume() }
         }
         let projector = loaded.projector
-        let sent = projector == nil ? p.messages : PromptBuilder.insertingMarkers(p.messages, marker: VisionSupport.defaultMarker,
-                                                                                clipFrames: loaded.mergesVideoFrames ? 2 : 1)
-        let (prompt, usedFallback, _) = loaded.prompts.render(sent, tools: p.tools, thinking: p.thinking,
-                                                          preserveThinking: p.preserveThinking == true, card: p.taskCard)
+        let guarded = Self.guarded(loaded.model.controlTokens, messages: p.messages, tools: p.tools, card: p.taskCard,
+                                   marker: projector == nil ? nil : VisionSupport.defaultMarker,
+                                   clipFrames: loaded.mergesVideoFrames ? 2 : 1)
+        let sent = guarded.messages
+        let (prompt, usedFallback, _) = loaded.prompts.render(sent, tools: guarded.tools, thinking: p.thinking,
+                                                          preserveThinking: p.preserveThinking == true, card: guarded.card)
         // Only a hybrid model's engine uses it (to checkpoint before the card). An image prompt's engine counts the text after the last marker.
-        let stablePrefix = p.taskCard.flatMap { card in
+        let stablePrefix = guarded.card.flatMap { card in
             loaded.generation.needsCheckpoints
-                ? loaded.prompts.stablePrefix(sent, tools: p.tools, thinking: p.thinking,
+                ? loaded.prompts.stablePrefix(sent, tools: guarded.tools, thinking: p.thinking,
                                                 preserveThinking: p.preserveThinking == true, card: card) : nil
         }
         if usedFallback, !loaded.loggedFallback {
@@ -393,11 +400,12 @@ actor EngineState: EngineBackend {
                 // and a load builds a builder of its own.
                 nonisolated(unsafe) let prompts = loaded.prompts
                 probe = {
-                    prompts.render(other, tools: p.tools, thinking: p.thinking, preserveThinking: p.preserveThinking == true,
-                                   card: p.taskCard).prompt
+                    prompts.render(other, tools: guarded.tools, thinking: p.thinking, preserveThinking: p.preserveThinking == true,
+                                   card: guarded.card).prompt
                 }
             }
-            saving = SaveTarget(store: saved.store, key: saved.key, chat: chat, limitBytes: saved.limitBytes, startProbe: probe)
+            saving = SaveTarget(store: saved.store, key: saved.key, chat: chat, limitBytes: saved.limitBytes, startProbe: probe,
+                                 mark: guarded.mark)
         }
         // Qwen-style XML calls have no JSON grammar; the others get the lazy `<tool_call>` one when the app asks for it.
         let grammar: String? = if p.toolGrammar == true, let tools = p.tools, !tools.isEmpty, loaded.toolFormat != .qwenXML {
@@ -431,7 +439,7 @@ actor EngineState: EngineBackend {
                     if keepTurnStart { generation.keepTurnStart() }
                     let result = try generation.run(prompt: prompt, sampling: p.sampling, grammar: grammar, grammarTrigger: trigger, translateInkling: inkling, vision: vision, inputs: inputs, stablePrefix: stablePrefix,
                                                     prefillOnly: p.prefillOnly == true, chat: chat,
-                                                    isCancelled: { cancels.isCancelled(id) },
+                                                    mark: guarded.mark, isCancelled: { cancels.isCancelled(id) },
                                                     emit: { sink.yield($0) })
                     saver.ends(kind, finished: result.stopReason != .cancelled, failed: false)
                     continuation.resume(returning: .success(result))
@@ -457,6 +465,17 @@ actor EngineState: EngineBackend {
             Self.diagnostic("generate failed: \(error)")
             return .failure(JSONRPCError(code: -32003, message: "\(error)"))
         }
+    }
+
+    /// What a request's prompts are rendered from: the text of control tokens marked first, then, when a `marker` is given,
+    /// the real picture markers. The other way round would cut those too.
+    static func guarded(_ guardian: ControlTokenGuard, messages: [WireMessage], tools: [ToolSpec]?, card: String?,
+                        marker: String?, clipFrames: Int) -> ControlTokenGuard.Request {
+        var request = guardian.protect(messages: messages, tools: tools, card: card)
+        if let marker {
+            request.messages = PromptBuilder.insertingMarkers(request.messages, marker: marker, clipFrames: clipFrames)
+        }
+        return request
     }
 
     static func imageError(for messages: [WireMessage], canSeeImages: Bool) -> String? {

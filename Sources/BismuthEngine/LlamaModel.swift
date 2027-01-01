@@ -1,3 +1,4 @@
+import BismuthEngineCommon
 import Foundation
 import llama
 
@@ -36,6 +37,49 @@ final class LlamaModel: @unchecked Sendable {
     /// Token ids that render as text even though the vocab marks them as control tokens: the ones where a marker
     /// tokenizes to exactly one token whose special piece is that marker.
     let markerTokens: Set<llama_token>
+
+    /// Finds the text of the vocab's control tokens in messages, tools and cards, where it is only text.
+    let controlTokens: ControlTokenGuard
+    /// How a prompt cut there is tokenized.
+    let pieceMode: PieceEncoding.Mode
+
+    /// The token texts of `0..<count` by their attributes: control and unknown tokens, and user-defined ones.
+    static func tokenLists(count: llama_token, attribute: (llama_token) -> llama_token_attr,
+                           text: (llama_token) -> String?) -> (control: [String], userDefined: [String]) {
+        var control: [String] = [], userDefined: [String] = []
+        for token in 0..<max(0, count) {
+            let bits = attribute(token).rawValue
+            let isControl = bits & (LLAMA_TOKEN_ATTR_CONTROL.rawValue | LLAMA_TOKEN_ATTR_UNKNOWN.rawValue) != 0
+            guard isControl || bits & LLAMA_TOKEN_ATTR_USER_DEFINED.rawValue != 0,
+                  let text = text(token), !text.isEmpty else { continue }
+            if isControl { control.append(text) } else { userDefined.append(text) }
+        }
+        return (control, userDefined)
+    }
+
+    static func controlGuard(vocab: OpaquePointer, template: String?) -> ControlTokenGuard {
+        let lists = tokenLists(count: llama_vocab_n_tokens(vocab), attribute: { llama_vocab_get_attr(vocab, $0) },
+                               text: { token in llama_vocab_get_text(vocab, token).map { String(cString: $0) } })
+        return ControlTokenGuard(control: lists.control, userDefined: lists.userDefined, template: template)
+    }
+
+    /// The ids of `text`, control-token texts read as their tokens. `addSpecial` adds the BOS and EOS the vocab asks for.
+    static func tokenIDs(_ vocab: OpaquePointer, _ text: String, addSpecial: Bool) throws -> [llama_token] {
+        var utf8 = Array(text.utf8)
+        guard utf8.count < Int(Int32.max) / 2 else { throw LlamaEngineError(description: "prompt too large to tokenize") }
+        let length = Int32(utf8.count)
+        var capacity = utf8.count / 2 + 16
+        while true {
+            var out = [llama_token](repeating: 0, count: capacity)
+            let count = utf8.withUnsafeMutableBytes { raw -> Int32 in
+                let base = raw.baseAddress?.assumingMemoryBound(to: CChar.self)
+                return llama_tokenize(vocab, base, length, &out, Int32(capacity), addSpecial, true)
+            }
+            if count >= 0 { return Array(out[0..<Int(count)]) }
+            if count == Int32.min { throw LlamaEngineError(description: "prompt too large to tokenize") }
+            capacity = Int(-count)
+        }
+    }
 
     /// The pure decision: for each marker, its single token when `tokenize` gives one and `piece` renders it as the marker.
     static func markerTokenSet(markers: [String], tokenize: (String) -> [llama_token], piece: (llama_token) -> String?) -> Set<llama_token> {
@@ -78,6 +122,9 @@ final class LlamaModel: @unchecked Sendable {
         scalesWithContext = Self.metadataString(model, "\(architecture).rope.scaling.original_context_length") != nil
         chatTemplate = llama_model_chat_template(model, nil).map { String(cString: $0) }
         let vocab = self.vocab
+        let guardian = Self.controlGuard(vocab: vocab, template: chatTemplate)
+        controlTokens = guardian
+        pieceMode = try PieceEncoding.detect(tokens: guardian.tokens) { try Self.tokenIDs(vocab, $0, addSpecial: false) }
         markerTokens = Self.markerTokenSet(markers: Self.streamMarkers, tokenize: { text in
             var utf8 = Array(text.utf8)
             var out = [llama_token](repeating: 0, count: 8)

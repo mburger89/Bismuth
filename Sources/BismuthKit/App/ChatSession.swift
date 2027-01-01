@@ -1036,9 +1036,11 @@ public final class ChatSession: ChatHost {
         // The families that keep the current turn's reasoning (Qwen3.8, Qwen4), when the model's template has the switch.
         let preserve = app.flatMap { app in resolvedModel(app).map { app.family(for: $0)?.preservesThinking == true
             && ModelFamily.templateHasPreserveThinking($0.info?.chatTemplate) } } == true
+        let system = effectiveSystemPrompt(s.systemPrompt)
         return GenerateParams(requestID: requestID,
-                              messages: log.wireMessages(systemPrompt: effectiveSystemPrompt(s.systemPrompt), images: context,
-                                                         pinned: pinnedText(contextLength: contextLength)),
+                              messages: log.wireMessages(systemPrompt: system, images: context,
+                                                         pinned: pinnedText(contextLength: contextLength),
+                                                         systemPlainFrom: catalogueStart(in: system)),
                               sampling: s.sampling, thinking: s.thinking,
                               tools: tools.isEmpty ? nil : tools, toolGrammar: tools.isEmpty ? nil : true,
                               taskCard: liveCardText(contextLength: contextLength),
@@ -1363,7 +1365,7 @@ public final class ChatSession: ChatHost {
         var turn = ToolTurn()
         turn.taintedByWeb = historyHasResult(from: [.web], app: app)
         turn.tainted = turn.taintedByWeb || historyHasOutsideMCPResult()
-        turn.readLocalData = historyHasResult(from: [.files, .shell, .mcp], app: app)
+        turn.readLocalData = historyHasResult(from: [.files, .shell, .mcp], app: app) || historyHasLocalPage()
         while await runStep(turn: &turn, app: app) {}
         await runQueuedCompactionAfterRun(app: app)
     }

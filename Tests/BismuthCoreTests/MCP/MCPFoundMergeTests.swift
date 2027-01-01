@@ -18,6 +18,68 @@ import Testing
         [MCPFoundApp.openCode, .vsCode, .cursor, .claudeDesktop, .claudeCode].map { candidate($0, "browse", stdio()) }
     }
 
+    // MARK: Approved setup
+
+    private func digest(_ transport: MCPTransport, id: UUID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!) -> String {
+        MCPFoundMerge.digest(id: id, transport)
+    }
+
+    @Test func digestSeesEveryPartOfAProgram() {
+        let base = MCPStdio(command: "npx", arguments: ["-y", "a"], environment: ["K": .plain("v")])
+        var command = base, argument = base, value = base, reference = base, folder = base, moved = base
+        command.command = "sh"
+        argument.arguments = ["-y", "b"]
+        value.environment["K"] = .plain("w")
+        reference.environment["K"] = .plain("${NEW_NAME}")
+        folder.workingDirectory = "/tmp"
+        moved.arguments = ["-y"]
+        moved.environment = ["a": .plain("K")]
+        for changed in [command, argument, value, reference, folder, moved] {
+            #expect(digest(.stdio(changed)) != digest(.stdio(base)))
+        }
+        let again = digest(.stdio(base))
+        #expect(digest(.stdio(base)) == again)
+        #expect(digest(.stdio(base), id: UUID()) != digest(.stdio(base)))
+    }
+
+    @Test func digestOfAnAddressLeavesHeaderValuesOut() {
+        func http(_ headers: [String: MCPValue], url: String = "https://example.com/mcp") -> String {
+            digest(.http(MCPHTTP(url: url, headers: headers)))
+        }
+        let base = http(["Authorization": .plain("Bearer ${TOKEN} one")])
+        #expect(http(["Authorization": .plain("Bearer ${TOKEN} two")]) == base)
+        #expect(http(["Authorization": .plain("Bearer ${OTHER} one")]) != base)
+        #expect(http(["X-Key": .plain("Bearer ${TOKEN} one")]) != base)
+        #expect(http(["Authorization": .plain("Bearer ${TOKEN} one")], url: "https://example.org/mcp") != base)
+    }
+
+    @Test func checkSwitchesOffOnlyWhatChanged() {
+        let first = MCPFoundMerge.merge([candidate(.cursor, "a", stdio("a", [])), candidate(.cursor, "b", stdio("b", []))],
+                                        own: [], entries: [])
+        var entries = first.entries
+        entries[0].enabled = true
+        entries[0].safeTools = ["read"]
+        // An entry from an earlier version has no digest: it stays on and gets one.
+        #expect(MCPFoundMerge.checkApproved(first.servers, entries: &entries).isEmpty)
+        #expect(entries[0].enabled && entries[0].approvedDigest != nil && entries[1].approvedDigest == nil)
+        #expect(MCPFoundMerge.checkApproved(first.servers, entries: &entries).isEmpty)
+
+        let second = MCPFoundMerge.merge([candidate(.cursor, "a", stdio("a", ["x"])), candidate(.cursor, "b", stdio("b", []))],
+                                         own: [], entries: entries)
+        entries = second.entries
+        #expect(MCPFoundMerge.checkApproved(second.servers, entries: &entries) == [entries[0].id])
+        #expect(!entries[0].enabled && entries[0].setupChanged && entries[0].safeTools.isEmpty)
+        entries[0].setEnabled(true, shown: second.servers[0].transport)
+        #expect(entries[0].enabled && !entries[0].setupChanged)
+        #expect(MCPFoundMerge.checkApproved(second.servers, entries: &entries).isEmpty)
+    }
+
+    @Test func entryFromAnEarlierVersionDecodes() throws {
+        let json = #"{"key":{"app":"cursor","scope":{"user":{}},"sourceName":"a"},"name":"a","enabled":true}"#
+        let entry = try JSONDecoder().decode(MCPFoundEntry.self, from: Data(json.utf8))
+        #expect(entry.enabled && entry.approvedDigest == nil && !entry.setupChanged)
+    }
+
     @Test func sameServerInFiveAppsIsOne() {
         let merged = MCPFoundMerge.merge(browseEverywhere(), own: [], entries: [])
         #expect(merged.servers.count == 1)

@@ -358,6 +358,15 @@ struct ChatRow: Component, Equatable {
     /// A search shows what it found, not what is at work.
     static func showsRing(_ state: ChatRowState, searched: Bool) -> Bool { state == .running && !searched }
 
+    /// Nor what is at rest.
+    static func showsRobot(_ state: ChatRowState, searched: Bool) -> Bool { state == .idle && !searched }
+
+    /// Nor what waits for its turn.
+    static func showsClock(_ state: ChatRowState, searched: Bool) -> Bool {
+        if case .waiting = state { return !searched }
+        return false
+    }
+
     /// A running chat that waits for the engine says so.
     private static func shown(_ state: ChatRowState, _ activity: ChatActivity?) -> ChatRowState {
         if state == .running, let activity, activity.waits { return .waiting(for: activity.waitsFor) }
@@ -403,12 +412,30 @@ struct ChatRow: Component, Equatable {
                 .accessibilityLabel("Working")
                 .accessibilityIdentifier(id)
         case .waiting:
-            VStack(spacing: Pixels(0)) { Spacer(minLength: 0) }
+            VStack(spacing: Pixels(0)) {
+                if Self.showsClock(state, searched: searched) {
+                    Image(systemName: "clock").font(.system(size: 13)).foregroundColor(Self.ink(.time, selected: selected))
+                } else {
+                    Spacer(minLength: 0)
+                }
+            }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Waiting")
                 .accessibilityIdentifier(id)
         case .idle:
-            Spacer(minLength: 0)
+            VStack(spacing: Pixels(0)) {
+                if Self.showsRobot(state, searched: searched) {
+                    // Wider than the mark's box, which stays as it is, so the title does not move.
+                    Image(decorative: RobotIcon.sleeping).resizable()
+                        .frame(width: Pixels(RobotIcon.side), height: Pixels(RobotIcon.side))
+                        .foregroundColor(Self.ink(.time, selected: selected))
+                } else {
+                    Spacer(minLength: 0)
+                }
+            }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Idle")
+                .accessibilityIdentifier(id)
         }
     }
 }

@@ -219,3 +219,12 @@ import Testing
         guard case .thinking(_, "t") = log.blocks[3] else { Issue.record("not reclassified"); return }
     }
 }
+
+@Suite struct ChatLogPlainTextTests {
+    @Test func systemPlainFromReachesTheSystemMessageOnly() {
+        let log = ChatLog(blocks: [.user(id: "u1", text: "q")])
+        let marked = log.wireMessages(systemPrompt: "own\n\nlist", images: .textOnly(contextLength: 0), systemPlainFrom: 5)
+        #expect(marked.map(\.plainTextFrom) == [5, nil])
+        #expect(log.wireMessages(systemPrompt: "own").map(\.plainTextFrom) == [nil, nil])
+    }
+}

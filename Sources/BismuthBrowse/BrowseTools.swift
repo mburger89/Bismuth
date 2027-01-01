@@ -125,13 +125,13 @@ public final class BrowseSession {
     /// Opens `url` for `chatID` and waits for the page, unless the caller was cancelled first. The page the chat was on
     /// keeps its links for `back`; a page that belonged to another chat is dropped. A load that fails or is refused
     /// leaves the browser on the page it showed, so everything remembered about that page, and who owns it, stays.
-    private func load(_ url: URL, chatID: UUID) async throws -> LoadOutcome {
+    private func load(_ url: URL, chatID: UUID, approvedLocal: Bool = false) async throws -> LoadOutcome {
         try Task.checkCancellation()
         let saved = (owner: ownerChatID, links: links, linksURL: linksURL, parts: parts, partsURL: partsURL,
                      snapshot: readSnapshotTaken, history: linkHistory, page: ownedPageURL)
         let behind = ownerChatID == chatID ? linkHistory + [(url: linksURL, links: links)] : []
         forgetPage()
-        let outcome = await browser().load(url)
+        let outcome = await browser().load(url, approvedLocal: approvedLocal)
         try Task.checkCancellation()
         switch outcome {
         case .loaded, .timedOut:
@@ -162,7 +162,8 @@ public final class BrowseSession {
 
     func search(query: String, url: URL, engine: SearchEngine, chatID: UUID) async throws -> ToolOutput {
         let page = browser()
-        switch try await load(url, chatID: chatID) {
+        // The app builds this address, not the model or a page: a results page written as local (the tests') needs no yes.
+        switch try await load(url, chatID: chatID, approvedLocal: NetworkTarget.isLocalLiteral(url)) {
         case .refused(let message): return Self.failure(message)
         case .failed(let message):
             return ToolOutput(text: Self.wrapper(url.absoluteString) + "failed: \(message)", url: url.absoluteString, isError: true)
@@ -185,8 +186,8 @@ public final class BrowseSession {
         return ToolOutput(text: Self.wrapper(finalURL) + lines.joined(separator: "\n"), url: finalURL)
     }
 
-    func open(_ url: URL, chatID: UUID) async throws -> ToolOutput {
-        try await report(await load(url, chatID: chatID), requested: url)
+    func open(_ url: URL, chatID: UUID, approvedLocal: Bool) async throws -> ToolOutput {
+        try await report(await load(url, chatID: chatID, approvedLocal: approvedLocal), requested: url)
     }
 
     /// The address of numbered link `number` from the last search or read, for the permission check.
@@ -194,7 +195,7 @@ public final class BrowseSession {
         links.first { $0.number == number }.flatMap { URL(string: $0.url) }
     }
 
-    func follow(link number: Int, chatID: UUID) async throws -> ToolOutput {
+    func follow(link number: Int, chatID: UUID, approvedLocal: Bool) async throws -> ToolOutput {
         guard ownerChatID == chatID else { return Self.notOwner() }
         guard !links.isEmpty, linksURL == Self.pageKey(surface?.currentURL) else {
             return Self.failure("There are no numbered links yet. Call web_search or web_read first.")
@@ -202,7 +203,7 @@ public final class BrowseSession {
         guard let link = links.first(where: { $0.number == number }), let url = URL(string: link.url) else {
             return Self.failure("There is no link \(number). Valid links are 1 to \(links.count).")
         }
-        return try await open(url, chatID: chatID)
+        return try await open(url, chatID: chatID, approvedLocal: approvedLocal)
     }
 
     func back(chatID: UUID) async throws -> ToolOutput {
@@ -346,7 +347,7 @@ public enum BrowseTools {
                 guard let url = URL(string: text), url.scheme != nil else {
                     return ToolOutput(text: "\"\(text)\" is not a valid URL. Give a full http or https address.", isError: true)
                 }
-                return try await session.open(url, chatID: context.chatID)
+                return try await session.open(url, chatID: context.chatID, approvedLocal: context.approvedLocal)
             },
             WebTool(
                 session: session, name: "web_read",
@@ -364,7 +365,7 @@ public enum BrowseTools {
                 guard let number = call.arguments["link"].flatMap({ $0.intValue ?? $0.stringValue.flatMap(Int.init) }) else {
                     return missing("link")
                 }
-                return try await session.follow(link: number, chatID: context.chatID)
+                return try await session.follow(link: number, chatID: context.chatID, approvedLocal: context.approvedLocal)
             },
             WebTool(
                 session: session, name: "web_back",

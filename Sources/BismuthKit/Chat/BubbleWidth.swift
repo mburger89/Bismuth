@@ -8,6 +8,11 @@ enum BubbleMetrics {
     static let share: Float = 0.75
     static let paddingH: Float = 14
     static let paddingV: Float = 10
+    /// Where two rows of one bubble meet, each has this much fill past its text and they overlap by `joinOverlap`, which
+    /// leaves a paragraph's space (10) between the texts and no seam where a row ends between two pixels. A one-line part
+    /// is so at least twice the corner radius tall: MetalUI draws a shorter one with that corner as a path, on the CPU.
+    static let joinPadding: Float = 9
+    static let joinOverlap: Float = 8
 
     /// The widest a bubble gets in a column `column` wide.
     static func limit(column: Float) -> Float { max(share * column, min(leastLimit, column)) }

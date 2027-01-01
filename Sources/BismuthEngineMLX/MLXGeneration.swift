@@ -77,15 +77,22 @@ extension MLXGeneration {
                              tokensPerSecond: 0, promptTokensPerSecond: 0, cachedPromptTokens: 0)
     }
 
+    /// The prompt's ids: cut at the mark, so that no control token's text in a message is read as one.
+    static func promptTokens(_ prompt: String, mark: Unicode.Scalar?, mode: PieceEncoding.Mode,
+                             tokenizer: any MLXLMCommon.Tokenizer) -> [Int] {
+        // The template carries BOS itself, as transformers does.
+        PieceEncoding.encode(prompt, mark: mark, mode: mode) { tokenizer.encode(text: $0, addSpecialTokens: false) }
+    }
+
     /// Runs one reply on the model. All MLXArray work stays inside `container.perform`.
-    static func generate(_ loaded: MLXLoadedModel, prompt: String, inputs: [EngineReply.MediaInput] = [], sampling: Sampling, inkling: Bool,
+    static func generate(_ loaded: MLXLoadedModel, prompt: String, mark: Unicode.Scalar? = nil,
+                         inputs: [EngineReply.MediaInput] = [], sampling: Sampling, inkling: Bool,
                          isCancelled: @escaping @Sendable () -> Bool,
                          emit: @escaping @Sendable (String) -> Void) async throws -> EngineGenerateResult {
         let contextLength = loaded.contextLength
         let started = ContinuousClock.now
         return try await loaded.container.perform { context in
-            // The template carries BOS itself, as transformers does.
-            let tokens = context.tokenizer.encode(text: prompt, addSpecialTokens: false)
+            let tokens = promptTokens(prompt, mark: mark, mode: loaded.pieceMode, tokenizer: context.tokenizer)
             let stops = MLXSampling.stopTokens(configuration: context.configuration, tokenizer: context.tokenizer)
             var components = GenerationComponents()
             if sampling.ignoreEOS == true {

@@ -136,7 +136,8 @@ extension AppModel {
     // MARK: Settings API
 
     public func setFoundEnabled(_ id: UUID, _ on: Bool) {
-        updateFoundEntry(id) { $0.enabled = on }
+        let shown = foundServers.first { $0.id == id }?.transport
+        updateFoundEntry(id) { $0.setEnabled(on, shown: shown) }
     }
 
     public func updateFoundEntry(_ id: UUID, _ change: @escaping (inout MCPFoundEntry) -> Void) {
@@ -263,16 +264,18 @@ extension AppModel {
         requestFound(read: true)
     }
 
-    /// Merges the last candidates with the own servers and entries; new entries are added to the settings.
+    /// Merges the last candidates with the own servers and entries; new entries are added to the settings. A server
+    /// whose setup changed goes off here, before anything of it is filled or handed to the manager.
     func remergeFound() {
         guard let candidates = found.candidates else { return }
         let merged = MCPFoundMerge.merge(candidates, own: mcpSettings.servers, entries: mcpSettings.found)
+        var entries = merged.entries
+        let changed = MCPFoundMerge.checkApproved(merged.servers, entries: &entries)
         found.base = merged.servers
-        if merged.entries != mcpSettings.found {
-            let entries = merged.entries
-            updateMCP { $0.found = entries }
-        }
+        for id in changed { found.resolved[id] = nil }
+        if entries != mcpSettings.found { updateMCP { $0.found = entries } }
         rebuildFoundServers()
+        if !changed.isEmpty { pushToManager() }   // a running one stops now
     }
 
     private func rebuildFoundServers() {

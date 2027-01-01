@@ -14,6 +14,9 @@ public final class TCPListener: @unchecked Sendable {
     private let port: UInt16
     private let maxBuffered: Int
     private let maxLine: Int
+    private let greetingBytes: Int
+    private let greetingTimeout: TimeInterval
+    private let maxUngreeted: Int
     private let allowLoopbackForTests: Bool
     private let queue = DispatchQueue(label: "bismuth.tcp-listener")
     private let group = DispatchGroup()
@@ -23,16 +26,24 @@ public final class TCPListener: @unchecked Sendable {
     private var bound: [String] = []
     private var boundPortValue: UInt16 = 0
     private var connections: [Int: Connection] = [:]
+    /// The address bytes of each connection's peer.
+    private var peers: [Int: Data] = [:]
     private var nextID = 1
     private var onConnect: (@Sendable (Connection) -> Void)?
     private var acceptPaused = false
 
+    /// Until a connection is `greeted()` it may send `greetingBytes`, stays `greetingTimeout` seconds, and is one of at
+    /// most `maxUngreeted`.
     public init(addresses: [String], port: UInt16, maxBuffered: Int = 8 << 20, maxLine: Int = 64 << 20,
+                greetingBytes: Int = 64 << 10, greetingTimeout: TimeInterval = 10, maxUngreeted: Int = 8,
                 allowLoopbackForTests: Bool = false) {
         self.addresses = addresses
         self.port = port
         self.maxBuffered = maxBuffered
         self.maxLine = maxLine
+        self.greetingBytes = greetingBytes
+        self.greetingTimeout = greetingTimeout
+        self.maxUngreeted = maxUngreeted
         self.allowLoopbackForTests = allowLoopbackForTests
     }
 
@@ -185,9 +196,31 @@ public final class TCPListener: @unchecked Sendable {
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, size)
     }
 
+    private static func peerAddress(_ storage: sockaddr_storage) -> Data {
+        var storage = storage
+        let isV4 = Int32(storage.ss_family) == AF_INET
+        let offset = isV4 ? MemoryLayout<sockaddr_in>.offset(of: \.sin_addr) : MemoryLayout<sockaddr_in6>.offset(of: \.sin6_addr)
+        return withUnsafeBytes(of: &storage) { Data($0.dropFirst(offset ?? 0).prefix(isV4 ? 4 : 16)) }
+    }
+
+    /// When every ungreeted place is taken, the newcomer still gets one: the address holding most of them loses its
+    /// oldest. So silent strangers can't keep a paired phone out, and one that floods pushes out its own.
+    private func makeRoom(for newcomer: Data) {
+        let waiting = connections.filter { $0.value.awaitsGreeting }.map(\.key).sorted()
+        guard waiting.count >= maxUngreeted else { return }
+        var held = [newcomer: 1]
+        for id in waiting { held[peers[id] ?? Data(), default: 0] += 1 }
+        let most = held.values.max()
+        if let oldest = waiting.first(where: { held[peers[$0] ?? Data()] == most }) { connections[oldest]?.drop() }
+    }
+
     private func acceptPending(_ listener: Int32) {
         while true {
-            let fd = accept(listener, nil, nil)
+            var storage = sockaddr_storage()
+            var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let fd = withUnsafeMutablePointer(to: &storage) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(listener, $0, &length) }
+            }
             if fd < 0 {
                 if errno == EMFILE || errno == ENFILE { pauseAccepting() }
                 return // EAGAIN, or the listener went away
@@ -199,12 +232,19 @@ public final class TCPListener: @unchecked Sendable {
             var nodelay: Int32 = 1
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, socklen_t(MemoryLayout<Int32>.size))
             Self.enableKeepAlive(fd)
+            let peer = Self.peerAddress(storage)
+            makeRoom(for: peer)
             let id = nextID
             nextID += 1
             let connection = Connection(fd: fd, id: id, queue: queue, maxBuffered: maxBuffered, group: group,
                                         maxLine: maxLine)
-            connection.onFinish = { [weak self] in self?.connections[id] = nil }
+            connection.awaitGreeting(bytes: greetingBytes, timeout: greetingTimeout)
+            connection.onFinish = { [weak self] in
+                self?.connections[id] = nil
+                self?.peers[id] = nil
+            }
             connections[id] = connection
+            peers[id] = peer
             onConnect?(connection)
             connection.start()
         }

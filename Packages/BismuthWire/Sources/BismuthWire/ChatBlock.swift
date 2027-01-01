@@ -36,6 +36,10 @@ public struct ToolBlockRecord: Codable, Sendable, Equatable {
     /// number came from one reply and go to the model in one assistant message; a call with another number is a later step
     /// and gets a message of its own. Nil in files from before this was kept (such a call joins the message before it).
     public var reply: Int?
+    /// True when the user allowed this call at its approval prompt; nil otherwise and in older files.
+    public var userAllowed: Bool?
+    /// True when "Always allow" was chosen for a shell command after the chat had read local files; nil otherwise.
+    public var userAllowedAlways: Bool?
 
     public init(call: ToolCall, status: ToolStatus, result: String? = nil, url: String? = nil,
                 snapshotFile: String? = nil, askReason: String? = nil, finishedAt: Date? = nil,

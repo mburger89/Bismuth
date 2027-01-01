@@ -202,10 +202,14 @@ public struct WireMessage: Codable, Sendable, Equatable {
     /// On an assistant message of the current turn: the thinking that step did, passed to the template as
     /// `reasoning_content`. Absent on the wire means nil.
     public var reasoningContent: String?
+    /// On a system message: the UTF-8 offset from which the text is not the user's (the MCP catalogue) and control tokens in
+    /// it are only text. Absent on the wire means none.
+    public var plainTextFrom: Int?
 
     public init(role: String, content: String, toolCalls: [WireToolCall]? = nil, toolCallID: String? = nil,
                 name: String? = nil, imagePaths: [String]? = nil, reasoningContent: String? = nil,
-                clips: [[WireMoment]]? = nil) {
+                clips: [[WireMoment]]? = nil, plainTextFrom: Int? = nil) {
+        self.plainTextFrom = plainTextFrom
         self.clips = clips
         self.reasoningContent = reasoningContent
         self.imagePaths = imagePaths

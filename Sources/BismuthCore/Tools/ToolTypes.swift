@@ -140,7 +140,19 @@ public struct Scopes: Codable, Sendable, Equatable {
                         "Library/Group Containers", "Library/Accounts",
                         "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox",
                         "Library/Application Support/BraveSoftware", "Library/Application Support/Microsoft Edge",
-                        "Library/Application Support/Arc"]
+                        "Library/Application Support/Arc",
+                        // Single key files where the folder holds ordinary content too.
+                        ".claude.json", ".claude/.credentials.json", ".codex/auth.json", ".gemini/oauth_creds.json",
+                        ".cargo/credentials", ".cargo/credentials.toml", ".gem/credentials", ".m2/settings.xml",
+                        ".gradle/gradle.properties", ".azure", ".config/op", ".vault-token",
+                        ".terraform.d/credentials.tfrc.json", ".config/hub", ".cache/huggingface/token",
+                        ".config/git/credentials", ".pgpass", ".my.cnf",
+                        ".python_history", ".node_repl_history", ".psql_history", ".mysql_history", ".zsh_sessions",
+                        "Library/Application Support/Chromium", "Library/Application Support/Vivaldi",
+                        "Library/Application Support/com.operasoftware.Opera",
+                        "Library/Application Support/Google/Chrome Beta",
+                        "Library/Application Support/Google/Chrome Canary", "Library/Application Support/zen",
+                        "Library/Application Support/Claude/claude_desktop_config.json", ".cursor/mcp.json"]
         return relative.map { h.appendingPathComponent($0).path } + [dataDirectory.standardizedFileURL.path]
     }
 }
@@ -202,6 +214,8 @@ public struct ToolContext: Sendable {
     public var images: ToolImages?
     /// nil: videos can't be opened.
     public var videos: ToolVideos?
+    /// The call opens a local address and may: the person approved it, or the level asks nothing.
+    public var approvedLocal = false
 
     public init(chatID: UUID, resultBudgetTokens: Int, scopes: Scopes, home: URL, workDirectory: URL,
                 dataDirectory: URL = BismuthPaths.dataDirectory(), images: ToolImages? = nil, videos: ToolVideos? = nil) {

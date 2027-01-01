@@ -22,6 +22,11 @@ struct SavedStateTests {
         #expect(EngineState.freeSpace(of: folder.appendingPathComponent("not/there")) > 0)
     }
 
+    @Test func theFreeSpaceOfAnEmptyPathReturns() throws {
+        #expect(EngineState.freeSpace(of: try #require(URL(string: "data:"))) >= 0)
+        #expect(EngineState.freeSpace(of: URL(fileURLWithPath: "")) >= 0)
+    }
+
     /// MTP brings rows, DFlash 2 its whole cache.
     @Test func aPointWithoutItsDraftersPartIsNotSaved() {
         func keeps(drafting: Bool = true, marked: Bool = true, rows: Bool = false, whole: Bool = false) -> Bool {

@@ -3,8 +3,11 @@ import Foundation
 /// The GBNF grammar that constrains a JSON tool call, `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`.
 /// It is lazy: the engine switches it on only once the model writes `<tool_call>`, so plain replies stay unconstrained.
 public enum ToolGrammar {
-    /// The pattern that wakes the lazy grammar. Group 1 is the text the grammar takes over from.
-    public static let triggerPattern = "[\\s\\S]*?(<tool_call>[\\s\\S]*)"
+    /// The pattern that wakes the lazy grammar. Group 1 is the text the grammar takes over from: the marker and what the token
+    /// completing it carries after it, to the end of the text. llama does not mask that token, and throws (ending the process)
+    /// when the grammar can't take the rest, so only a start of the opening (`ws "{" ws "\"name\"" ws ":" ws "\""`) matches.
+    public static let triggerPattern = #"(<tool_call>(?: |\n[ \t]{0,20})?(?:\{(?: |\n[ \t]{0,20})?(?:"(?:n(?:a(?:m(?:e(?:"(?: |\n[ \t]{0,20})?"#
+        + #"(?::(?: |\n[ \t]{0,20})?"?)?)?)?)?)?)?)?)?)$"#
 
     /// Inkling 2 starts a call with this token; the lazy grammar wakes on it (a trigger token, not a text pattern).
     public static let inklingTriggerToken = "<|content_invoke_tool_json|>"

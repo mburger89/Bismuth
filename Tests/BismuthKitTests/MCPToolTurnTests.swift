@@ -102,13 +102,31 @@ extension ProcessSuites {
         @Test func ownDataDoesNotTaint() async throws {
             let r = try await rig(outsideContent: false, replies: [[callText("echo", ["text": "hello"])], [callText("run_shell")], ["done"]])
             defer { await r.finish() }
-            await r.f.send("go")
+            r.session.send("go")
+            // No taint; the "always" shell rule asks once because the server's answer counts as local data.
+            #expect(await waitUntil { r.records.count == 2 && r.records[1].status == .awaitingApproval })
+            #expect(r.records[1].askReason == PermissionPolicy.shellReason)
+            r.session.approve(r.toolIDs[1], always: false)
+            #expect(await waitUntil { !r.session.isGenerating })
             #expect(r.records.map(\.status) == [.done, .done])
             #expect(r.shell.calls.count == 1)
         }
 
+        @Test(arguments: [true, false]) func anOutsideServerAsksAfterALocalRead(always: Bool) async throws {
+            // The first shell command reads nothing yet and runs; then the server's safe or "always" tool asks.
+            let r = try await rig(safe: always ? [] : ["echo"],
+                                  replies: [[callText("run_shell")], [callText("echo", ["text": "x"])], ["done"]],
+                                  rules: always ? ["run_shell": .always, "mcp:fake/echo": .always] : ["run_shell": .always])
+            defer { await r.finish() }
+            r.session.send("go")
+            #expect(await waitUntil { r.records.count == 2 && r.records[1].status == .awaitingApproval })
+            #expect(r.records[1].askReason == PermissionPolicy.outsideServerReason)
+            r.session.deny(r.toolIDs[1])
+            #expect(await waitUntil { !r.session.isGenerating })
+        }
+
         @Test func historySeedsTaint() async throws {
-            for (outside, asks) in [(true, true), (false, false)] {
+            for (outside, reason) in [(true, "Asking because this reply read outside content."), (false, PermissionPolicy.shellReason)] {
                 let r = try await rig(replies: [[callText("run_shell")], ["done"]])
                 let id = r.session.log.appendToolCall(ToolCall(id: "old", name: "renamed_since", arguments: [:]))
                 r.session.log.updateTool(id) {
@@ -117,12 +135,11 @@ extension ProcessSuites {
                     $0.origin = ToolOrigin(server: "gone", tool: "x", outsideContent: outside, unsandboxed: false)
                 }
                 r.session.send("go")
-                if asks {
-                    #expect(await waitUntil { r.records.count == 2 && r.records[1].status == .awaitingApproval })
-                    r.session.deny(r.toolIDs[1])
-                }
+                #expect(await waitUntil { r.records.count == 2 && r.records[1].status == .awaitingApproval })
+                #expect(r.records[1].askReason == reason)
+                r.session.deny(r.toolIDs[1])
                 #expect(await waitUntil { !r.session.isGenerating })
-                #expect(r.shell.calls.isEmpty == asks)
+                #expect(r.shell.calls.isEmpty)
                 await r.finish()
             }
         }

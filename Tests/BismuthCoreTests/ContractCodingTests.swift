@@ -25,6 +25,15 @@ import Testing
         #expect(try roundTrip(info) == info)
     }
 
+    @Test func wireMessageRoundTripsWithAndWithoutPlainTextFrom() throws {
+        let marked = WireMessage(role: "system", content: "a b", plainTextFrom: 2)
+        #expect(try roundTrip(marked) == marked)
+        let plain = WireMessage(role: "system", content: "a b")
+        #expect(try roundTrip(plain).plainTextFrom == nil)
+        let old = try JSONDecoder().decode(WireMessage.self, from: Data(#"{"role":"user","content":"x"}"#.utf8))
+        #expect(old == WireMessage(role: "user", content: "x"))
+    }
+
     @Test func kvCacheBytesPerElement() {
         #expect(KVCacheType.f16.bytesPerElement == 2)
         #expect(KVCacheType.q8_0.bytesPerElement == 34.0 / 32.0)

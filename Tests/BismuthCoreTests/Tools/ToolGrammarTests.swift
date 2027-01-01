@@ -1,4 +1,5 @@
 @testable import BismuthCore
+import Foundation
 import Testing
 
 @Suite struct ToolGrammarTests {
@@ -13,8 +14,16 @@ import Testing
         #expect(gbnf.contains("\"<tool_call>\" ws \"{\" ws \"\\\"name\\\"\" ws \":\" ws name ws \",\" ws \"\\\"arguments\\\"\" ws \":\" ws object ws \"}\" ws \"</tool_call>\""))
     }
 
-    @Test func triggerPatternIsTheLazyOne() {
-        #expect(ToolGrammar.triggerPattern == "[\\s\\S]*?(<tool_call>[\\s\\S]*)")
+    /// ToolGrammarTriggerTests runs it in llama; here only that nothing but a call's start can follow the marker (ICU, not llama's regex).
+    @Test func triggerPatternEndsAtTheOpeningOfACall() throws {
+        let regex = try NSRegularExpression(pattern: ToolGrammar.triggerPattern)
+        // ICU's `$` also matches before a last newline, so the match must reach the end.
+        func matches(_ text: String) -> Bool {
+            let whole = NSRange(text.startIndex..., in: text)
+            return regex.firstMatch(in: text, range: whole).map { NSMaxRange($0.range) == whole.length } ?? false
+        }
+        #expect(["<tool_call>", "Sure. <tool_call>\n", "<tool_call>x <tool_call>{\"name\": \""].allSatisfy(matches))
+        #expect(!["<tool_call", "<tool_call>\"", "<tool_call>\n\n", "<tool_call>{}", "<tool_call>{\"name\": \"x"].contains(where: matches))
     }
 
     // MARK: - The trie rule accepts what the flat rule did

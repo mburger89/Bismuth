@@ -157,7 +157,7 @@ struct TranscriptView<Host: ChatHost>: Component {
                                  onPictureHidden: { id, hidden in host.setPictureHidden(id, hidden: hidden) }).equatable()
                     case .replyPiece(let blockID, let block):
                         ReplyPiece(blockID: blockID, block: block, imageProvider: imageProvider, opener: ui.linkOpener, lastOfRun: lastOfRun,
-                                   top: top).equatable()
+                                   top: top, joinedAbove: placed.place.joinedAbove, joinedBelow: placed.place.joinedBelow).equatable()
                     case .time(let id, let date, let withDay):
                         TimeRow(id: id, date: date, withDay: withDay, day: day).spaced(top)
                     case .rerun(let blockID):

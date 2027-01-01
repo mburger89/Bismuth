@@ -210,7 +210,7 @@ final class StubHost: ChatHost {
         let blocks: [ChatBlock] = [.user(id: "u1", text: "a"), .assistantText(id: "a1", text: "one\n\ntwo", modelName: "m")]
         let rows = TranscriptRow.rows(blocks, cache: MarkdownCache(), times: ["u1": Date()])
         #expect(rows.map(\.id) == ["time-u1", "u1", "a1", "a1-md1"])
-        #expect(TranscriptRow.places(rows).map(\.top) == [0, 10, 12, 3])
+        #expect(TranscriptRow.places(rows).map(\.top) == [0, 10, 12, 0])
     }
 
     @Test func aStreamedWordRebuildsOneRow() async throws {
@@ -493,7 +493,7 @@ final class StubHost: ChatHost {
         #expect(TimeRow.buildCount > built)
     }
 
-    @Test func aThematicBreakHasNoBubble() async throws {
+    @Test func aThematicBreakAloneHasNoBubble() async throws {
         let host = StubHost()
         host.log.beginReply(modelName: "m")
         host.log.applyPiece("above\n\n---\n\nbelow")
@@ -501,6 +501,10 @@ final class StubHost: ChatHost {
         let places = TranscriptRow.places(rows)
         #expect(rows.count == 3)
         #expect(places.map(\.lastOfRun) == [false, false, true])
+        // Among text it is part of the bubble; alone it has none.
+        #expect(places.map(\.joinedBelow) == [true, true, false])
+        let alone = TranscriptRow.rows([.assistantText(id: "r", text: "---", modelName: "m")], cache: MarkdownCache())
+        #expect(TranscriptRow.places(alone).map(\.lastOfRun) == [false])
         let window = try window(host)
         try await window.runUntil { (try? window.element(label: "below")) != nil }
         let above = try window.element(label: "above").frame, below = try window.element(label: "below").frame

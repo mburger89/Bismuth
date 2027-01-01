@@ -12,6 +12,8 @@ struct SaveTarget {
     var limitBytes: Int
     /// Renders the prompt with a different first message, to find where the start ends; nil when no start is noted.
     var startProbe: (@Sendable () -> String)?
+    /// The cut mark of the request's prompts (ControlTokenGuard).
+    var mark: Unicode.Scalar?
 }
 
 /// A point noted before the state moved past it; its rows are cut from the state at the next save.
@@ -185,7 +187,7 @@ extension LlamaGeneration {
     func startCut(_ items: [PromptItem], reused: Int) throws -> Int? {
         guard let target = saving, let chat = target.chat, let render = target.startProbe,
               Self.positionCount(of: items[...]) > Self.restoreMinimum + Self.cardHeaderMargin,
-              let end = try startEnds.cut(chat: chat, items: items, reused: reused, probe: { try tokenize(render()) }),
+              let end = try startEnds.cut(chat: chat, items: items, reused: reused, probe: { try tokenize(render(), mark: target.mark) }),
               let hash = PieceHash.prefix(Self.savedItems(items[0..<end]), positions: end),
               !target.store.hasStart(hash, key: target.key, drafter: drafter != nil, rows: drafter?.isWindowed == false)
         else { return nil }

@@ -5,6 +5,10 @@ import Darwin
 
 /// Tells whether an address points at this Mac or the home network (ruling R21).
 public enum NetworkTarget {
+    /// Says whether a name's addresses include a local one. Blocks; tests put their own in place of the system's.
+    public typealias Resolver = @Sendable (_ host: String) -> Bool
+    @TaskLocal public static var resolver: Resolver = { resolvesToLocal($0) }
+
     /// True when the host is `localhost`, ends in `.local`, or is a literal IP in a local range.
     public static func isLocalLiteral(_ url: URL) -> Bool {
         guard let host = url.host else { return false }
@@ -21,15 +25,26 @@ public enum NetworkTarget {
         return false
     }
 
-    /// The literal check, then (when `resolve` is set) the host's addresses, looked up off the main actor within 2 s.
-    public static func isLocal(_ url: URL, resolve: Bool = true) async -> Bool {
+    /// The literal check, then (when `resolve` is set) the host's addresses, looked up off the main actor. A lookup slower
+    /// than `timeout` counts as local; one that fails does not, as the load fails too.
+    public static func isLocal(_ url: URL, resolve: Bool = true, timeout: DispatchTimeInterval = .seconds(2),
+                               resolver: Resolver? = nil) async -> Bool {
         if isLocalLiteral(url) { return true }
         guard resolve, let host = url.host, parseIPv4(host) == nil, parseIPv6(host) == nil else { return false }
+        let lookUp = resolver ?? Self.resolver
         return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             let once = Once(continuation)
-            DispatchQueue.global().async { once.resume(resolvesToLocal(host)) }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { once.resume(false) }
+            DispatchQueue.global().async { once.resume(lookUp(host)) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { once.resume(true) }
         }
+    }
+
+    /// The host and port `url` goes to, written one way, for comparing two addresses; nil without a host.
+    public static func origin(of url: URL) -> String? {
+        guard var host = url.host?.lowercased() else { return nil }
+        while host.hasSuffix(".") { host.removeLast() }
+        if let v4 = parseIPv4(host) { host = String(v4) }
+        return "\(host) \(url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80))"
     }
 
     private final class Once: @unchecked Sendable {
@@ -85,7 +100,7 @@ public enum NetworkTarget {
     private static func isLocalV4(_ ip: UInt32) -> Bool {
         let a = ip >> 24, b = (ip >> 16) & 0xff
         return a == 127 || a == 10 || (a == 172 && (16...31).contains(b)) || (a == 192 && b == 168)
-            || (a == 169 && b == 254) || ip == 0
+            || (a == 169 && b == 254) || a == 0 || (a == 100 && (64...127).contains(b))  // 100.64/10: Tailscale
     }
 
     private static func isLocalV6(_ bytes: [UInt8]) -> Bool {
