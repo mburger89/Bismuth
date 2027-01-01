@@ -3,6 +3,52 @@
     <channel>
         <title>Bismuth</title>
         <item>
+            <title>0.3.2</title>
+            <pubDate>Fri, 01 Jan 2027 12:25:44 -0800</pubDate>
+            <link>https://mburger89.github.io/Bismuth/</link>
+            <sparkle:version>1197</sparkle:version>
+            <sparkle:shortVersionString>0.3.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[# Bismuth 0.3.2
+
+A safety update. We recommend it to everyone, especially if you use Bismuth with projects, files or websites you don't know.
+
+## Safer
+
+- Models use hidden control characters to tell messages apart. A file or website could contain those characters and pose as a message from you. Bismuth now passes them on as ordinary text.
+- After a chat has read your files, Bismuth asks before the model opens an address it put together itself, and once per chat before a shell command you always allow.
+- Bismuth asks before the model does something copied word for word from what it just read. Full access still never asks.
+- A tool server found in one of your projects goes off if its setup changes. Check it, then switch it on again.
+- More files with keys and passwords are out of the model's reach.
+- Bismuth now also asks before opening addresses in your Tailscale network, and a website can't redirect it to your own network without asking. When Bismuth asks about a link, it shows where the link goes.
+- Devices that connect to Bismuth over your network but never say who they are get cut off after 10 seconds.
+- Some damaged model files could crash Bismuth while it read their details. Now it reports an error.
+
+## Local models
+
+- With tools on, long replies no longer get slower and slower with models such as Llama 3.1, Qwen3 8B, Qwen2.5 Coder and Devstral. In our test with Llama 3.1 8B on an M6 Mac, a long reply went from 4 to 29 tokens per second. A rare crash at the start of a tool call is fixed too.
+- On macOS 14 and 15, local models could not start because those systems lack a library they need. Bismuth now includes it.
+- The speed shown for reading a prompt was a little too high for GGUF models. It is now measured correctly, so you may see a lower number. Nothing got slower.
+
+## Chatting
+
+- The chat list shows at a glance what each chat is doing: a sleeping robot for an idle chat, and a clock for one waiting for its turn.
+- When you copy a code block, the copy button shows a check mark for a moment.
+- Tables without a header no longer show an empty row at the top.
+- A reply is now one message bubble, with its paragraphs, lists, code and tables inside.
+
+## Good to know
+
+- At Trusted you may see a few more questions than before. "Allow once" for a site counts for the rest of that chat.
+- A tool server that needs one of the protected key files may stop working.
+- If a page on your own network sends the model from http to https, Bismuth asks again.
+- With some VPNs, every website looks like an address on your own network. Bismuth then asks before opening it.
+- Requires a Mac with Apple silicon and macOS 14 or later.
+]]></description>
+            <enclosure url="https://github.com/mburger89/Bismuth/releases/download/v0.3.2/Bismuth-0.3.2.dmg" length="45939750" type="application/octet-stream" sparkle:edSignature="PzYnI4iX4kMJ4XVXPk5YVPqaB4EmnaL02xGkr0YQa3fxFW4G3yLFIGXWLq8gw1VjEDrpTTjl+0rlfeO+u+b2BA=="/>
+        </item>
+        <item>
             <title>0.3.1</title>
             <pubDate>Tue, 29 Dec 2026 13:15:36 -0800</pubDate>
             <link>https://mburger89.github.io/Bismuth/</link>
